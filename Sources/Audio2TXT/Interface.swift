@@ -1,0 +1,1313 @@
+import AppKit
+import AVFoundation
+import CoreGraphics
+import CoreText
+import SwiftUI
+
+private let ink = Color.adaptive(light: 0x202623, dark: 0xf2efeb)
+private let accent = Color.adaptive(light: 0xa43d1d, dark: 0xff9876)
+// Keep white button labels legible independently of the accent used for text.
+private let actionFill = Color(nsColor: .rgb(0xa43d1d))
+private let paper = Color.adaptive(light: 0xfcfaf7, dark: 0x1c1c1e)
+private let panel = Color.adaptive(light: 0xf2eee8, dark: 0x272629)
+private let secondary = Color.adaptive(light: 0x605e59, dark: 0xc2bbb5)
+private let stroke = Color.adaptive(light: 0xd9d3ca, dark: 0x555052)
+private let selection = Color.adaptive(light: 0xf9dfd0, dark: 0x482d25)
+private let positive = Color.adaptive(light: 0x32614e, dark: 0x88c8a9)
+let brandOrange = NSColor.rgb(0xe86438)
+
+private extension Color {
+    // AppKit resolves the color against the window's effective appearance,
+    // including existing windows when macOS changes appearance mid-session.
+    static func adaptive(light: Int, dark: Int) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            .rgb(appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light)
+        })
+    }
+}
+
+private extension NSColor {
+    static func rgb(_ value: Int) -> NSColor {
+        NSColor(srgbRed: Double(value >> 16) / 255, green: Double((value >> 8) & 255) / 255,
+                blue: Double(value & 255) / 255, alpha: 1)
+    }
+}
+
+func clockLabel(_ seconds: Double) -> String {
+    let count = max(0, Int(seconds))
+    return count < 3600 ? String(format: "%02d:%02d", count / 60, count % 60) :
+        String(format: "%d:%02d:%02d", count / 3600, (count % 3600) / 60, count % 60)
+}
+
+func logoPath(_ size: CGSize, index: Int) -> Path {
+    let unit = min(size.width / 26, size.height / 24)
+    let h = [21.0, 15, 9][index] * unit
+    let x = (1 + Double(index) * 7) * unit
+    let baseline = size.height - unit
+    let slant = h * 0.404
+    return Path { path in
+        path.move(to: CGPoint(x: x, y: baseline))
+        path.addLine(to: CGPoint(x: x + 4 * unit, y: baseline))
+        path.addLine(to: CGPoint(x: x + 4 * unit + slant, y: baseline - h))
+        path.addLine(to: CGPoint(x: x + slant, y: baseline - h))
+        path.closeSubpath()
+    }
+}
+
+struct Brand: View {
+    // At 16 CSS px per rem the website uses 21.12 px, weight 750 and
+    // normal tracking. Ask Core Text for the same SF variation as Chromium.
+    private static let wordmarkFont: Font = {
+        let size: CGFloat = 21.12
+        let base = NSFont.systemFont(ofSize: size) as CTFont
+        let weightAxis = NSNumber(value: 0x77676874) // OpenType 'wght'
+        let descriptor = CTFontDescriptorCreateCopyWithAttributes(
+            CTFontCopyFontDescriptor(base),
+            [kCTFontVariationAttribute: [weightAxis: 750.0]] as CFDictionary
+        )
+        return Font(CTFontCreateWithFontDescriptor(descriptor, size, nil))
+    }()
+
+    var body: some View {
+        HStack(spacing: 10.4) {
+            Canvas { ctx, size in
+                for index in 0..<3 {
+                    ctx.fill(logoPath(size, index: index), with: .color(index == 0 ? ink : Color(nsColor: brandOrange)))
+                }
+            }.frame(width: 26, height: 24).accessibilityHidden(true)
+            Text("audio2txt").font(Self.wordmarkFont).fixedSize()
+        }
+    }
+}
+
+struct LibraryView: View {
+    @ObservedObject var model: Library
+    let restart: () -> Void
+    @State private var edited: RenameDraft?
+    @FocusState private var focusedRenameID: UUID?
+    @State private var tab = TextTab.local
+    @State private var removal: PendingRemoval?
+    @State private var showRecentlyRemoved = false
+    @AppStorage("exportSpeakers") private var exportSpeakers = true
+    @AppStorage("exportTimes") private var exportTimes = false
+
+    private enum TextTab { case local, cabinet }
+
+    private struct RenameDraft {
+        let id: UUID
+        var title: String
+    }
+
+    private struct PendingRemoval {
+        let item: Item
+        let target: Library.CabinetRemoval
+        let includeMac: Bool
+
+        var title: String { includeMac ? "Удалить с Mac и из кабинета?" : "Удалить из кабинета?" }
+        var message: String {
+            let cloud = item.links[target.accountID]?.audio == true ? "аудио и расшифровка" : "расшифровка"
+            let local = includeMac ? "На Mac запись попадёт в «Недавно удалённые»." : "Копия на Mac останется доступна."
+            return "«\(item.title)»\n\nИз кабинета будут удалены \(cloud). \(local)"
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            toolbar
+            Divider()
+            HSplitView {
+                // Keep the resize handle native. The minimum widths leave room
+                // for both the list controls and the player in a small window.
+                sidebar.frame(minWidth: 216, idealWidth: 258, maxWidth: 420)
+                recordingPane.frame(minWidth: 432, maxWidth: .infinity, maxHeight: .infinity)
+                    .layoutPriority(1)
+            }
+            if let notice = model.notice {
+                Divider()
+                HStack {
+                    Label(notice, systemImage: "checkmark.circle").audioFont(.callout)
+                    Spacer()
+                    if let id = model.undoRemoval {
+                        Button("Отменить") { model.restoreRecording(id) }
+                            .buttonStyle(ActionButtonStyle(.quiet))
+                            .disabled(model.syncBusy)
+                    }
+                    Button { model.notice = nil } label: { Image(systemName: "xmark") }
+                        .buttonStyle(ActionButtonStyle(.icon)).accessibilityLabel("Закрыть сообщение")
+                }.padding(.horizontal, 18).padding(.vertical, 9)
+            }
+        }
+        .background(paper)
+        .foregroundStyle(ink)
+        .tint(accent)
+        .frame(minWidth: 820, minHeight: 540)
+        .onChange(of: model.selected) { _, selected in
+            // A sidebar context menu can rename a different row. Its draft
+            // belongs to the new selection and must survive the transition.
+            if let edited, edited.id != selected { cancelRename() }
+            tab = model.activeItem?.localText == nil ? .cabinet : .local
+        }
+        .sheet(isPresented: $model.showRecordingSetup) {
+            RecordingSetupView(model: model, restart: restart)
+        }
+        .alert("Audio2TXT", isPresented: Binding(get: { model.failure != nil }, set: { if !$0 { model.failure = nil } })) {
+            Button("Закрыть", role: .cancel) { model.failure = nil }
+        } message: { Text(model.failure ?? "") }
+        .alert("Облачная расшифровка", isPresented: Binding(get: { model.quote != nil }, set: { if !$0 { model.quote = nil } }),
+               presenting: model.quote) { quote in
+            Button("Запустить") {
+                if let item = model.items.first(where: { $0.id == quote.id }) {
+                    Task { await model.cloudTranscribe(item, submit: true) }
+                }
+            }
+            Button("Позже", role: .cancel) {}
+        } message: { quote in
+            Text(quote.title + "\nСтоимость по тарифу Audio2TXT — " + (Double(quote.price) / 100).formatted(.currency(code: "RUB")))
+        }
+        .alert(removal?.title ?? "Удалить запись?", isPresented: Binding(get: { removal != nil },
+               set: { if !$0 { removal = nil } }), presenting: removal) { pending in
+            Button("Удалить", role: .destructive) {
+                Task {
+                    await model.removeFromCabinet(pending.item.id, target: pending.target, includeMac: pending.includeMac)
+                }
+            }
+            Button("Отмена", role: .cancel) {}
+        } message: { pending in Text(pending.message) }
+        .sheet(isPresented: $showRecentlyRemoved) { RecentlyRemovedView(model: model) }
+        .environment(\.audioTextScale, model.textScale)
+    }
+
+    @ViewBuilder private var recordingPane: some View {
+        if let item = model.activeItem {
+            detail(item).id(item.id)
+        } else {
+            ContentUnavailableView {
+                Label("Пока нет записей", systemImage: "waveform")
+            } description: {
+                Text("Запишите звук Mac и микрофона или добавьте аудиофайл.")
+            } actions: {
+                Button(model.isRecording ? "Остановить запись" : "Старт записи") {
+                    Task {
+                        if model.isRecording { await model.stopRecording() }
+                        else { await model.startRecording() }
+                    }
+                }
+                .buttonStyle(ActionButtonStyle(.primary))
+                .disabled(model.captureBusy)
+            }
+        }
+    }
+
+    private var toolbar: some View {
+        Group {
+            if let account = model.account {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 13) {
+                        Brand()
+                        Spacer(minLength: 0)
+                        syncButtons
+                        accountMenu(account)
+                    }
+                    // Large text and long addresses can exceed the minimum
+                    // window width. Keep every action visible in two rows.
+                    VStack(alignment: .trailing, spacing: 9) {
+                        HStack {
+                            Brand()
+                            Spacer(minLength: 0)
+                            accountMenu(account)
+                        }
+                        HStack(spacing: 13) { syncButtons }
+                    }
+                }
+            } else {
+                HStack(spacing: 13) {
+                    Brand()
+                    Spacer()
+                    if model.authBusy { ProgressView().controlSize(.small) }
+                    Button("Войти в Audio2TXT", systemImage: "person.crop.circle") { model.signIn() }
+                        .buttonStyle(ActionButtonStyle(.secondary))
+                        .disabled(model.authBusy)
+                }
+            }
+        }.padding(.horizontal, 20).padding(.vertical, 13)
+    }
+
+    @ViewBuilder private var syncButtons: some View {
+        Button("Загрузить из кабинета", systemImage: "arrow.down.to.line") { Task { await model.pull() } }
+            .buttonStyle(ActionButtonStyle(.secondary))
+            .fixedSize(horizontal: true, vertical: false)
+            .disabled(model.syncBusy)
+        Button("Загрузить в облако (\(model.pending.count))", systemImage: "arrow.trianglehead.clockwise") {
+            Task { await model.sendAllTexts() }
+        }
+        .buttonStyle(ActionButtonStyle(.secondary))
+        .fixedSize(horizontal: true, vertical: false)
+        .disabled(model.pending.isEmpty || model.syncBusy)
+        .help("Отправить готовые локальные расшифровки в кабинет. Передаётся только текст с таймкодами и метками говорящих.")
+    }
+
+    private func accountMenu(_ account: CloudAccount) -> some View {
+        ActionMenu(.secondary, title: account.email) {
+            Button("Перейти в кабинет") { model.openCabinet() }
+            Button("Выйти из Audio2TXT") { Task { await model.signOut() } }
+                .disabled(model.syncBusy || model.authBusy)
+        } label: {
+            Label {
+                Text(account.email).lineLimit(1).truncationMode(.middle)
+            } icon: {
+                Image(systemName: "person.crop.circle")
+            }
+            .frame(maxWidth: 180, alignment: .leading)
+        }
+        .help(account.email)
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Записи").audioFont(.heading, weight: .semibold)
+                Spacer()
+                ActionMenu(.icon, title: "Добавить запись") {
+                    Button("Добавить из файла", systemImage: "doc.badge.plus") {
+                        Task { await model.importAudio() }
+                    }
+                    Button("Начать запись на Mac", systemImage: "record.circle") {
+                        Task { await model.startRecording() }
+                    }.disabled(model.isRecording || model.captureBusy)
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .help("Добавить запись")
+            }.padding(.horizontal, 16).padding(.vertical, 15)
+            ScrollView {
+                LazyVStack(spacing: 4) {
+                    ForEach(model.visibleItems) { item in
+                        Button { model.selected = item.id } label: {
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                    Text(item.title).audioFont(.callout, weight: .semibold).lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+                                    if model.remote(item) != nil {
+                                        Image(systemName: "cloud")
+                                            .audioFont(.caption, weight: .medium)
+                                            .foregroundStyle(positive)
+                                            .help("В кабинете")
+                                            .accessibilityLabel("В кабинете")
+                                    }
+                                }
+                                HStack(spacing: 5) {
+                                    Text(item.created, format: .dateTime.day().month(.abbreviated).hour().minute().locale(Locale(identifier: "ru")))
+                                    Text("·")
+                                    Text(clockLabel(item.duration)).monospacedDigit()
+                                }.audioFont(.caption).foregroundStyle(secondary)
+                                if let status = status(item) {
+                                    Text(status).audioFont(.caption, weight: .medium).foregroundStyle(secondary)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(11)
+                        }
+                        .buttonStyle(ActionButtonStyle(.row(selected: model.selected == item.id)))
+                        .accessibilityAddTraits(model.selected == item.id ? .isSelected : [])
+                        .contextMenu { recordingActions(item) }
+                    }
+                }.padding(.horizontal, 8)
+            }.defaultScrollAnchor(.top)
+            if !model.recentlyRemoved.isEmpty {
+                Button("Недавно удалённые", systemImage: "trash") { showRecentlyRemoved = true }
+                    .buttonStyle(ActionButtonStyle(.quiet))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10)
+            }
+            Divider()
+            Button {
+                Task { await model.setupModels() }
+            } label: {
+                Label(model.modelsReady ? "Локальные модели готовы" :
+                    (model.installingModels ? "Загрузка моделей…" : "Скачать локальные модели"),
+                    systemImage: model.modelsReady ? "checkmark.circle" : "arrow.down.circle")
+            }
+            .disabled(model.modelsReady || model.installingModels)
+            .buttonStyle(ActionButtonStyle(.quiet))
+            .padding(.horizontal, 10).padding(.vertical, 8)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(panel)
+    }
+
+    private func status(_ item: Item) -> String? {
+        if let message = model.working[item.id] { return message }
+        if model.hasCloudJob(item) { return "В очереди Audio2TXT" }
+        // The cloud mark already communicates the cabinet link. Keep a text
+        // status above it only when the user needs processing feedback.
+        if model.remote(item) != nil { return nil }
+        if item.localText != nil || model.cabinetText(for: item) != nil { return "Текст на Mac" }
+        return "На Mac"
+    }
+
+    private func detail(_ item: Item) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 10) {
+                    if edited?.id == item.id {
+                        TextField("Название записи", text: Binding(get: { edited?.title ?? "" }, set: {
+                            if edited?.id == item.id { edited?.title = $0 }
+                        }))
+                        .audioFont(.title, weight: .semibold)
+                        .focused($focusedRenameID, equals: item.id)
+                        .task(id: item.id) { focusedRenameID = item.id }
+                        .onSubmit { rename(item) }
+                        .onExitCommand(perform: cancelRename)
+                        Button("Сохранить") { rename(item) }
+                            .buttonStyle(ActionButtonStyle(.primary)).keyboardShortcut(.return)
+                        Button(action: cancelRename) { Image(systemName: "xmark") }
+                            .buttonStyle(ActionButtonStyle(.icon))
+                            .accessibilityLabel("Отменить переименование")
+                    } else {
+                        Text(item.title).audioFont(.title, weight: .semibold).lineLimit(2)
+                            .textSelection(.enabled).accessibilityAddTraits(.isHeader)
+                        Button { beginRename(item) } label: { Image(systemName: "pencil") }
+                            .buttonStyle(ActionButtonStyle(.icon)).help("Переименовать").accessibilityLabel("Переименовать")
+                        ActionMenu(.icon, title: "Действия с записью") {
+                            recordingActions(item)
+                        } label: {
+                            Image(systemName: "ellipsis")
+                        }
+                        .help("Действия с записью")
+                    }
+                    Spacer()
+                }
+                player(item)
+                actions(item)
+            }.padding(19)
+            Divider()
+            transcript(item)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func beginRename(_ item: Item) {
+        model.selected = item.id
+        if edited?.id == item.id {
+            focusedRenameID = item.id
+        } else {
+            edited = RenameDraft(id: item.id, title: item.title)
+        }
+    }
+
+    private func cancelRename() {
+        focusedRenameID = nil
+        edited = nil
+    }
+
+    private func rename(_ item: Item) {
+        guard let edited, edited.id == item.id else { return }
+        model.rename(item, title: edited.title)
+        cancelRename()
+    }
+
+    @ViewBuilder private func recordingActions(_ item: Item) -> some View {
+        Button("Переименовать", systemImage: "pencil") { beginRename(item) }
+        if model.hasLocalAudio(item) {
+            Button("Показать аудио в Finder", systemImage: "folder") { model.revealAudio(item) }
+        }
+        Divider()
+        Button("Удалить с Mac", systemImage: "trash", role: .destructive) { model.removeFromMac(item.id) }
+            .disabled(!model.canRemoveFromMac(item))
+        if let target = model.cabinetRemoval(for: item) {
+            Button("Удалить из кабинета…", role: .destructive) {
+                removal = PendingRemoval(item: item, target: target, includeMac: false)
+            }.disabled(!model.canRemoveFromCabinet(item))
+            Button("Удалить с Mac и из кабинета…", role: .destructive) {
+                removal = PendingRemoval(item: item, target: target, includeMac: true)
+            }.disabled(!model.canRemoveFromCabinet(item))
+        }
+    }
+
+    @ViewBuilder private func player(_ item: Item) -> some View {
+        if item.audioFile != nil {
+            HStack(spacing: 12) {
+                Button { model.play(item) } label: {
+                    Image(systemName: model.playing ? "pause.fill" : "play.fill")
+                }
+                .buttonStyle(ActionButtonStyle(.playback))
+                .accessibilityLabel(model.playing ? "Пауза" : "Воспроизвести")
+                Text(clockLabel(model.position)).audioFont(.caption, monospacedDigits: true)
+                Slider(value: Binding(get: { min(model.position, item.duration) },
+                                      set: { model.seek(item, time: $0) }), in: 0...max(0.01, item.duration))
+                    .accessibilityLabel("Позиция воспроизведения")
+                Text(clockLabel(item.duration)).audioFont(.caption, monospacedDigits: true).foregroundStyle(secondary)
+            }
+            .padding(9)
+            .background(panel, in: RoundedRectangle(cornerRadius: 10))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10).strokeBorder(stroke, lineWidth: 1).allowsHitTesting(false)
+            }
+        } else if model.remote(item)?.audio == true {
+            Button("Скачать аудио", systemImage: "arrow.down.to.line") { Task { await model.download(item) } }
+                .buttonStyle(ActionButtonStyle(.secondary))
+                .disabled(model.syncBusy)
+        } else {
+            Label("Локальная копия текста", systemImage: "doc.text").audioFont(.callout).foregroundStyle(secondary)
+        }
+    }
+
+    @ViewBuilder private func actions(_ item: Item) -> some View {
+        let working = model.working[item.id] != nil
+        if item.audioFile != nil {
+            let hasText = item.localText != nil || model.cabinetText(for: item) != nil
+            // Expose an ongoing cloud job even if a local transcript already
+            // exists. A completed recording can otherwise show the text first.
+            if hasText && !working && !model.hasCloudJob(item) {
+                DisclosureGroup("Расшифровать заново") {
+                    transcriptionControls(item, working: working, showTitle: false)
+                }
+                .disclosureGroupStyle(TranscriptionDisclosureStyle())
+            } else {
+                transcriptionControls(item, working: working)
+            }
+        }
+        // Cabinet actions use a finished transcript, so keep them available
+        // separately even for a record whose audio is only in the cabinet.
+        if model.remote(item) != nil {
+            Button("Открыть в кабинете", systemImage: "arrow.up.right.square") { model.openEditor(item) }
+                .buttonStyle(ActionButtonStyle(.secondary))
+        } else if item.localText != nil, model.account != nil {
+            Button("Загрузить текст в Audio2TXT", systemImage: "arrow.up.to.line") { Task { await model.sendText(item) } }
+                .buttonStyle(ActionButtonStyle(.secondary))
+                .disabled(working || model.syncBusy)
+        }
+    }
+
+    private func transcriptionControls(_ item: Item, working: Bool, showTitle: Bool = true) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 10)
+        return VStack(alignment: .leading, spacing: 10) {
+            if showTitle {
+                Text("Расшифровать")
+                    .audioFont(.section, weight: .semibold)
+                    .accessibilityAddTraits(.isHeader)
+            }
+            Toggle("Разделять по говорящим", isOn: $model.distinguishSpeakers)
+                .toggleStyle(.switch).controlSize(.small)
+                .help("Для следующей расшифровки на Mac или в облаке")
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { transcriptionButtons(item, working: working) }
+                VStack(alignment: .leading, spacing: 8) { transcriptionButtons(item, working: working) }
+            }
+            .buttonStyle(ActionButtonStyle(.secondary))
+            if let message = model.working[item.id] {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text(message).audioFont(.callout).foregroundStyle(secondary)
+                }.accessibilityLabel(message)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(panel.opacity(0.44), in: shape)
+        .overlay {
+            shape.strokeBorder(stroke, lineWidth: 1).allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder private func transcriptionButtons(_ item: Item, working: Bool) -> some View {
+        Button("На Mac", systemImage: "laptopcomputer") { Task { await model.transcribe(item) } }
+            .disabled(working || model.installingModels).help("Расшифровка на этом Mac")
+        Button(model.hasCloudJob(item) ? "Обновить статус" : "В облаке", systemImage: "cloud") {
+            Task {
+                // Sign-in only establishes the account. Upload begins on a
+                // later explicit click so logging in cannot send audio.
+                if model.account == nil { model.signIn() }
+                else { await model.cloudTranscribe(item) }
+            }
+        }
+        .disabled(working || model.syncBusy || model.authBusy)
+        .help(model.account == nil ? "Войти в Audio2TXT для серверной расшифровки" :
+                                     "Отправить аудио в выбранный аккаунт Audio2TXT")
+    }
+
+    @ViewBuilder private func transcript(_ item: Item) -> some View {
+        let cabinet = model.cabinetText(for: item)
+        if let text = (tab == .cabinet ? cabinet ?? item.localText : item.localText ?? cabinet) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Расшифровка").audioFont(.section, weight: .semibold)
+                        .accessibilityAddTraits(.isHeader)
+                    Text("· \(text.cues.count) реплик").audioFont(.callout).foregroundStyle(secondary)
+                    Spacer()
+                    exportMenu(text, title: item.title)
+                }
+                // A just-synced copy is identical. The picker only adds a
+                // choice when both copies exist and contain different data.
+                if let local = item.localText, let cabinet, local != cabinet {
+                    ActionSegments("Версия", selection: $tab, options: [.local, .cabinet]) {
+                        $0 == .local ? "На Mac" : "Из кабинета"
+                    }.frame(maxWidth: 238)
+                }
+            }.padding(.horizontal, 19).padding(.vertical, 12)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(text.cues.indices, id: \.self) { i in
+                        let cue = text.cues[i]
+                        HStack(alignment: .top, spacing: 15) {
+                            if item.audioFile != nil {
+                                Button(clockLabel(Double(cue.start) / 1000)) {
+                                    model.seek(item, time: Double(cue.start) / 1000, autoplay: true)
+                                }.buttonStyle(ActionButtonStyle(.timestamp)).help("Слушать с этого места")
+                            } else {
+                                Text(clockLabel(Double(cue.start) / 1000)).foregroundStyle(secondary)
+                            }
+                            VStack(alignment: .leading, spacing: 4) {
+                                if !text.speakers.isEmpty {
+                                    Text(cue.speaker.flatMap { text.speakers[$0] } ?? "Говорящий не определён")
+                                        .audioFont(.caption, weight: .semibold).foregroundStyle(positive)
+                                }
+                                Text(cue.text).audioFont(.body).textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }.monospacedDigit().padding(.horizontal, 19).padding(.vertical, 11)
+                        Divider().padding(.horizontal, 19).opacity(0.75)
+                    }
+                }
+            }.id(tab)
+        } else {
+            ContentUnavailableView("Расшифровки пока нет", systemImage: "text.quote",
+                description: Text("Выберите обработку на Mac или в облаке Audio2TXT."))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func exportMenu(_ text: Transcript, title: String) -> some View {
+        func snapshot() -> TranscriptExport {
+            TranscriptExport(text, title: title, includeSpeakers: exportSpeakers, includeTimes: exportTimes)
+        }
+        return ActionMenu(.secondary, title: "Экспорт") {
+            Toggle("Имена говорящих", isOn: $exportSpeakers)
+            Toggle("Таймкоды в тексте", isOn: $exportTimes)
+            Divider()
+            ForEach(ExportFormat.allCases, id: \.self) { format in
+                Button(format.rawValue.uppercased()) {
+                    let document = snapshot()
+                    Task { await model.saveTranscript(document, as: format) }
+                }
+            }
+            Divider()
+            Button("Копировать в буфер обмена") { model.copyTranscript(snapshot()) }
+        } label: {
+            Label("Экспорт", systemImage: "square.and.arrow.up")
+        }
+    }
+}
+
+private struct RecentlyRemovedView: View {
+    @ObservedObject var model: Library
+    @Environment(\.dismiss) private var dismiss
+    @State private var erasing: Item?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Недавно удалённые").audioFont(.title, weight: .semibold).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button("Готово") { dismiss() }
+                    .buttonStyle(ActionButtonStyle(.secondary))
+            }
+            Text("Через \(Item.trashDays) дней записи удаляются с Mac навсегда.")
+                .audioFont(.callout).foregroundStyle(secondary)
+            if model.recentlyRemoved.isEmpty {
+                ContentUnavailableView("Здесь пока пусто", systemImage: "trash")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        ForEach(model.recentlyRemoved) { item in
+                            HStack {
+                                Text(item.title).lineLimit(2)
+                                Spacer()
+                                Button("Восстановить") {
+                                    model.restoreRecording(item.id)
+                                    if model.selected == item.id { dismiss() }
+                                }.buttonStyle(ActionButtonStyle(.secondary))
+                                Button { erasing = item } label: { Image(systemName: "trash") }
+                                    .buttonStyle(ActionButtonStyle(.icon))
+                                    .help("Удалить с Mac навсегда")
+                                    .accessibilityLabel("Удалить с Mac навсегда")
+                            }.disabled(model.syncBusy)
+                            Divider()
+                        }
+                    }
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 520, height: 330)
+        .background(paper).foregroundStyle(ink)
+        .onAppear { model.applyTrashRetention() }
+        .alert("Удалить с Mac навсегда?", isPresented: Binding(get: { erasing != nil },
+               set: { if !$0 { erasing = nil } }), presenting: erasing) { item in
+            Button("Удалить навсегда", role: .destructive) { model.eraseRecording(item.id) }
+            Button("Отмена", role: .cancel) {}
+        } message: { item in Text(item.title) }
+    }
+}
+
+private struct RecordingSetupView: View {
+    @ObservedObject var model: Library
+    let restart: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var access = RecordingAccess.current
+    @State private var askingForMicrophone = false
+    @State private var attemptedSystemRequest = false
+    @State private var checkingSystemAudio = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 7) {
+                Text("Настроить запись").audioFont(.section, weight: .semibold)
+                    .accessibilityAddTraits(.isHeader)
+                Text("Дайте Audio2TXT доступ к микрофону и звуку Mac, чтобы записывать обе дорожки.")
+                    .audioFont(.callout).foregroundStyle(secondary)
+            }
+            VStack(spacing: 0) {
+                permissionRow("Микрофон", icon: "mic", detail: "Ваш голос") {
+                    switch access.microphone {
+                    case .authorized:
+                        permissionGranted
+                    case .restricted:
+                        Text("Ограничен macOS").audioFont(.callout).foregroundStyle(secondary)
+                    case .notDetermined:
+                        Button(askingForMicrophone ? "Запрашиваем…" : "Разрешить", action: requestMicrophone)
+                            .buttonStyle(ActionButtonStyle(.secondary))
+                            .accessibilityLabel("Разрешить доступ к микрофону")
+                            .disabled(askingForMicrophone)
+                    default:
+                        Button("Открыть настройки") { RecordingAccess.openPrivacySettings("Privacy_Microphone") }
+                            .buttonStyle(ActionButtonStyle(.secondary))
+                            .accessibilityLabel("Открыть настройки микрофона")
+                    }
+                }
+                Divider().padding(.horizontal, 14)
+                permissionRow("Звук Mac", icon: "speaker.wave.2", detail: "Звук из других приложений") {
+                    if checkingSystemAudio {
+                        ProgressView().controlSize(.small).accessibilityLabel("Проверяем доступ к звуку Mac")
+                    } else if model.recordingAccessNeedsRestart {
+                        Text("Нужен перезапуск").audioFont(.callout).foregroundStyle(accent)
+                    } else if access.systemAudio {
+                        permissionGranted
+                    } else if attemptedSystemRequest {
+                        Button("Открыть настройки") { RecordingAccess.openPrivacySettings("Privacy_ScreenCapture") }
+                            .buttonStyle(ActionButtonStyle(.secondary))
+                            .accessibilityLabel("Открыть настройки записи экрана и звука")
+                    } else {
+                        Button("Разрешить", action: requestSystemAudio)
+                            .buttonStyle(ActionButtonStyle(.secondary))
+                            .accessibilityLabel("Разрешить запись звука Mac")
+                    }
+                }
+            }
+            .background(panel, in: RoundedRectangle(cornerRadius: 10))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10).strokeBorder(stroke, lineWidth: 1).allowsHitTesting(false)
+            }
+            if model.recordingAccessNeedsRestart {
+                Text("Закройте и снова откройте Audio2TXT, чтобы применить разрешение на запись звука.")
+                    .audioFont(.callout).foregroundStyle(secondary)
+            } else if !access.systemAudio {
+                Text("macOS называет это разрешение «Запись экрана и системного звука». Audio2TXT сохраняет только аудио.")
+                    .audioFont(.caption).foregroundStyle(secondary)
+            }
+            HStack(spacing: 8) {
+                Spacer()
+                if model.recordingAccessNeedsRestart {
+                    Button("Позже") { dismiss() }
+                        .buttonStyle(ActionButtonStyle(.secondary)).keyboardShortcut(.cancelAction)
+                    Button("Перезапустить Audio2TXT", action: restart)
+                        .buttonStyle(ActionButtonStyle(.primary))
+                } else {
+                    Button(access.ready ? "Готово" : "Пропустить") { dismiss() }
+                        .buttonStyle(ActionButtonStyle(access.ready ? .primary : .secondary))
+                        .keyboardShortcut(.cancelAction)
+                }
+            }
+        }
+        .padding(22)
+        .frame(width: 500)
+        .background(paper).foregroundStyle(ink)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshAccess()
+        }
+    }
+
+    private func permissionRow<Content: View>(_ title: String, icon: String, detail: String,
+                                               @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon).foregroundStyle(accent).frame(width: 20).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).audioFont(.body, weight: .semibold)
+                Text(detail).audioFont(.caption).foregroundStyle(secondary)
+            }
+            Spacer(minLength: 10)
+            content()
+        }
+        .padding(14)
+    }
+
+    private var permissionGranted: some View {
+        Label("Разрешено", systemImage: "checkmark.circle")
+            .audioFont(.callout, weight: .semibold).foregroundStyle(positive)
+    }
+
+    private func requestMicrophone() {
+        askingForMicrophone = true
+        Task {
+            _ = await AVCaptureDevice.requestAccess(for: .audio)
+            refreshAccess()
+            askingForMicrophone = false
+        }
+    }
+
+    private func requestSystemAudio() {
+        attemptedSystemRequest = true
+        _ = CGRequestScreenCaptureAccess()
+        refreshAccess()
+    }
+
+    private func refreshAccess() {
+        let previous = access
+        let current = RecordingAccess.current
+        access = current
+        if !current.systemAudio { model.recordingAccessNeedsRestart = false }
+        guard current.systemAudio, !previous.systemAudio, attemptedSystemRequest else { return }
+        // The authorization status moves to allowed before every existing
+        // process necessarily sees the grant. Probe the same API as recording
+        // without starting a stream or writing a file.
+        checkingSystemAudio = true
+        Task {
+            defer { checkingSystemAudio = false }
+            do {
+                _ = try await Recorder.shareableContent()
+                model.recordingAccessNeedsRestart = false
+            } catch RecordingAccessError.restartRequired {
+                model.recordingAccessNeedsRestart = true
+            } catch {
+                // Other failures belong to the capture action. They do not
+                // establish that an application restart would solve them.
+            }
+        }
+    }
+}
+
+struct SettingsView: View {
+    private enum Section: String { case general, dictation }
+    @ObservedObject var model: Library
+    @ObservedObject var dictation: Dictation
+    let openRecordingSetup: () -> Void
+    @State private var section = Section.general
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ActionSegments("Раздел настроек", selection: $section, options: [.general, .dictation]) {
+                $0 == .general ? "Основное" : "Диктовка"
+            }
+            .padding(.horizontal, 22)
+            .padding(.vertical, 11)
+            Divider()
+            ScrollView {
+                if section == .dictation {
+                    dictationSettings
+                } else {
+                    generalSettings
+                }
+            }
+        }
+        .frame(width: 520, height: 450)
+        .audioFont(.callout)
+        .environment(\.audioTextScale, model.textScale)
+        .background(paper).foregroundStyle(ink).tint(accent)
+        .onChange(of: section) { _, _ in dictation.finishShortcutAssignment() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            dictation.finishShortcutAssignment()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            dictation.refreshAccess()
+        }
+        .onAppear { dictation.refreshAccess() }
+    }
+
+    private var generalSettings: some View {
+        VStack(alignment: .leading, spacing: 17) {
+            VStack(alignment: .leading, spacing: 7) {
+                Text("Тема").audioFont(.section, weight: .semibold)
+                ActionSegments("Тема", selection: $model.theme, options: AudioTheme.allCases) { $0.title }
+            }
+            VStack(alignment: .leading, spacing: 7) {
+                Text("Размер текста").audioFont(.section, weight: .semibold)
+                ActionSegments("Размер текста", selection: $model.textScale, options: AudioTextScale.allCases) { $0.title }
+            }
+            Divider()
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle("Синхронизировать автоматически", isOn: Binding(get: { model.automaticSyncEnabled },
+                                                                       set: model.setAutomaticSync))
+                    .toggleStyle(.switch).disabled(model.account == nil)
+                Text(model.account == nil
+                     ? "Войдите в Audio2TXT, чтобы включить синхронизацию."
+                     : "Раз в две минуты приложение получает и отправляет расшифровки с таймкодами и говорящими для текущего аккаунта. Аудио остаётся на Mac.")
+                    .audioFont(.caption).foregroundStyle(secondary)
+            }
+            Divider()
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Хранить аудио после расшифровки").audioFont(.section, weight: .semibold)
+                    Spacer(minLength: 10)
+                    ActionMenu(.secondary, title: model.audioRetention.title) {
+                        Picker("Срок хранения аудио", selection: $model.audioRetention) {
+                            ForEach(AudioRetention.allCases, id: \.self) { Text($0.title).tag($0) }
+                        }.pickerStyle(.inline)
+                    } label: { Text(model.audioRetention.title) }
+                }
+                Text("По истечении срока удаляются только аудиофайлы в папке приложения. Расшифровка сохраняется.")
+                    .audioFont(.caption).foregroundStyle(secondary)
+            }
+            Divider()
+            Button("Разрешения для записи…", action: openRecordingSetup)
+                .buttonStyle(ActionButtonStyle(.secondary))
+        }
+        .padding(22)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var dictationSettings: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Toggle("Включить диктовку", isOn: $dictation.preferences.enabled)
+                .toggleStyle(.switch)
+                .audioFont(.section, weight: .semibold)
+            Divider()
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    Text("Горячая клавиша").audioFont(.section, weight: .semibold)
+                    Spacer(minLength: 10)
+                    Button(dictation.assigningShortcut ? "Нажмите клавишу…" :
+                            dictation.preferences.shortcut?.title ?? "Назначить…") {
+                        dictation.assignShortcut()
+                    }
+                    .buttonStyle(ActionButtonStyle(.secondary))
+                    .accessibilityLabel("Горячая клавиша для диктовки")
+                    .accessibilityValue(dictation.preferences.shortcut?.title ?? "Не назначена")
+                    .disabled(dictation.inProgress)
+                }
+                if let message = dictation.shortcutFeedback {
+                    Text(message).audioFont(.caption).foregroundStyle(accent)
+                }
+            }
+            VStack(alignment: .leading, spacing: 7) {
+                Text("Способ запуска").audioFont(.section, weight: .semibold)
+                ActionSegments("Способ запуска", selection: $dictation.preferences.start, options: DictationStart.allCases) {
+                    $0.title
+                }
+                .disabled(dictation.inProgress)
+                Text(dictation.preferences.start == .hold
+                     ? "Отпустите клавишу, чтобы закончить."
+                     : "Нажмите ту же клавишу ещё раз, чтобы закончить.")
+                    .audioFont(.caption).foregroundStyle(secondary)
+            }
+            HStack {
+                Text("Выгружать модель").audioFont(.section, weight: .semibold)
+                Spacer(minLength: 10)
+                ActionMenu(.secondary, title: dictation.preferences.retention.title) {
+                    Picker("Выгружать модель", selection: $dictation.preferences.retention) {
+                        ForEach(DictationRetention.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }.pickerStyle(.inline)
+                } label: { Text(dictation.preferences.retention.title) }
+            }
+            VStack(alignment: .leading, spacing: 7) {
+                Text("Вставка текста").audioFont(.section, weight: .semibold)
+                ActionSegments("Вставка текста", selection: $dictation.preferences.insertion,
+                               options: DictationInsertion.allCases) { $0.title }
+            }
+            if dictation.preferences.enabled {
+                if !dictation.modelsAvailable {
+                    Button(model.installingModels ? "Загружаем модель…" : "Скачать локальную модель") {
+                        Task { await model.setupModels() }
+                    }
+                    .buttonStyle(ActionButtonStyle(.secondary))
+                    .disabled(model.installingModels)
+                }
+                if !dictation.canInsert {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Button("Выдать универсальный доступ…") { dictation.requestInsertionAccess() }
+                            .buttonStyle(ActionButtonStyle(.secondary))
+                        Text("Нужен для вставки текста в другие приложения и глобальной клавиши Fn.")
+                            .audioFont(.caption).foregroundStyle(secondary)
+                    }
+                }
+            }
+        }
+        .padding(22)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct DictationBadge: View {
+    let phase: Dictation.Phase
+    let feedback: String?
+    let scale: AudioTextScale
+
+    var body: some View {
+        HStack(spacing: 9) {
+            Image(systemName: phase == .listening ? "mic.fill" : "waveform")
+                .foregroundStyle(accent)
+                .accessibilityHidden(true)
+            Text(feedback ?? phase.rawValue)
+                .audioFont(.callout, weight: .semibold)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 10)
+        .environment(\.audioTextScale, scale)
+        .foregroundStyle(ink)
+        .background(paper, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(stroke, lineWidth: 1))
+        .frame(maxWidth: 310)
+    }
+}
+
+struct CaptureView: View {
+    @ObservedObject var model: Library
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 6) {
+                        Circle().fill(accent).frame(width: 6, height: 6).accessibilityHidden(true)
+                        Text(saveStatus)
+                            .audioFont(.caption, weight: .semibold)
+                            .foregroundStyle(accent)
+                    }
+                    if let stopped = model.recordingStoppedAt {
+                        timer(at: stopped)
+                    } else {
+                        TimelineView(.periodic(from: .now, by: 1)) { timer(at: $0.date) }
+                    }
+                }
+                Spacer(minLength: 0)
+                Button("Стоп", systemImage: "stop.fill") { Task { await model.stopRecording() } }
+                    .buttonStyle(ActionButtonStyle(.primary))
+                    .accessibilityLabel("Остановить запись")
+                    .help("Остановить запись")
+                    .disabled(model.captureBusy)
+            }
+
+            let meterPanel = RoundedRectangle(cornerRadius: 10)
+            VStack(alignment: .leading, spacing: 9) {
+                CaptureMeter(name: "Микрофон", symbol: "mic",
+                             barPeak: model.levels.bars.microphone, numberPeak: model.levels.numbers.microphone)
+                CaptureMeter(name: "Звук Mac", symbol: "speaker.wave.2",
+                             barPeak: model.levels.bars.system, numberPeak: model.levels.numbers.system)
+            }
+            .padding(11)
+            .background(panel, in: meterPanel)
+            .overlay { meterPanel.strokeBorder(stroke, lineWidth: 1).allowsHitTesting(false) }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 13)
+        .frame(width: 322)
+        .background(paper)
+        .foregroundStyle(ink)
+        .environment(\.audioTextScale, model.textScale)
+    }
+
+    private var saveStatus: String {
+        if let percent = model.recordingSavePercent { return "Сохраняем… \(percent)%" }
+        return model.captureBusy ? "Сохраняем…" : "Идёт запись"
+    }
+
+    private func timer(at atTime: Date) -> some View {
+        let time = clockLabel(model.recordingElapsed(at: atTime))
+        return Text(time).audioFont(.timer, weight: .semibold, monospacedDigits: true)
+            .accessibilityLabel("Длительность \(time)")
+    }
+}
+
+private struct CaptureMeter: View {
+    let name: String
+    let symbol: String
+    let barPeak: Float
+    let numberPeak: Float
+
+    var body: some View {
+        let ratio = (decibels(barPeak) + 60) / 60
+        let nearPeak = numberPeak > 0.98
+        let level = nearPeak ? "Пик" : numberPeak == 0 ? "Нет сигнала" : "\(Int(decibels(numberPeak))) дБ"
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Label(name, systemImage: symbol)
+                    .labelStyle(ActionLabelStyle())
+                    .audioFont(.callout, weight: .medium)
+                Spacer(minLength: 8)
+                Text(level)
+                    .audioFont(.caption, monospacedDigits: true)
+                    .foregroundStyle(nearPeak ? accent : secondary)
+            }
+            GeometryReader { geometry in
+                Capsule().fill(stroke)
+                    .overlay(alignment: .leading) {
+                        // The track follows live peaks. Text keeps the slower
+                        // reading from the capture engine so the dB stays legible.
+                        Rectangle().fill(barPeak > 0.55 ? accent : positive)
+                            .frame(width: geometry.size.width * ratio)
+                    }
+                    .clipShape(Capsule())
+            }
+            .frame(height: 5)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(name)
+        .accessibilityValue(level)
+    }
+
+    private func decibels(_ peak: Float) -> Double {
+        peak > 0 ? max(-60, min(0, 20 * log10(Double(peak)))) : -60
+    }
+}
+
+struct MeetingView: View {
+    @ObservedObject var model: Library
+    let name: String
+    let start: () -> Void
+    let skip: () -> Void
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 16)
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "mic.fill")
+                .audioFont(.section, weight: .semibold)
+                .foregroundStyle(accent)
+                .frame(width: 36, height: 36)
+                .background(selection, in: RoundedRectangle(cornerRadius: 10))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Похоже, началась встреча")
+                    .audioFont(.body, weight: .semibold)
+                    .accessibilityAddTraits(.isHeader)
+                Text("\(name) использует микрофон.")
+                    .audioFont(.callout)
+                    .foregroundStyle(secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Spacer()
+                    Button("Пропустить", action: skip)
+                        .buttonStyle(ActionButtonStyle(.secondary))
+                        .keyboardShortcut(.cancelAction)
+                    Button("Старт записи", action: start)
+                        .buttonStyle(ActionButtonStyle(.primary))
+                }
+                .padding(.top, 6)
+            }
+        }
+        .padding(16)
+        .frame(width: 358)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(paper, in: shape)
+        .overlay {
+            shape.strokeBorder(stroke, lineWidth: 1).allowsHitTesting(false)
+        }
+        .foregroundStyle(ink)
+        .environment(\.audioTextScale, model.textScale)
+    }
+}
+
+private struct TranscriptionDisclosureStyle: DisclosureGroupStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            // On macOS the default disclosure can limit clicks to the chevron.
+            // One real button makes the text and the rest of the row clickable.
+            Button {
+                configuration.isExpanded.toggle()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: configuration.isExpanded ? "chevron.down" : "chevron.right")
+                        .frame(width: 11)
+                        .accessibilityHidden(true)
+                    configuration.label.audioFont(.callout, weight: .medium)
+                    Spacer(minLength: 0)
+                }
+            }
+            .buttonStyle(ActionButtonStyle(.quiet))
+            .accessibilityValue(configuration.isExpanded ? "Развёрнуто" : "Свёрнуто")
+            if configuration.isExpanded { configuration.content }
+        }
+    }
+}
+
+private enum ActionRole: Equatable {
+    case primary, secondary, quiet, icon, playback, timestamp
+    case row(selected: Bool)
+}
+
+private struct ActionButtonStyle: ButtonStyle {
+    let role: ActionRole
+
+    init(_ role: ActionRole) { self.role = role }
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.modifier(ActionFace(role: role, pressed: configuration.isPressed))
+    }
+}
+
+private struct ActionSegments<Value: Hashable>: View {
+    private let title: String
+    @Binding private var selection: Value
+    private let options: [Value]
+    private let label: (Value) -> String
+
+    init(_ title: String, selection: Binding<Value>, options: [Value], label: @escaping (Value) -> String) {
+        self.title = title
+        _selection = selection
+        self.options = options
+        self.label = label
+    }
+
+    var body: some View {
+        // Every segment gets the same height, scaling and focus treatment as
+        // the other action buttons. Keep the selected state in accessibility.
+        HStack(spacing: 4) {
+            ForEach(options, id: \.self) { option in
+                let selected = option == selection
+                Button { selection = option } label: {
+                    Text(label(option)).frame(maxWidth: .infinity)
+                }
+                .buttonStyle(ActionButtonStyle(selected ? .primary : .secondary))
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(title)
+    }
+}
+
+private struct ActionMenu<Items: View, Trigger: View>: View {
+    let role: ActionRole
+    let title: String
+    let items: () -> Items
+    let trigger: () -> Trigger
+
+    init(_ role: ActionRole, title: String, @ViewBuilder items: @escaping () -> Items,
+         @ViewBuilder label: @escaping () -> Trigger) {
+        self.role = role
+        self.title = title
+        self.items = items
+        trigger = label
+    }
+
+    var body: some View {
+        HStack(spacing: ActionLabelStyle.spacing) {
+            trigger()
+            if role != .icon {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+            }
+        }
+        .modifier(ActionFace(role: role))
+        .accessibilityHidden(true)
+        // AppKit still handles the menu's native hit area, focus and keyboard
+        // navigation. Only the shared face draws the trigger's layout.
+        .overlay {
+            NativeActionMenu(title: title, items: items())
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .fixedSize()
+    }
+}
+
+private struct NativeActionMenu<Items: View>: NSViewRepresentable {
+    @Environment(\.isEnabled) private var isEnabled
+    let title: String
+    let items: Items
+
+    func makeNSView(context: Context) -> NativeMenuButton {
+        let button = NativeMenuButton(frame: .zero)
+        button.isBordered = false
+        button.isTransparent = true
+        button.target = button
+        button.action = #selector(NativeMenuButton.showMenu)
+        button.setAccessibilityRole(.menuButton)
+        button.menu = NSHostingMenu(rootView: Group { items })
+        return button
+    }
+
+    func updateNSView(_ button: NativeMenuButton, context: Context) {
+        button.isEnabled = isEnabled
+        button.setAccessibilityLabel(title)
+        (button.menu as? NSHostingMenu<Group<Items>>)?.rootView = Group { items }
+    }
+}
+
+private final class NativeMenuButton: NSButton {
+    @objc func showMenu() {
+        // A pull-down cell reserves row zero for its title. Open the hosted
+        // menu directly so every row remains a command.
+        let point = NSPoint(x: bounds.minX, y: isFlipped ? bounds.maxY : bounds.minY)
+        menu?.popUp(positioning: nil, at: point, in: self)
+    }
+}
+
+private struct ActionLabelStyle: LabelStyle {
+    static let spacing: CGFloat = 8
+
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: Self.spacing) {
+            configuration.icon.frame(width: 14)
+            configuration.title
+        }
+    }
+}
+
+// Use the same padding, hit area and feedback for regular and menu buttons.
+private struct ActionFace: ViewModifier {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.audioTextScale) private var textScale
+    @State private var hovered = false
+
+    let role: ActionRole
+    var pressed = false
+
+    private var appearance: (fill: Color, text: Color, outlined: Bool,
+                             padding: CGFloat, width: CGFloat, height: CGFloat, radius: CGFloat) {
+        switch role {
+        case .primary:             (actionFill, .white, false, 12, 0, 34, 8)
+        case .secondary:           (panel, ink, true, 12, 0, 34, 8)
+        case .quiet:               (.clear, secondary, false, 8, 0, 30, 8)
+        case .icon:                (.clear, ink, false, 0, 30, 30, 8)
+        case .playback:            (selection, ink, false, 0, 34, 34, 17)
+        case .timestamp:           (.clear, accent, false, 5, 0, 24, 6)
+        case .row(let selected):   (selected ? selection : .clear, ink, false, 0, 0, 0, 9)
+        }
+    }
+
+    func body(content: Content) -> some View {
+        let a = appearance
+        let shape = RoundedRectangle(cornerRadius: a.radius)
+        // Keep feedback below the label so pressed/hovered actions remain
+        // readable, and keep the hit area stable even in inactive panels.
+        let feedback = a.text.opacity(pressed ? 0.12 : (hovered ? 0.06 : 0))
+        content
+            .labelStyle(ActionLabelStyle())
+            .audioFont(role == .quiet ? .caption : .callout, weight: .medium)
+            .foregroundStyle(a.text)
+            .padding(.horizontal, a.padding)
+            .frame(minWidth: a.width, minHeight: textScale.size(a.height))
+            .background {
+                shape.fill(a.fill).overlay { if isEnabled { shape.fill(feedback) } }
+            }
+            .overlay {
+                if isFocused || a.outlined {
+                    shape.strokeBorder(isFocused ? accent : stroke, lineWidth: isFocused ? 2 : 1)
+                        .allowsHitTesting(false)
+                }
+            }
+            .contentShape(shape)
+            .opacity(isEnabled ? 1 : 0.52)
+            .onHover { hovered = $0 }
+    }
+}

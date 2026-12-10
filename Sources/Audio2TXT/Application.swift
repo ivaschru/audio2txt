@@ -1,0 +1,495 @@
+import AppKit
+import Combine
+import Sparkle
+import SwiftUI
+
+@main
+@MainActor
+struct Application {
+    static func main() {
+        if CommandLine.arguments.contains("--self-test") {
+            do {
+                try SelfTest.run()
+                print("Audio2TXT capture mix and transcript checks passed")
+                return
+            } catch {
+                fputs(error.localizedDescription + "\n", stderr)
+                exit(1)
+            }
+        }
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.run()
+        withExtendedLifetime(delegate) {}
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpdaterDelegate {
+    private let model = Library()
+    private lazy var dictation = Dictation(models: model.models)
+    private var canQuit: Bool { model.canQuit && !dictation.inProgress }
+    private var status: NSStatusItem!
+    private var main: NSWindow?
+    private var settings: NSWindow?
+    private var capture: NSPanel?
+    private var recordingClock: Timer?
+    private var recordingStopTime: AnyCancellable?
+    private weak var recordingMenuItem: NSMenuItem?
+    private var meeting: NSPanel?
+    private var dictationPanel: NSPanel?
+    private var dictationUpdates: AnyCancellable?
+    private var hideDictationPanel: Task<Void, Never>?
+    private var errors: AnyCancellable?
+    private var recordingSetup: AnyCancellable?
+    private var updates: SPUStandardUpdaterController!
+    private var updateReadiness: AnyCancellable?
+    private var appearanceChanges: AnyCancellable?
+    private var scaleChanges: AnyCancellable?
+    private var deferredInstall: (() -> Void)?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        installWindowShortcuts()
+        updates = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self, userDriverDelegate: nil)
+        // Sparkle may finish downloading while a capture is being saved.
+        // Resume its installation callback only after both capture flags clear.
+        updateReadiness = model.$recordingSince.combineLatest(model.$captureBusy).sink { [weak self] since, busy in
+            if since == nil && !busy {
+                Task { @MainActor in self?.resumeDeferredInstall() }
+            }
+        }
+        status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        status.button?.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+        let menu = NSMenu()
+        menu.delegate = self
+        status.menu = menu
+        appearanceChanges = model.$theme.sink { theme in
+            NSApp.appearance = theme.appearance
+        }
+        scaleChanges = model.$textScale.dropFirst().sink { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                for panel in [self.capture, self.meeting].compactMap({ $0 }) where panel.isVisible {
+                    self.fitFloatingPanel(panel, screen: panel.screen)
+                }
+            }
+        }
+        dictationUpdates = dictation.$phase.combineLatest(dictation.$feedback).sink { [weak self] _, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.refreshDictationPanel()
+                self.resumeDeferredInstall()
+            }
+        }
+        updateIcon()
+        model.startBackgroundMaintenance()
+        model.onRecording = { [weak self] recording in
+            self?.updateIcon()
+            if recording { self?.showCapture() }
+            else {
+                self?.capture?.orderOut(nil)
+                self?.showMain()
+            }
+        }
+        model.onMeeting = { [weak self] name in self?.showMeeting(name) }
+        model.onDismissMeeting = { [weak self] in self?.meeting?.orderOut(nil) }
+        // Capture errors can occur while only the menu bar is visible. Bring
+        // the alert's host window forward after publishing its new state.
+        errors = model.$failure.compactMap { $0 }.sink { [weak self] _ in
+            Task { @MainActor in self?.showMain() }
+        }
+        recordingSetup = model.$showRecordingSetup.removeDuplicates().filter { $0 }.sink { [weak self] _ in
+            Task { @MainActor in self?.showMain() }
+        }
+        recordingStopTime = model.$recordingStoppedAt.compactMap { $0 }.sink { [weak self] _ in
+            Task { @MainActor in self?.updateIcon() }
+        }
+        let defaults = UserDefaults.standard
+        if RecordingAccess.current.shouldOfferSetup(alreadyOffered: defaults.bool(forKey: "offeredRecordingSetup")) {
+            // Skipping the first-launch offer leaves import and playback usable.
+            // A later attempt to start a recording opens the same sheet again.
+            defaults.set(true, forKey: "offeredRecordingSetup")
+            model.showRecordingSetup = true
+        }
+        if !UserDefaults.standard.bool(forKey: "openedLibrary") {
+            UserDefaults.standard.set(true, forKey: "openedLibrary")
+            showMain()
+        }
+    }
+
+    private func installWindowShortcuts() {
+        // A menu-bar-only app has no storyboard menu. Install the standard
+        // AppKit key equivalents for when one of its windows has focus.
+        // Perform Close targets the focused window through the responder
+        // chain. Terminate goes through the delegate's recording guard.
+        let menu = NSMenu()
+        let application = NSMenuItem()
+        let applicationMenu = NSMenu(title: "Audio2TXT")
+        applicationMenu.addItem(withTitle: "Закрыть Audio2TXT", action: #selector(NSApplication.terminate(_:)),
+                                keyEquivalent: "q")
+        application.submenu = applicationMenu
+        menu.addItem(application)
+
+        let file = NSMenuItem()
+        let fileMenu = NSMenu(title: "Файл")
+        fileMenu.addItem(withTitle: "Закрыть окно", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        file.submenu = fileMenu
+        menu.addItem(file)
+        NSApp.mainMenu = menu
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        dictation.refreshAccess()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showMain()
+        return true
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        Task {
+            for url in urls {
+                if url.absoluteString == "ru.audio2txt.macos:/" {
+                    showMain()
+                } else if await model.handleSignInCallback(url) {
+                    showMain()
+                }
+            }
+        }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if model.canQuit {
+            dictation.abort()
+            return .terminateNow
+        }
+        if model.isRecording { showCapture() }
+        return .terminateCancel
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let record = add(menu, model.isRecording ? "Остановить запись" : "Старт записи",
+                         #selector(toggleCapture), icon: model.isRecording ? "stop.circle" : "record.circle")
+        menu.autoenablesItems = false
+        record.isEnabled = !model.captureBusy
+        recordingMenuItem = model.isRecording ? record : nil
+        if model.isRecording {
+            updateRecordingClock()
+            add(menu, "Показать статус записи", #selector(showCapture), icon: "waveform")
+        }
+        add(menu, "Открыть окно программы", #selector(showMain), icon: "macwindow")
+        add(menu, "Открыть папку записей", #selector(openRecordingsFolder), icon: "folder")
+        menu.addItem(.separator())
+        let preferences = add(menu, "Настройки…", #selector(showSettings), icon: nil)
+        preferences.keyEquivalent = ","
+        let autodetect = add(menu, "Автодетект встреч", #selector(toggleDetection), icon: nil)
+        autodetect.state = model.detectionEnabled ? .on : .off
+        if dictation.phase == .listening || dictation.phase == .permission {
+            add(menu, "Завершить диктовку", #selector(finishDictation), icon: nil)
+        }
+        if !dictation.lastText.isEmpty {
+            let copy = add(menu, "Скопировать последнюю диктовку", #selector(copyDictation), icon: nil)
+            copy.isEnabled = !dictation.inProgress
+        }
+        menu.addItem(.separator())
+        // AppKit sets aside an image column for the entire section when even
+        // one row has an icon. Keep this section aligned with other settings.
+        let check = add(menu, "Проверить обновления…", #selector(checkForUpdates), icon: nil)
+        check.isEnabled = canQuit && updates.updater.canCheckForUpdates
+        let auto = add(menu, "Устанавливать обновления автоматически", #selector(toggleAutomaticUpdates), icon: nil)
+        auto.state = updates.updater.automaticallyDownloadsUpdates ? .on : .off
+        menu.addItem(.separator())
+        let quit = add(menu, "Закрыть Audio2TXT", #selector(quitApp), icon: nil)
+        quit.isEnabled = model.canQuit
+    }
+
+    @discardableResult private func add(_ menu: NSMenu, _ text: String, _ action: Selector, icon: String?) -> NSMenuItem {
+        let item = NSMenuItem(title: text, action: action, keyEquivalent: "")
+        item.target = self
+        if let icon { item.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil) }
+        menu.addItem(item)
+        return item
+    }
+
+    private func updateIcon() {
+        let recording = model.isRecording
+        let label = model.recordingStoppedAt != nil ? "Audio2TXT · сохраняем запись" :
+            (recording ? "Audio2TXT · идёт запись" : "Audio2TXT")
+        status.length = recording ? NSStatusItem.variableLength : NSStatusItem.squareLength
+        status.button?.image = statusLogo(recording: recording)
+        status.button?.imagePosition = recording ? .imageLeading : .imageOnly
+        status.button?.setAccessibilityLabel(label)
+        status.button?.toolTip = label
+
+        recordingClock?.invalidate()
+        recordingClock = nil
+        guard recording else {
+            status.button?.title = ""
+            status.button?.setAccessibilityValue(nil)
+            return
+        }
+
+        updateRecordingClock()
+        guard model.recordingStoppedAt == nil else { return }
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateRecordingClock() }
+        }
+        // AppKit tracks native menus in a separate run-loop mode. One timer
+        // advances both status labels even while the menu is being held open.
+        RunLoop.main.add(timer, forMode: .common)
+        RunLoop.main.add(timer, forMode: .eventTracking)
+        recordingClock = timer
+    }
+
+    private func updateRecordingClock() {
+        guard model.isRecording else { return }
+        let value = clockLabel(model.recordingElapsed(at: .now))
+        status.button?.title = value
+        status.button?.setAccessibilityValue(value)
+        recordingMenuItem?.title = model.recordingStoppedAt == nil ?
+            "Остановить запись (\(value))" : "Сохраняем запись (\(value))"
+    }
+
+    @objc private func checkForUpdates(_ sender: Any?) {
+        updates.checkForUpdates(sender)
+    }
+
+    @objc private func toggleAutomaticUpdates() {
+        updates.updater.automaticallyDownloadsUpdates.toggle()
+    }
+
+    func updater(_ updater: SPUUpdater, shouldPostponeRelaunchForUpdate item: SUAppcastItem,
+                 untilInvokingBlock installHandler: @escaping () -> Void) -> Bool {
+        guard !canQuit else { return false }
+        deferredInstall = installHandler
+        return true
+    }
+
+    private func resumeDeferredInstall() {
+        guard canQuit, let install = deferredInstall else { return }
+        deferredInstall = nil
+        install()
+    }
+
+    @objc private func toggleCapture() {
+        Task { if model.isRecording { await model.stopRecording() } else { await model.startRecording() } }
+    }
+    @objc private func finishDictation() { dictation.finishCapture() }
+
+    @objc private func copyDictation() { dictation.copyLastText() }
+
+    @objc private func toggleDetection() { model.detectionEnabled.toggle() }
+    @objc private func quitApp() { NSApp.terminate(nil) }
+    @objc private func openRecordingsFolder() { model.openRecordingsFolder() }
+
+    @objc private func showMain() {
+        if main == nil {
+            let frame = NSRect(x: 0, y: 0, width: 1100, height: 690)
+            let window = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .resizable, .miniaturizable],
+                                  backing: .buffered, defer: false)
+            window.title = "Audio2TXT"
+            window.minSize = NSSize(width: 830, height: 570)
+            window.isReleasedWhenClosed = false
+            window.collectionBehavior.insert(.moveToActiveSpace)
+            window.contentViewController = NSHostingController(rootView: LibraryView(model: model, restart: { [weak self] in
+                self?.restartForRecordingAccess()
+            }))
+            window.center()
+            window.setFrameAutosaveName("Audio2TXT.Library")
+            main = window
+        }
+        if let main { bringForward(main) }
+    }
+
+    @objc private func showSettings() {
+        if settings == nil {
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 450),
+                                  styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            window.title = "Настройки Audio2TXT"
+            window.isReleasedWhenClosed = false
+            window.collectionBehavior.insert(.moveToActiveSpace)
+            window.contentViewController = NSHostingController(rootView: SettingsView(model: model, dictation: dictation,
+                                                                                       openRecordingSetup: { [weak self] in
+                self?.model.showRecordingSetup = true
+                self?.showMain()
+            }))
+            window.center()
+            settings = window
+        }
+        if let settings { bringForward(settings) }
+    }
+
+    private func restartForRecordingAccess() {
+        guard canQuit else {
+            model.showRecordingSetup = false
+            model.notice = "Сначала завершите запись или диктовку."
+            return
+        }
+        // Wait for this app to exit before opening the same installed bundle.
+        // Two instances must not load and write the same library during restart.
+        let relaunch = Process()
+        relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
+        relaunch.arguments = ["-c", """
+            while kill -0 "$1" 2>/dev/null; do /bin/sleep 0.1; done
+            exec /usr/bin/open "$2"
+            """, "audio2txt-relaunch", String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundlePath]
+        do {
+            try relaunch.run()
+            NSApp.terminate(nil)
+        } catch {
+            model.showRecordingSetup = false
+            model.failure = "Закройте Audio2TXT через меню в верхней панели и откройте снова."
+        }
+    }
+
+    private func bringForward(_ window: NSWindow) {
+        // Reorder the existing window before activating the app. Activating
+        // first can bring macOS back to the Space where the library was left.
+        if window.isVisible && !window.isOnActiveSpace { window.orderOut(nil) }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.orderFrontRegardless()
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func showCapture() {
+        if capture == nil {
+            let window = makeCapturePanel()
+            window.contentViewController = NSHostingController(rootView: CaptureView(model: model))
+            capture = window
+        }
+        if let capture { fitFloatingPanel(capture) }
+        capture?.orderFrontRegardless()
+        if dictationPanel?.isVisible == true { positionDictationPanel() }
+    }
+
+    private func showMeeting(_ name: String) {
+        let window = meeting ?? makeMeetingPanel()
+        window.setAccessibilityLabel("Автодетект встреч")
+        window.contentViewController = NSHostingController(rootView: MeetingView(model: model, name: name, start: { [weak self] in
+            self?.toggleCapture()
+        }, skip: { [weak self] in
+            self?.model.skipMeetingSuggestion()
+        }))
+        // Size the borderless panel to the rendered card so a long app name
+        // can wrap without clipping the recording and dismiss actions.
+        meeting = window
+        fitFloatingPanel(window)
+        window.orderFrontRegardless()
+        if dictationPanel?.isVisible == true { positionDictationPanel() }
+    }
+
+    private func refreshDictationPanel() {
+        hideDictationPanel?.cancel()
+        if dictation.phase == .idle && dictation.feedback == nil {
+            dictationPanel?.orderOut(nil)
+            return
+        }
+        if dictationPanel == nil {
+            let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                                backing: .buffered, defer: false)
+            configureFloatingPanel(panel)
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.hasShadow = true
+            panel.ignoresMouseEvents = true
+            panel.setAccessibilityLabel("Диктовка Audio2TXT")
+            dictationPanel = panel
+        }
+        guard let panel = dictationPanel else { return }
+        // Keep the focus in the destination app, even while showing feedback.
+        panel.contentViewController = NSHostingController(rootView: DictationBadge(
+            phase: dictation.phase, feedback: dictation.feedback, scale: model.textScale))
+        positionDictationPanel()
+        panel.orderFrontRegardless()
+        if dictation.phase == .idle {
+            hideDictationPanel = Task { [weak panel] in
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                panel?.orderOut(nil)
+            }
+        }
+    }
+
+    private func positionDictationPanel() {
+        guard let panel = dictationPanel else { return }
+        fitFloatingPanel(panel)
+        // Recording and meeting panels occupy the main corner. Leave them
+        // there while the small dictation status uses the next free line.
+        guard let screen = panel.screen else { return }
+        let visible = [capture, meeting].compactMap { $0 }
+            .filter { $0.isVisible && $0.screen == screen }
+        if let bottom = visible.map({ $0.frame.minY }).min() {
+            panel.setFrameTopLeftPoint(NSPoint(x: panel.frame.minX, y: bottom - 8))
+        }
+    }
+
+    private func makeMeetingPanel() -> NSPanel {
+        let window = MeetingPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                                  backing: .buffered, defer: false)
+        window.backgroundColor = .clear
+        window.isOpaque = false
+        window.hasShadow = true
+        window.becomesKeyOnlyIfNeeded = true
+        configureFloatingPanel(window)
+        return window
+    }
+
+    private func makeCapturePanel() -> NSPanel {
+        let window = NSPanel(contentRect: .zero,
+                             styleMask: [.titled, .closable, .utilityWindow, .nonactivatingPanel],
+                             backing: .buffered, defer: false)
+        window.title = "Audio2TXT"
+        window.setAccessibilityLabel("Запись Audio2TXT")
+        configureFloatingPanel(window)
+        return window
+    }
+
+    private func configureFloatingPanel(_ window: NSPanel) {
+        window.hidesOnDeactivate = false
+        window.isReleasedWhenClosed = false
+        window.level = .floating
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    }
+
+    private func fitFloatingPanel(_ panel: NSPanel, screen existingScreen: NSScreen? = nil) {
+        if let view = panel.contentViewController?.view { panel.setContentSize(view.fittingSize) }
+        // The menu bar item can be anywhere, including near the middle of
+        // a wide display. Drop the panel in the corner of the current screen.
+        let mouse = NSEvent.mouseLocation
+        guard let screen = existingScreen ?? NSScreen.screens.first(where: { $0.frame.contains(mouse) })
+                ?? NSScreen.main else { return }
+        panel.setFrameTopLeftPoint(floatingPanelCorner(visible: screen.visibleFrame, width: panel.frame.width))
+    }
+}
+
+func floatingPanelCorner(visible: NSRect, width: CGFloat) -> NSPoint {
+    let inset: CGFloat = 12
+    return NSPoint(x: max(visible.minX + inset, visible.maxX - width - inset), y: visible.maxY - inset)
+}
+
+// Borderless windows cannot become key by default. Allow keyboard focus
+// when needed without making the prompt interrupt the active call app.
+private final class MeetingPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+}
+
+func statusLogo(recording: Bool) -> NSImage {
+    let image = NSImage(size: NSSize(width: 19, height: 18), flipped: true) { rect in
+        // AppKit supplies the menu bar tint. Alpha keeps the three strokes
+        // distinct in both appearances, including when the item is selected.
+        for (index, opacity) in [1.0, 0.79, 0.62].enumerated() {
+            NSColor.black.withAlphaComponent(opacity).setFill()
+            NSBezierPath(cgPath: logoPath(rect.size, index: index).cgPath).fill()
+        }
+        if recording {
+            NSColor.black.setFill()
+            NSBezierPath(ovalIn: NSRect(x: rect.maxX - 5, y: 1.5, width: 4.5, height: 4.5)).fill()
+        }
+        return true
+    }
+    image.isTemplate = true
+    return image
+}

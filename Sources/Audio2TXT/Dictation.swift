@@ -1,0 +1,359 @@
+import AppKit
+import ApplicationServices
+import AVFoundation
+import Combine
+
+enum DictationStart: String, Codable, CaseIterable {
+    case hold, toggle
+    var title: String { self == .hold ? "Удерживать" : "По нажатию" }
+}
+
+enum DictationInsertion: String, Codable, CaseIterable {
+    case after, streaming
+    var title: String { self == .after ? "После окончания" : "По ходу распознавания" }
+}
+
+enum DictationRetention: Int, Codable, CaseIterable {
+    case immediately = 0, minute = 60, fiveMinutes = 300, halfHour = 1800, always = -1
+
+    var title: String {
+        switch self {
+        case .immediately: "Сразу"
+        case .minute: "Через 1 минуту"
+        case .fiveMinutes: "Через 5 минут"
+        case .halfHour: "Через 30 минут"
+        case .always: "Держать в памяти"
+        }
+    }
+
+    func delay(since finished: TimeInterval, now: TimeInterval) -> TimeInterval? {
+        guard self != .always else { return nil }
+        return max(0, finished + Double(rawValue) - now)
+    }
+}
+
+struct DictationSettings: Codable, Equatable {
+    var enabled = false
+    var shortcut: DictationShortcut?
+    var start = DictationStart.hold
+    var insertion = DictationInsertion.after
+    var retention = DictationRetention.minute
+}
+
+@MainActor
+final class Dictation: ObservableObject {
+    enum Phase: String {
+        case idle = ""
+        case permission = "Доступ к микрофону"
+        case listening = "Идёт диктовка"
+        case recognizing = "Распознаём диктовку"
+    }
+
+    private final class Session {
+        let target: DictationTarget?
+        let mode: DictationInsertion
+        var fragments: [String] = []
+        var capture: DictationCapture?
+        var pendingChunks = 0
+        var pendingPastes = 0
+        var inputClosed = false
+        var pasteFailed = false
+        var completedRecognition = false
+
+        init(target: DictationTarget?, mode: DictationInsertion) {
+            self.target = target
+            self.mode = mode
+        }
+    }
+
+    @Published var preferences: DictationSettings {
+        didSet {
+            if let data = try? JSONEncoder().encode(preferences) {
+                defaults.set(data, forKey: Self.settingsKey)
+            }
+            if oldValue.enabled != preferences.enabled || oldValue.shortcut != preferences.shortcut {
+                if !preferences.enabled { abort() }
+                configureShortcut()
+            }
+            if oldValue.retention != preferences.retention { scheduleUnload() }
+        }
+    }
+
+    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var feedback: String?
+    @Published private(set) var shortcutFeedback: String?
+    @Published private(set) var lastText = ""
+    @Published private(set) var assigningShortcut = false
+    @Published private(set) var canInsert = AXIsProcessTrusted()
+    var inProgress: Bool { phase != .idle }
+    var modelsAvailable: Bool {
+        FileManager.default.fileExists(atPath: models.appendingPathComponent("ready").path)
+    }
+
+    private let defaults: UserDefaults
+    private let models: URL
+    private let worker: DictationWorker?
+    private let hotkey = DictationHotKey()
+    private let paste = DictationPaste()
+    private var keyState = DictationKeyState()
+    private var session: Session?
+    private var keyMonitor: Any?
+    private var pendingFunctionShortcut: DictationShortcut?
+    private var lastFinished: TimeInterval?
+    private var unloadTask: Task<Void, Never>?
+
+    private static let settingsKey = "dictationSettings"
+
+    init(models: URL, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        self.models = models
+        if let data = defaults.data(forKey: Self.settingsKey),
+           let saved = try? JSONDecoder().decode(DictationSettings.self, from: data) {
+            preferences = saved
+        } else {
+            preferences = DictationSettings()
+        }
+        worker = Bundle.main.url(forResource: "dictation", withExtension: "py").map {
+            DictationWorker(models: models, script: $0)
+        }
+        hotkey.onKey = { [weak self] pressed in self?.keyChanged(pressed) }
+        configureShortcut()
+    }
+
+    private func configureShortcut() {
+        hotkey.unregister()
+        keyState = DictationKeyState()
+        shortcutFeedback = nil
+        guard !assigningShortcut, preferences.enabled, let shortcut = preferences.shortcut else { return }
+        if shortcut.isFunctionModifier && !AXIsProcessTrusted() {
+            shortcutFeedback = "Для глобальной клавиши Fn разрешите Audio2TXT универсальный доступ."
+        } else if !hotkey.register(shortcut) {
+            shortcutFeedback = shortcut.isFunctionModifier ? "Не удалось подключить клавишу Fn."
+                : "Эту клавишу уже использует система или другое приложение."
+        }
+    }
+
+    func assignShortcut() {
+        guard !assigningShortcut, !inProgress else { return }
+        assigningShortcut = true
+        shortcutFeedback = nil
+        hotkey.unregister()
+        // Listen only inside this app while the shortcut button is armed.
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
+            guard let self else { return event }
+            if event.type == .flagsChanged {
+                guard let pressed = DictationShortcut.functionKeyPressed(in: event) else {
+                    self.pendingFunctionShortcut = nil
+                    return event
+                }
+                // Wait for release so Fn+F1 still assigns F1 on keyboards
+                // where the top row defaults to brightness and media keys.
+                if pressed {
+                    self.pendingFunctionShortcut = DictationShortcut(event)
+                } else if let shortcut = self.pendingFunctionShortcut {
+                    self.acceptShortcut(shortcut)
+                }
+                return nil
+            }
+            self.pendingFunctionShortcut = nil
+            if event.keyCode == 53 { self.finishShortcutAssignment(); return nil }
+            guard let shortcut = DictationShortcut(event) else {
+                self.shortcutFeedback = "Нажмите Fn, F1–F20 или сочетание с ⌘, ⌥ либо ⌃."
+                return nil
+            }
+            self.acceptShortcut(shortcut)
+            return nil
+        }
+    }
+
+    private func acceptShortcut(_ shortcut: DictationShortcut) {
+        // Check Carbon collisions even with dictation off. Bare Fn is a
+        // modifier, so it can be saved before Accessibility is granted.
+        guard shortcut.isFunctionModifier || hotkey.register(shortcut) else {
+            shortcutFeedback = "Эту клавишу уже использует система или другое приложение."
+            return
+        }
+        preferences.shortcut = shortcut
+        finishShortcutAssignment()
+    }
+
+    func finishShortcutAssignment() {
+        guard assigningShortcut else { return }
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        keyMonitor = nil
+        pendingFunctionShortcut = nil
+        assigningShortcut = false
+        configureShortcut()
+    }
+
+    func refreshAccess() {
+        let trusted = AXIsProcessTrusted()
+        guard canInsert != trusted else { return }
+        canInsert = trusted
+        if preferences.shortcut?.isFunctionModifier == true { configureShortcut() }
+    }
+
+    func requestInsertionAccess() {
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
+        _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
+        refreshAccess()
+    }
+
+    private func keyChanged(_ pressed: Bool) {
+        let capturing = phase == .permission || phase == .listening
+        let action = keyState.receive(pressed: pressed, hold: preferences.start == .hold, active: capturing)
+        switch action {
+        case .start:
+            if phase == .idle { begin() }
+        case .finish:
+            finishCapture()
+        case nil:
+            break
+        }
+    }
+
+    private func begin() {
+        feedback = nil
+        guard let worker, modelsAvailable else {
+            feedback = "Скачайте локальную модель в настройках диктовки."
+            return
+        }
+        let session = Session(target: DictationTarget.focused(), mode: preferences.insertion)
+        self.session = session
+        unloadTask?.cancel()
+        unloadTask = nil
+        phase = .permission
+        Task { [weak self, weak session] in
+            let granted = await AVCaptureDevice.requestAccess(for: .audio)
+            guard let self, let session, self.session === session else { return }
+            guard granted else {
+                self.fail("Разрешите Audio2TXT доступ к микрофону в настройках macOS.")
+                return
+            }
+            let capture = DictationCapture { [weak self, weak session] pcm in
+                guard let self, let session, self.session === session else { return }
+                self.decode(pcm, session: session)
+            }
+            do {
+                try capture.start()
+                session.capture = capture
+                self.phase = .listening
+                worker.warm { [weak self, weak session] result in
+                    guard let self, let session, self.session === session else { return }
+                    if case .failure(let error) = result { self.fail(error.localizedDescription) }
+                }
+            } catch {
+                self.fail(error.localizedDescription)
+            }
+        }
+    }
+
+    func finishCapture() {
+        guard let session else { return }
+        guard let capture = session.capture else {
+            // Key release can happen while the system permission sheet is open.
+            // That gesture must not start recording later on its own.
+            self.session = nil
+            phase = .idle
+            scheduleUnload()
+            return
+        }
+        session.capture = nil
+        phase = .recognizing
+        capture.stop(flush: true) { [weak self, weak session] in
+            guard let self, let session, self.session === session else { return }
+            session.inputClosed = true
+            self.finishIfReady(session)
+        }
+    }
+
+    private func decode(_ pcm: Data, session: Session) {
+        session.pendingChunks += 1
+        worker?.recognize(pcm) { [weak self, weak session] result in
+            guard let self, let session, self.session === session else { return }
+            session.pendingChunks -= 1
+            switch result {
+            case .success(let text):
+                if !text.isEmpty {
+                    let prefix = session.fragments.isEmpty ? "" : " "
+                    session.fragments.append(text)
+                    if session.mode == .streaming { self.deliver(prefix + text, session: session) }
+                }
+                self.finishIfReady(session)
+            case .failure(let error):
+                self.fail(error.localizedDescription)
+            }
+        }
+    }
+
+    private func deliver(_ text: String, session: Session) {
+        if session.pasteFailed { return }
+        session.pendingPastes += 1
+        paste.insert(text, into: session.target) { [weak self, weak session] inserted in
+            guard let self, let session, self.session === session else { return }
+            session.pendingPastes -= 1
+            session.pasteFailed = session.pasteFailed || !inserted
+            self.finishIfReady(session)
+        }
+    }
+
+    private func finishIfReady(_ session: Session) {
+        guard session.inputClosed, session.pendingChunks == 0 else { return }
+        if !session.completedRecognition {
+            session.completedRecognition = true
+            lastFinished = ProcessInfo.processInfo.systemUptime
+            let text = session.fragments.joined(separator: " ")
+            if !text.isEmpty { lastText = text }
+            if session.mode == .after, !text.isEmpty { deliver(text, session: session); return }
+        }
+        guard session.pendingPastes == 0 else { return }
+        feedback = session.fragments.isEmpty ? "Речь не распознана."
+            : session.pasteFailed ? "Готовый текст можно скопировать из меню Audio2TXT." : nil
+        self.session = nil
+        phase = .idle
+        scheduleUnload()
+    }
+
+    private func fail(_ message: String) {
+        if let session, !session.fragments.isEmpty { lastText = session.fragments.joined(separator: " ") }
+        abort()
+        feedback = message
+    }
+
+    func copyLastText() {
+        guard !inProgress, !lastText.isEmpty else { return }
+        paste.cancel()
+        let board = NSPasteboard.general
+        board.clearContents()
+        board.setString(lastText, forType: .string)
+    }
+
+    private func scheduleUnload() {
+        unloadTask?.cancel()
+        unloadTask = nil
+        guard session == nil, let lastFinished, let worker,
+              let delay = preferences.retention.delay(since: lastFinished, now: ProcessInfo.processInfo.systemUptime)
+        else { return }
+        if delay == 0 {
+            self.lastFinished = nil
+            worker.unload()
+        } else {
+            unloadTask = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                self?.lastFinished = nil
+                worker.unload()
+            }
+        }
+    }
+
+    func abort() {
+        session?.capture?.stop(flush: false)
+        session = nil
+        unloadTask?.cancel()
+        unloadTask = nil
+        lastFinished = nil
+        worker?.unload()
+        paste.cancel()
+        phase = .idle
+    }
+}

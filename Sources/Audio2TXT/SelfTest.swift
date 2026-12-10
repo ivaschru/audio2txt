@@ -1,0 +1,358 @@
+import AppKit
+import AVFoundation
+import Carbon.HIToolbox
+import PDFKit
+
+@MainActor
+enum SelfTest {
+    static func run() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("audio2txt-test-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let format = AudioMixer.format
+        // Distinct frequencies show whether both inputs are actually present
+        // and whether the system track enters at its own presentation time.
+        for (name, frequency) in [("mic.caf", 440.0), ("system.caf", 880.0)] {
+            let output = try AVAudioFile(forWriting: directory.appendingPathComponent(name), settings: format.settings)
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 48_000)!
+            buffer.frameLength = 48_000
+            for i in 0..<48_000 {
+                buffer.floatChannelData![0][i] = Float(0.15 * sin(2 * .pi * frequency * Double(i) / format.sampleRate))
+            }
+            try output.write(from: buffer)
+        }
+        var saveSteps: [Int] = []
+        let mixed = try AudioMixer.mix(tracks: [.init(filename: "mic.caf", time: 200.0),
+                                                .init(filename: "system.caf", time: 200.5)], directory: directory) {
+            saveSteps.append($0)
+        }
+        guard abs(mixed - 1.5) < 0.001, saveSteps.last == 99,
+              saveSteps == Array(Set(saveSteps)).sorted() else {
+            throw AppError.message("Неверная длительность или ход сохранения двух дорожек.")
+        }
+        let output = try AVAudioFile(forReading: directory.appendingPathComponent("mix.m4a"))
+        let buffer = AVAudioPCMBuffer(pcmFormat: output.processingFormat, frameCapacity: 72_000)!
+        try output.read(into: buffer)
+        func amplitude(_ range: Range<Int>, frequency: Double) -> Double {
+            abs(range.reduce(0.0) { total, i in
+                total + Double(buffer.floatChannelData![0][i]) * sin(2 * .pi * frequency * Double(i) / format.sampleRate)
+            }) * 2 / Double(range.count)
+        }
+        guard amplitude(7000..<16000, frequency: 880) < 0.015,
+              amplitude(30000..<42000, frequency: 880) > 0.1,
+              amplitude(30000..<42000, frequency: 440) > 0.1,
+              amplitude(51000..<64000, frequency: 440) < 0.015 else {
+            throw AppError.message("Сведение нарушило взаимный сдвиг дорожек.")
+        }
+
+        let cues = (0..<120).map {
+            Transcript.Cue(start: $0 * 2000, end: $0 * 2000 + 1000, speaker: "s\($0 % 3)", text: "Реплика \($0 + 1)")
+        }
+        let input = Transcript(speakers: ["s0": "Первый", "s1": "Второй", "s2": "Третий"], cues: cues)
+        let json = try JSONEncoder().encode(input)
+        let decoded = try JSONDecoder().decode(Transcript.self, from: json)
+        guard decoded == input else { throw AppError.message("Длинная расшифровка не прошла проверку сохранения.") }
+        try checkExport(input)
+        try checkRemoval(input, in: directory)
+        try checkRetention(input, in: directory)
+        try checkTrashRetention(input, in: directory)
+        try checkMeterCadence()
+        try checkMeetingSuggestions()
+        try checkRecordingAccess()
+        try checkDictation()
+        try checkFloatingPanels()
+    }
+
+    private static func checkRecordingAccess() throws {
+        // Verify the four launch cases without requesting any permissions on
+        // the build machine or modifying the actual app's saved decisions.
+        for microphone in [AVAuthorizationStatus.authorized, .notDetermined, .denied, .restricted] {
+            for systemAudio in [false, true] {
+                let access = RecordingAccess(microphone: microphone, systemAudio: systemAudio)
+                let needsSetup = microphone != .authorized || !systemAudio
+                guard access.ready == !needsSetup,
+                      access.shouldOfferSetup(alreadyOffered: false) == needsSetup,
+                      !access.shouldOfferSetup(alreadyOffered: true) else {
+                    throw AppError.message("Экран разрешений показан при неверном состоянии доступа.")
+                }
+            }
+        }
+    }
+
+    private static func checkDictation() throws {
+        let defaults = DictationSettings()
+        guard defaults.insertion == .after, defaults.retention == .minute,
+              defaults.start == .hold, !defaults.enabled,
+              defaults.retention.delay(since: 100, now: 130) == 30,
+              defaults.retention.delay(since: 130, now: 131) == 59,
+              DictationRetention.always.delay(since: 100, now: 130) == nil,
+              DictationRetention.immediately.delay(since: 100, now: 130) == 0,
+              DictationRetention.fiveMinutes.delay(since: 100, now: 130) == 270,
+              DictationRetention.halfHour.delay(since: 100, now: 130) == 1770 else {
+            throw AppError.message("Значения по умолчанию или выгрузка модели диктовки неверны.")
+        }
+        func modifierEvent(code: UInt16, flags: NSEvent.ModifierFlags) -> NSEvent? {
+            guard let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: true) else {
+                return nil
+            }
+            event.type = .flagsChanged
+            event.flags = flags.contains(.function) ? .maskSecondaryFn : []
+            return NSEvent(cgEvent: event)
+        }
+        guard let fnDown = modifierEvent(code: UInt16(kVK_Function), flags: .function),
+              let fnUp = modifierEvent(code: UInt16(kVK_Function), flags: []),
+              let other = modifierEvent(code: UInt16(kVK_Shift), flags: .function),
+              DictationShortcut(fnDown)?.title == "Fn",
+              DictationShortcut.functionKeyPressed(in: fnDown) == true,
+              DictationShortcut.functionKeyPressed(in: fnUp) == false,
+              DictationShortcut(other) == nil else {
+            throw AppError.message("Назначение горячей клавиши не распознаёт отдельные нажатие и отпускание Fn.")
+        }
+        var keys = DictationKeyState()
+        guard keys.receive(pressed: true, hold: true, active: false) == .start,
+              keys.receive(pressed: true, hold: true, active: true) == nil,
+              keys.receive(pressed: false, hold: true, active: true) == .finish,
+              keys.receive(pressed: true, hold: false, active: false) == .start,
+              keys.receive(pressed: false, hold: false, active: true) == nil,
+              keys.receive(pressed: true, hold: false, active: true) == .finish else {
+            throw AppError.message("Горячая клавиша диктовки неверно обрабатывает удержание или повторное нажатие.")
+        }
+
+        // A live phrase is delivered after a pause. Leading silence alone
+        // produces nothing, and releasing the key flushes the remaining speech.
+        var chunker = DictationChunker()
+        let quiet = Array(repeating: Float.zero, count: 10_000)
+        let signal = Array(repeating: Float(0.1), count: 4_000)
+        guard quiet.withUnsafeBufferPointer({ chunker.append($0) }) == nil,
+              chunker.finish() == nil,
+              signal.withUnsafeBufferPointer({ chunker.append($0) }) == nil,
+              quiet.withUnsafeBufferPointer({ chunker.append($0) })?.count == 18_000,
+              signal.withUnsafeBufferPointer({ chunker.append($0) }) == nil,
+              chunker.finish()?.count == 4_000 else {
+            throw AppError.message("Разбиение диктовки потеряло начало фразы или её хвост.")
+        }
+    }
+
+    private static func checkFloatingPanels() throws {
+        let desktop = NSRect(x: 0, y: 0, width: 1710, height: 980)
+        let leftDisplay = NSRect(x: -1440, y: 45, width: 1410, height: 850)
+        guard floatingPanelCorner(visible: desktop, width: 354) == NSPoint(x: 1344, y: 968),
+              floatingPanelCorner(visible: leftDisplay, width: 322) == NSPoint(x: -364, y: 883) else {
+            throw AppError.message("Плавающие окна должны открываться в правом верхнем углу рабочего экрана.")
+        }
+    }
+
+    private static func checkMeterCadence() throws {
+        var meter = MeterSampler()
+        _ = meter.record(0, channel: \.microphone, now: 10)
+        let early = meter.record(0.8, channel: \.system, now: 10.1)
+        let first = meter.record(0.2, channel: \.microphone, now: 10.21)
+        let second = meter.record(0.1, channel: \.system, now: 10.41)
+        let numberOnly = meter.record(0.3, channel: \.microphone, now: 10.51)
+        let third = meter.record(0.2, channel: \.microphone, now: 10.61)
+        guard early == nil, first?.bars.system == 0.8, first?.numbers.system == 0,
+              second?.bars.system == 0.1, second?.numbers.system == 0,
+              numberOnly?.bars.system == 0.1, numberOnly?.numbers.system == 0.8,
+              third?.bars.microphone == 0.3, third?.numbers.system == 0.8 else {
+            throw AppError.message("Шкалы и цифры обновляются с неверным интервалом.")
+        }
+    }
+
+    private static func checkMeetingSuggestions() throws {
+        let cases: [(String, String, String?)] = [
+            ("com.apple.WebKit.GPU", "", "com.apple.Safari"),
+            ("com.apple.avconferenced", "", "com.apple.FaceTime"),
+            ("com.google.Chrome.helper", "", "com.google.Chrome"),
+            ("com.tdesktop.Telegram.framework.AudioService", "", "com.tdesktop.Telegram"),
+            ("org.electron.helper", "/Applications/Yandex.Telemost.app/Contents/MacOS/Telemost",
+             "ru.yandex.desktop.telemost"),
+            ("org.electron.helper", "/Applications/G-Space.app/Contents/MacOS/G-Space",
+             "ru.darkseer.gspace.desktop"),
+            ("com.apple.DictationIM", "", nil),
+            ("com.apple.replayd", "", nil),
+            ("replayd", "/usr/libexec/replayd", nil),
+            ("com.apple.VoiceMemos", "", nil),
+            ("ru.audio2txt.macos", "", nil),
+        ]
+        for (bundle, path, expected) in cases {
+            guard MeetingDetector.callApplication(bundle: bundle, path: path) == expected else {
+                throw AppError.message("Неверно определён источник звонка: \(bundle).")
+            }
+        }
+
+        // Test the clock explicitly: a short capture, a skipped prompt, and a
+        // live call that outlasts the card must each leave different state.
+        let safari = ["com.apple.Safari"]
+        var detector = MeetingDetector.Suggestions()
+        guard detector.observe(safari, recording: false, now: 0) == nil,
+              detector.observe([], recording: false, now: 2) == nil,
+              detector.observe(safari, recording: false, now: 4) == nil,
+              detector.observe(safari, recording: false, now: 7.99) == nil,
+              detector.observe(safari, recording: false, now: 8) == .show(safari[0]),
+              detector.dismiss(),
+              detector.observe(safari, recording: false, now: 10) == nil,
+              detector.observe([], recording: false, now: 12) == nil,
+              detector.observe(safari, recording: false, now: 14) == nil,
+              detector.observe(safari, recording: false, now: 18) == .show(safari[0]),
+              detector.observe(safari, recording: false, now: 47.99) == nil,
+              detector.observe(safari, recording: false, now: 48) == .dismiss,
+              detector.observe(safari, recording: false, now: 50) == nil,
+              detector.observe([], recording: false, now: 52) == nil,
+              detector.observe(safari, recording: true, now: 54) == nil,
+              detector.observe(safari, recording: true, now: 58) == nil,
+              detector.observe(safari, recording: false, now: 60) == .show(safari[0]),
+              detector.observe([], recording: false, now: 62) == .dismiss else {
+            throw AppError.message("Подсказка звонка нарушила задержку или повторно открылась в том же звонке.")
+        }
+    }
+
+    private static func checkRetention(_ text: Transcript, in directory: URL) throws {
+        let root = directory.appendingPathComponent("retention")
+        let now = Date()
+        let old = Calendar.current.date(byAdding: .day, value: -8, to: now)!
+        let expired = Item(title: "Старая запись", duration: 240, audioFile: "mix.m4a",
+                           localText: text, transcriptionSavedAt: old)
+        let legacy = Item(title: "Без даты расшифровки", duration: 240, audioFile: "import.wav", localText: text)
+        let pending = Item(title: "Без расшифровки", duration: 240, audioFile: "import.wav", transcriptionSavedAt: old)
+        let cabinet = Item(title: "Копия из кабинета", duration: 240, audioFile: "cabinet.mp3",
+                           localText: text, transcriptionSavedAt: old)
+        let originals = [expired, legacy, pending, cabinet]
+        for item in originals {
+            let folder = root.appendingPathComponent(item.id.uuidString)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data([1]).write(to: folder.appendingPathComponent(item.audioFile!))
+            if item.id == expired.id {
+                for track in ["microphone.caf", "system.caf"] { try Data([2]).write(to: folder.appendingPathComponent(track)) }
+            }
+        }
+        try JSONEncoder().encode(originals).write(to: root.appendingPathComponent("library.json"))
+        let model = Library(libraryRoot: root, restoreAccount: false)
+        model.applyAudioRetention(.never, now: now)
+        guard model.items.filter({ $0.audioFile != nil }).count == originals.count else {
+            throw AppError.message("Режим «Никогда не удалять» изменил библиотеку.")
+        }
+        model.applyAudioRetention(.sevenDays, now: now)
+        let saved = model.items.first { $0.id == expired.id }
+        let remaining = model.items.filter { $0.id != expired.id }
+        let retired = root.appendingPathComponent(expired.id.uuidString)
+        guard saved?.audioFile == nil, saved?.localText == text, saved?.audioCleanup == nil,
+              remaining.allSatisfy({ $0.audioFile != nil }),
+              remaining.first(where: { $0.id == legacy.id })?.transcriptionSavedAt == now,
+              try FileManager.default.contentsOfDirectory(atPath: retired.path).isEmpty else {
+            throw AppError.message("Проверка срока хранения аудио не прошла.")
+        }
+    }
+
+    private static func checkRemoval(_ text: Transcript, in directory: URL) throws {
+        let root = directory.appendingPathComponent("library")
+        let item = Item(title: "Проверка удаления", duration: 240, audioFile: "import.wav", localText: text,
+                        links: ["test-owner": .init(id: "test-job", version: 1, audio: false)])
+        let recording = root.appendingPathComponent(item.id.uuidString)
+        try FileManager.default.createDirectory(at: recording, withIntermediateDirectories: true)
+        let copiedAudio = recording.appendingPathComponent("import.wav")
+        let original = directory.appendingPathComponent("original.wav")
+        try Data([1, 2, 3]).write(to: original)
+        try FileManager.default.copyItem(at: original, to: copiedAudio)
+        try JSONEncoder().encode([item]).write(to: root.appendingPathComponent("library.json"))
+        var library = Library(libraryRoot: root, restoreAccount: false)
+        library.removeFromMac(item.id)
+        guard library.visibleItems.isEmpty, library.undoRemoval == item.id,
+              library.recentlyRemoved.first?.id == item.id,
+              FileManager.default.fileExists(atPath: copiedAudio.path) else {
+            throw AppError.message("Не удалось обратимо убрать запись из библиотеки.")
+        }
+        library = Library(libraryRoot: root, restoreAccount: false)
+        library.restoreRecording(item.id)
+        guard library.visibleItems.first?.localText == text, library.recentlyRemoved.isEmpty else {
+            throw AppError.message("Недавно удалённая запись потерялась после перезапуска.")
+        }
+        library.removeFromMac(item.id)
+        library.eraseRecording(item.id)
+        library = Library(libraryRoot: root, restoreAccount: false)
+        guard library.visibleItems.isEmpty, library.recentlyRemoved.isEmpty,
+              library.items.first?.links["test-owner"]?.id == "test-job",
+              library.items.first?.localText == nil,
+              !FileManager.default.fileExists(atPath: copiedAudio.path),
+              FileManager.default.fileExists(atPath: original.path) else {
+            throw AppError.message("Окончательное удаление нарушило границы локальной копии.")
+        }
+    }
+
+    private static func checkTrashRetention(_ text: Transcript, in directory: URL) throws {
+        let root = directory.appendingPathComponent("trash-retention")
+        let now = Date()
+        let sevenDays: TimeInterval = 7 * 24 * 60 * 60
+        var fresh = Item(title: "Новая запись", duration: 10, audioFile: "import.wav",
+                         localText: text, links: ["test-owner": .init(id: "saved-in-cabinet", version: 1, audio: true)])
+        fresh.moveToTrash(at: now.addingTimeInterval(-sevenDays))
+        let legacy = Item(title: "Из прежней версии", duration: 10, audioFile: "import.wav",
+                          localText: text, trashedAt: now.addingTimeInterval(-30 * 24 * 60 * 60))
+        let active = Item(title: "Активная запись", duration: 10, audioFile: "import.wav", localText: text)
+
+        for item in [fresh, legacy, active] {
+            let folder = root.appendingPathComponent(item.id.uuidString)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data([1]).write(to: folder.appendingPathComponent("import.wav"))
+        }
+        try JSONEncoder().encode([fresh, legacy, active]).write(to: root.appendingPathComponent("library.json"))
+
+        var model = Library(libraryRoot: root, restoreAccount: false)
+        model.applyTrashRetention(now: now.addingTimeInterval(-1))
+        let legacyDeadline = now.addingTimeInterval(sevenDays - 1)
+        guard model.recentlyRemoved.count == 2,
+              model.recentlyRemoved.first(where: { $0.id == legacy.id })?.trashExpiresAt == legacyDeadline else {
+            throw AppError.message("Срок удаления не выдержан или старой записи не дано семь дней.")
+        }
+
+        model = Library(libraryRoot: root, restoreAccount: false)
+        model.applyTrashRetention(now: now)
+        let tombstone = model.items.first { $0.id == fresh.id }
+        guard tombstone?.erasedAt != nil, tombstone?.localText == nil,
+              tombstone?.links["test-owner"]?.id == "saved-in-cabinet",
+              !FileManager.default.fileExists(atPath: root.appendingPathComponent(fresh.id.uuidString).path),
+              model.recentlyRemoved.first?.trashExpiresAt == legacyDeadline,
+              model.visibleItems.map(\.id) == [active.id] else {
+            throw AppError.message("Через семь дней нужно удалить только просроченную копию с Mac.")
+        }
+        model.restoreRecording(legacy.id)
+        model.applyTrashRetention(now: legacyDeadline)
+        guard let restored = model.visibleItems.first(where: { $0.id == legacy.id }),
+              restored.localText == text, restored.trashExpiresAt == nil,
+              FileManager.default.fileExists(atPath: root.appendingPathComponent(legacy.id.uuidString).path) else {
+            throw AppError.message("Восстановленная запись попала под очистку корзины.")
+        }
+    }
+
+    private static func checkExport(_ input: Transcript) throws {
+        let title = "Пилотная встреча"
+        let export = TranscriptExport(input, title: title, includeSpeakers: true, includeTimes: true)
+        func check(_ condition: Bool, _ subject: String) throws {
+            if !condition { throw AppError.message("Не прошла проверка экспорта \(subject).") }
+        }
+
+        let plain = String(decoding: try export.data(for: .txt), as: UTF8.self)
+        try check(plain.contains("[00:00:00.000] Первый: Реплика 1") && plain.contains("Реплика 120"), "TXT")
+        let doc = try NSAttributedString(data: export.data(for: .docx),
+                                         options: [.documentType: NSAttributedString.DocumentType.officeOpenXML],
+                                         documentAttributes: nil)
+        try check(doc.string.contains("Первый: Реплика 1") && doc.string.contains("Реплика 120"), "DOCX")
+        let pdf = PDFDocument(data: try export.data(for: .pdf))
+        try check((pdf?.pageCount ?? 0) > 1 && pdf?.string?.contains("Реплика 120") == true, "PDF")
+        let srt = String(decoding: try export.data(for: .srt), as: UTF8.self)
+        try check(srt.hasPrefix("1\n00:00:00,000 --> 00:00:01,000") && srt.contains("\n120\n"), "SRT")
+        let vtt = String(decoding: try export.data(for: .vtt), as: UTF8.self)
+        try check(vtt.hasPrefix("WEBVTT\n\n1\n00:00:00.000 --> 00:00:01.000") && vtt.contains("\n120\n"), "VTT")
+
+        let literal = Transcript.Cue(start: 3_600_001, end: 3_601_001, speaker: nil, text: " =1+1; \"текст\" <тег>")
+        let noSpeakers = TranscriptExport(.init(speakers: input.speakers, cues: input.cues + [literal]),
+                                         title: title, includeSpeakers: false, includeTimes: false)
+        let csv = String(decoding: try noSpeakers.data(for: .csv), as: UTF8.self)
+        try check(csv.hasPrefix("\u{FEFF}Начало;Конец;Говорящий;Текст") &&
+                  csv.contains("01:00:00.001;01:00:01.001;\"\";\"' =1+1; \"\"текст\"\" <тег>\"") &&
+                  !csv.contains("Первый"), "CSV")
+        let json = try JSONSerialization.jsonObject(with: noSpeakers.data(for: .json)) as? [String: Any]
+        let rows = json?["cues"] as? [[String: Any]]
+        try check(json?["title"] as? String == title && rows?.count == 121 &&
+                  rows?.first?["speaker"] is NSNull && rows?.last?["start_ms"] as? Int == literal.start, "JSON")
+    }
+}

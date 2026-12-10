@@ -1,0 +1,305 @@
+import AppKit
+import CryptoKit
+import Security
+
+struct Transcript: Codable, Equatable {
+    struct Cue: Codable, Equatable {
+        let start: Int
+        let end: Int
+        let speaker: String?
+        let text: String
+    }
+    let speakers: [String: String]
+    let cues: [Cue]
+}
+
+struct CloudEntry: Codable {
+    let id: String
+    let title: String
+    let duration: Int
+    let created: Double
+    let version: Int
+    let audio: Bool
+    // Present only when this account previously uploaded a native document.
+    // Old servers and recordings created on the web omit the identifier.
+    let localId: UUID?
+}
+
+struct CloudDocument: Decodable {
+    let entry: CloudEntry
+    let document: Transcript
+}
+
+struct CloudAccount: Codable {
+    let accessToken: String
+    let expiresIn: Int
+    let accountId: String
+    let email: String
+}
+
+struct CloudJob: Decodable {
+    let jobId: String
+    let state: String
+    let message: String
+    let priceKopecks: Int?
+}
+
+struct HTTPFailure: LocalizedError {
+    let status: Int
+    let message: String
+    var errorDescription: String? { message }
+}
+
+@MainActor
+final class Cloud {
+    private static let defaultOrigin = "https://audio2txt.ru"
+    // A launch argument lets the exact same build run against the isolated server
+    // during development. Production traffic always uses the canonical HTTPS origin.
+    let origin: URL
+    private let session: URLSession
+    private let client = "audio2txt-mac"
+    private let callback = "ru.audio2txt.macos:/oauth/callback"
+    private var pendingLogin: (state: String, verifier: String)?
+
+    init() {
+        let local = UserDefaults.standard.string(forKey: "testCloudPort").flatMap(UInt16.init)
+        origin = URL(string: local.map { "http://127.0.0.1:\($0)" } ?? Self.defaultOrigin)!
+        // The API is bearer-only. Keep its cookies and caches independent from
+        // the system browser and disable redirects so credentials stay on this origin.
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.timeoutIntervalForRequest = 80
+        session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
+    }
+
+    private var keychain: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "ru.audio2txt.macos.oauth",
+         kSecAttrAccount as String: origin.absoluteString]
+    }
+
+    func restore() -> CloudAccount? {
+        var query = keychain
+        query[kSecReturnData as String] = true
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data else { return nil }
+        return try? decoder().decode(CloudAccount.self, from: data)
+    }
+
+    func forget() throws {
+        let status = SecItemDelete(keychain as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw AppError.message("Не удалось удалить сеанс из Связки ключей (\(status)).")
+        }
+    }
+
+    private func persist(_ account: CloudAccount) throws {
+        let data = try JSONEncoder().encode(account)
+        let fields = [kSecValueData as String: data]
+        var status = SecItemUpdate(keychain as CFDictionary, fields as CFDictionary)
+        if status == errSecItemNotFound {
+            status = SecItemAdd(keychain.merging(fields) { _, value in value } as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else {
+            throw AppError.message("Не удалось сохранить сеанс в Связке ключей (\(status)).")
+        }
+    }
+
+    func beginSignIn(openBrowser: (URL) -> Bool = { NSWorkspace.shared.open($0) }) throws {
+        let state = try randomToken()
+        let verifier = try randomToken()
+        let challenge = base64URL(Data(SHA256.hash(data: Data(verifier.utf8))))
+        var url = URLComponents(url: url("/api/v1/macos/authorize"), resolvingAgainstBaseURL: false)!
+        url.queryItems = ["response_type": "code", "client_id": client, "redirect_uri": callback, "state": state,
+                          "code_challenge": challenge, "code_challenge_method": "S256", "browser_handoff": "1"].map {
+            URLQueryItem(name: $0.key, value: $0.value)
+        }
+        // Launch Services opens the ordinary browser. A new click supersedes
+        // an abandoned tab, so waiting for the browser never locks the UI.
+        pendingLogin = (state, verifier)
+        if !openBrowser(url.url!) {
+            pendingLogin = nil
+            throw AppError.message("Не удалось открыть браузер для входа в Audio2TXT.")
+        }
+    }
+
+    func finishSignIn(_ result: URL) async throws -> CloudAccount? {
+        guard let pending = pendingLogin,
+              var response = URLComponents(url: result, resolvingAgainstBaseURL: false) else { return nil }
+        let values = response.queryItems ?? []
+        response.query = nil
+        // A custom URL scheme can be opened by any web page. Only the exact
+        // redirect and state for this in-memory attempt may redeem a code.
+        guard response.string == callback,
+              values.first(where: { $0.name == "state" })?.value == pending.state else { return nil }
+        pendingLogin = nil
+        if values.first(where: { $0.name == "error" })?.value == "access_denied" { return nil }
+        guard let code = values.first(where: { $0.name == "code" })?.value else {
+            throw AppError.message("Сайт Audio2TXT не вернул код входа.")
+        }
+        let data = try JSONSerialization.data(withJSONObject: [
+            "client_id": client, "grant_type": "authorization_code", "redirect_uri": callback,
+            "code": code, "code_verifier": pending.verifier
+        ])
+        let account: CloudAccount = try await send("/api/v1/macos/token", method: "POST", data: data)
+        try persist(account)
+        return account
+    }
+
+    func revoke(_ account: CloudAccount) async throws {
+        struct Result: Decodable { let ok: Bool }
+        let _: Result = try await send("/api/v1/macos/revoke", method: "POST", account: account)
+    }
+
+    func entries(account: CloudAccount, after: String?) async throws -> [CloudEntry] {
+        struct Page: Decodable { let entries: [CloudEntry] }
+        let suffix = after.map { "?after=\($0)" } ?? ""
+        let page: Page = try await send("/api/v1/macos/library" + suffix, account: account)
+        return page.entries
+    }
+
+    func document(_ id: String, account: CloudAccount) async throws -> CloudDocument {
+        try await send("/api/v1/macos/library/\(id)", account: account)
+    }
+
+    func remove(_ id: String, account: CloudAccount) async throws {
+        struct Receipt: Decodable { let ok: Bool }
+        let receipt: Receipt = try await send("/api/v1/macos/library/\(id)", method: "DELETE", account: account)
+        guard receipt.ok else { throw AppError.message("Кабинет не подтвердил удаление.") }
+    }
+
+    func download(_ id: String, account: CloudAccount) async throws -> URL {
+        let request = makeRequest("/api/v1/macos/library/\(id)/audio", account: account)
+        let (temporary, response) = try await session.download(for: request)
+        try check(response, data: nil)
+        let safe = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp3")
+        try FileManager.default.moveItem(at: temporary, to: safe)
+        return safe
+    }
+
+    func saveText(id: UUID, title: String, duration: Int, document: Transcript,
+                  account: CloudAccount) async throws -> CloudEntry {
+        struct Payload: Encodable { let title: String; let duration: Int; let document: Transcript }
+        let data = try JSONEncoder().encode(Payload(title: title, duration: duration, document: document))
+        return try await send("/api/v1/macos/library/\(id.uuidString.lowercased())", method: "PUT", data: data, account: account)
+    }
+
+    func job(_ id: String, account: CloudAccount) async throws -> CloudJob {
+        try await send("/api/v1/jobs/\(id)", account: account)
+    }
+
+    func start(_ id: String, account: CloudAccount) async throws {
+        struct Result: Decodable { let ok: Bool }
+        let _: Result = try await send("/api/v1/macos/jobs/\(id)/start", method: "POST", account: account)
+    }
+
+    func upload(_ file: URL, title: String, distinguishSpeakers: Bool, account: CloudAccount, progress: (Double) -> Void) async throws -> String {
+        struct Upload: Decodable { let uploadId: String; let offset: Int; let chunkSize: Int }
+        struct Offset: Decodable { let offset: Int }
+        struct Finished: Decodable { let jobId: String }
+        let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        let fingerprint = try await Task.detached(priority: .utility) {
+            let handle = try FileHandle(forReadingFrom: file)
+            defer { try? handle.close() }
+            var hash = SHA256()
+            while let block = try handle.read(upToCount: 1024 * 1024), !block.isEmpty { hash.update(data: block) }
+            return hash.finalize().map { String(format: "%02x", $0) }.joined()
+        }.value
+        let fields = try JSONSerialization.data(withJSONObject: [
+            "name": String(title.prefix(140)) + "." + file.pathExtension,
+            "size": size, "fingerprint": fingerprint, "speakers": distinguishSpeakers
+        ])
+        let upload: Upload = try await send("/api/v1/uploads", method: "POST", data: fields, account: account)
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        var offset = upload.offset
+        while offset < size {
+            try handle.seek(toOffset: UInt64(offset))
+            guard let block = try handle.read(upToCount: min(size - offset, upload.chunkSize)), !block.isEmpty else {
+                throw AppError.message("Файл изменился во время отправки.")
+            }
+            var request = makeRequest("/api/v1/uploads/\(upload.uploadId)", method: "PATCH", account: account)
+            request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+            request.setValue(String(offset), forHTTPHeaderField: "Upload-Offset")
+            request.httpBody = block
+            let (data, response) = try await session.data(for: request)
+            let current: Offset
+            if (response as? HTTPURLResponse)?.statusCode == 409, let server = try? decoder().decode(Offset.self, from: data) {
+                current = server
+            } else {
+                try check(response, data: data)
+                current = try decoder().decode(Offset.self, from: data)
+            }
+            guard current.offset > offset, current.offset <= size else {
+                throw AppError.message("Сервер не подтвердил следующий блок. Повторите отправку.")
+            }
+            offset = current.offset
+            progress(Double(offset) / Double(size))
+        }
+        let finished: Finished = try await send("/api/v1/uploads/\(upload.uploadId)/finish", method: "POST", account: account)
+        return finished.jobId
+    }
+
+    func editor(_ id: String) -> URL { url("/audio/editor/\(id)") }
+    func cabinet() -> URL { url("/audio/library") }
+
+    private func makeRequest(_ path: String, method: String = "GET", account: CloudAccount?) -> URLRequest {
+        var request = URLRequest(url: url(path))
+        request.httpMethod = method
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let account { request.setValue("Bearer \(account.accessToken)", forHTTPHeaderField: "Authorization") }
+        return request
+    }
+
+    private func url(_ path: String) -> URL { URL(string: path, relativeTo: origin)!.absoluteURL }
+
+    private func send<T: Decodable>(_ path: String, method: String = "GET", data: Data? = nil,
+                                    account: CloudAccount? = nil) async throws -> T {
+        var request = makeRequest(path, method: method, account: account)
+        if let data {
+            request.httpBody = data
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        let (body, response) = try await session.data(for: request)
+        try check(response, data: body)
+        do { return try decoder().decode(T.self, from: body) }
+        catch { throw AppError.message("Audio2TXT вернул неожиданный ответ. Проверьте версию API.") }
+    }
+
+    private func check(_ response: URLResponse, data: Data?) throws {
+        guard let http = response as? HTTPURLResponse else { throw AppError.message("Нет ответа Audio2TXT.") }
+        guard (200..<300).contains(http.statusCode) else {
+            let fields = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let message = switch http.statusCode {
+            case 401: "Сеанс Audio2TXT истёк. Войдите снова."
+            case 404: "Запрошенная запись или функция пока недоступна на Audio2TXT."
+            default: fields?["error"] as? String ?? "Audio2TXT вернул ошибку \(http.statusCode)."
+            }
+            throw HTTPFailure(status: http.statusCode, message: message)
+        }
+    }
+
+    private func decoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return decoder
+    }
+
+    private func randomToken() throws -> String {
+        var buffer = Data(count: 32)
+        let result = buffer.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, $0.count, $0.baseAddress!) }
+        guard result == errSecSuccess else { throw AppError.message("Не удалось создать защищённый запрос входа.") }
+        return base64URL(buffer)
+    }
+
+    private func base64URL(_ data: Data) -> String {
+        data.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    }
+}
+
+private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}

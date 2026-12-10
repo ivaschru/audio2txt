@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>ru</string>
+	<key>CFBundleDisplayName</key>
+	<string>Audio2TXT</string>
+	<key>CFBundleExecutable</key>
+	<string>Audio2TXT</string>
+	<key>CFBundleIconFile</key>
+	<string>Audio2TXT</string>
+	<key>CFBundleIdentifier</key>
+	<string>ru.audio2txt.macos</string>
+	<key>CFBundleName</key>
+	<string>Audio2TXT</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0.1</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>ru.audio2txt.macos</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>ru.audio2txt.macos</string>
+			</array>
+		</dict>
+	</array>
+	<key>CFBundleVersion</key>
+	<string>25</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>15.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Audio2TXT записывает звук других приложений, чтобы слышать собеседников.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Audio2TXT записывает ваш голос после нажатия «Старт записи».</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>Audio2TXT использует ScreenCaptureKit для записи системного звука. Изображение экрана не сохраняется.</string>
+	<key>SUAllowsAutomaticUpdates</key>
+	<true/>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUFeedURL</key>
+	<string>https://audio2txt.ru/audio/assets/macos/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>7r1N8SZ59IZqRBT8Cp4J6zCRaLLXTlR4GPlbdhGMd4o=</string>
+	<key>SURequireSignedFeed</key>
+	<true/>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
+</dict>
+</plist>
