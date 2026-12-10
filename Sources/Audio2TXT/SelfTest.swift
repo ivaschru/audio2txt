@@ -2,10 +2,28 @@ import AppKit
 import AVFoundation
 import Carbon.HIToolbox
 import PDFKit
+import Sparkle
 
 @MainActor
 enum SelfTest {
+    private static func checkUpdateSources() throws {
+        let noNetwork = NSError(domain: SUSparkleErrorDomain, code: Int(SUError.downloadError.rawValue),
+                                userInfo: [NSUnderlyingErrorKey: URLError(.cannotConnectToHost)])
+        let badCertificate = NSError(domain: SUSparkleErrorDomain, code: Int(SUError.downloadError.rawValue),
+                                     userInfo: [NSUnderlyingErrorKey: URLError(.serverCertificateUntrusted)])
+        let badSignature = NSError(domain: SUSparkleErrorDomain, code: Int(SUError.signatureError.rawValue))
+        guard UpdateSources.feed(mirrored: false).hasPrefix("https://github.com/"),
+              UpdateSources.feed(mirrored: true).hasPrefix("https://audio2txt.ru/"),
+              UpdateSources.mirrorCanHelp(with: noNetwork),
+              !UpdateSources.mirrorCanHelp(with: badCertificate),
+              !UpdateSources.mirrorCanHelp(with: badSignature),
+              !UpdateSources.mirrorCanHelp(with: nil) else {
+            throw AppError.message("Неверный выбор основного или резервного канала обновлений.")
+        }
+    }
+
     static func run() throws {
+        try checkUpdateSources()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("audio2txt-test-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }

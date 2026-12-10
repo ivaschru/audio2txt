@@ -44,6 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
     private var errors: AnyCancellable?
     private var recordingSetup: AnyCancellable?
     private var updates: SPUStandardUpdaterController!
+    private var usingUpdateMirror = false
     private var updateReadiness: AnyCancellable?
     private var appearanceChanges: AnyCancellable?
     private var scaleChanges: AnyCancellable?
@@ -259,6 +260,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
 
     @objc private func toggleAutomaticUpdates() {
         updates.updater.automaticallyDownloadsUpdates.toggle()
+    }
+
+    func feedURLString(for updater: SPUUpdater) -> String? {
+        UpdateSources.feed(mirrored: usingUpdateMirror)
+    }
+
+    func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
+        let finishedOnMirror = usingUpdateMirror
+        usingUpdateMirror = false
+        guard !finishedOnMirror, UpdateSources.mirrorCanHelp(with: error) else { return }
+
+        // Let Sparkle unwind its driver before retrying. Keep the chosen
+        // feed for the whole retry so the enclosure also comes from the
+        // mirror. A later check always starts with GitHub again.
+        Task { @MainActor [weak self] in
+            guard let self, updater.canCheckForUpdates, !updater.sessionInProgress else { return }
+            self.usingUpdateMirror = true
+            switch updateCheck {
+            case .updates: updater.checkForUpdates()
+            case .updatesInBackground: updater.checkForUpdatesInBackground()
+            case .updateInformation: updater.checkForUpdateInformation()
+            @unknown default:
+                self.usingUpdateMirror = false
+            }
+        }
     }
 
     func updater(_ updater: SPUUpdater, shouldPostponeRelaunchForUpdate item: SUAppcastItem,

@@ -1,0 +1,42 @@
+import Foundation
+import Sparkle
+
+enum UpdateSources {
+    static let primary = "https://github.com/ivaschru/audio2txt-mac/releases/latest/download"
+    static let mirror = "https://audio2txt.ru/audio/assets/macos"
+
+    static func feed(mirrored: Bool) -> String {
+        #if arch(arm64)
+        let architecture = "arm64"
+        #else
+        let architecture = "x86_64"
+        #endif
+        return "\(mirrored ? mirror : primary)/appcast-\(architecture).xml"
+    }
+
+    static func mirrorCanHelp(with error: Error?) -> Bool {
+        guard var failure = error.map({ $0 as NSError }),
+              isSparkleDownloadFailure(failure) else { return false }
+        // Sparkle wraps the downloader's error for both the feed and DMG.
+        // Leave signed-feed, signature, extraction and installer errors on
+        // their ordinary paths. A mirror is only a transport alternative.
+        while let cause = failure.userInfo[NSUnderlyingErrorKey] as? NSError {
+            failure = cause
+        }
+        // Sparkle 2.10.1 represents a non-success HTTP response as a native
+        // download error with no underlying URLSession error.
+        if isSparkleDownloadFailure(failure) { return true }
+        guard failure.domain == NSURLErrorDomain else { return false }
+        switch URLError.Code(rawValue: failure.code) {
+        case .timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost,
+             .dnsLookupFailed, .notConnectedToInternet, .badServerResponse:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func isSparkleDownloadFailure(_ error: NSError) -> Bool {
+        error.domain == SUSparkleErrorDomain && error.code == Int(SUError.downloadError.rawValue)
+    }
+}
