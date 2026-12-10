@@ -12,7 +12,7 @@ enum SelfTest {
         let badCertificate = NSError(domain: SUSparkleErrorDomain, code: Int(SUError.downloadError.rawValue),
                                      userInfo: [NSUnderlyingErrorKey: URLError(.serverCertificateUntrusted)])
         let badSignature = NSError(domain: SUSparkleErrorDomain, code: Int(SUError.signatureError.rawValue))
-        guard UpdateSources.feed(mirrored: false).hasPrefix("https://github.com/"),
+        guard UpdateSources.feed(mirrored: false).hasPrefix("https://github.com/ivaschru/audio2txt/releases/download/macos-updates/"),
               UpdateSources.feed(mirrored: true).hasPrefix("https://audio2txt.ru/"),
               UpdateSources.mirrorCanHelp(with: noNetwork),
               !UpdateSources.mirrorCanHelp(with: badCertificate),

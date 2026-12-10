@@ -2,7 +2,7 @@ import Foundation
 import Sparkle
 
 enum UpdateSources {
-    static let primary = "https://github.com/ivaschru/audio2txt-mac/releases/latest/download"
+    static let primary = "https://github.com/ivaschru/audio2txt/releases/download/macos-updates"
     static let mirror = "https://audio2txt.ru/audio/assets/macos"
 
     static func feed(mirrored: Bool) -> String {
