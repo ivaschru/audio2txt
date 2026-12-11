@@ -841,7 +841,7 @@ private struct LaunchAtLoginSetting: View {
         } catch {
             // Some macOS releases return an error while waiting for approval.
             // In that state the explanation and link above are the next step.
-            if service.status != .requiresApproval {
+            if !enabled || service.status != .requiresApproval {
                 failure = "Не удалось изменить автозапуск. \(error.localizedDescription)"
             }
         }
