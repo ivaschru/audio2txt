@@ -1120,11 +1120,21 @@ struct DictationBadge: View {
     let scale: AudioTextScale
 
     var body: some View {
+        ZStack(alignment: .topTrailing) {
+            // Reserve room for the multiline result from the start. Replacing
+            // a short status with the copy instructions must not make the
+            // window reflow below another floating panel.
+            card(Dictation.insertionFailureMessage, icon: "waveform").hidden()
+            card(feedback ?? phase.rawValue, icon: phase == .listening ? "mic.fill" : "waveform")
+        }
+    }
+
+    private func card(_ message: String, icon: String) -> some View {
         HStack(spacing: 9) {
-            Image(systemName: phase == .listening ? "mic.fill" : "waveform")
+            Image(systemName: icon)
                 .foregroundStyle(accent)
                 .accessibilityHidden(true)
-            Text(feedback ?? phase.rawValue)
+            Text(message)
                 .audioFont(.callout, weight: .semibold)
                 .fixedSize(horizontal: false, vertical: true)
         }
