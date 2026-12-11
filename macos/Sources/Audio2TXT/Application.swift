@@ -180,7 +180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
             add(menu, "Завершить диктовку", #selector(finishDictation), icon: nil)
         }
         if !dictation.lastText.isEmpty {
-            let copy = add(menu, "Скопировать последнюю диктовку", #selector(copyDictation), icon: nil)
+            let copy = add(menu, Dictation.copyMenuTitle, #selector(copyDictation), icon: nil)
             copy.isEnabled = !dictation.inProgress
         }
         menu.addItem(.separator())
@@ -454,7 +454,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
 
     private func positionDictationPanel() {
         guard let panel = dictationPanel else { return }
-        fitFloatingPanel(panel, avoiding: [capture, meeting].compactMap { $0 })
+        // Keep the visible badge on its original display as the text changes.
+        // A newly shown badge still starts on the display under the pointer.
+        fitFloatingPanel(panel, screen: panel.isVisible ? panel.screen : nil,
+                         avoiding: [capture, meeting].compactMap { $0 })
     }
 
     private func makeMeetingPanel() -> NSPanel {

@@ -102,6 +102,8 @@ final class Dictation: ObservableObject {
     private var lastFinished: TimeInterval?
     private var unloadTask: Task<Void, Never>?
 
+    static let copyMenuTitle = "Скопировать последнюю диктовку"
+    static let insertionFailureMessage = "Текст не вставился. Меню Audio2TXT → «\(copyMenuTitle)»."
     private static let settingsKey = "dictationSettings"
 
     init(models: URL, defaults: UserDefaults = .standard) {
@@ -300,7 +302,7 @@ final class Dictation: ObservableObject {
         }
         guard session.pendingPastes == 0 else { return }
         feedback = session.fragments.isEmpty ? "Речь не распознана."
-            : session.pasteFailed ? "Готовый текст можно скопировать из меню Audio2TXT." : nil
+            : session.pasteFailed ? Self.insertionFailureMessage : nil
         self.session = nil
         phase = .idle
         scheduleUnload()

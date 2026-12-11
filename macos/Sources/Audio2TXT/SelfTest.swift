@@ -3,6 +3,7 @@ import AVFoundation
 import Carbon.HIToolbox
 import PDFKit
 import Sparkle
+import SwiftUI
 
 @MainActor
 enum SelfTest {
@@ -189,6 +190,16 @@ enum SelfTest {
         let cornerPanel = NSRect(x: 1380, y: 850, width: 318, height: 118)
         let narrowDesktop = NSRect(x: 0, y: 0, width: 640, height: 650)
         let widePanel = NSRect(x: 160, y: 480, width: 468, height: 158)
+        for scale in AudioTextScale.allCases {
+            let start = NSHostingController(rootView: DictationBadge(phase: .listening, feedback: nil, scale: scale))
+            let result = NSHostingController(rootView: DictationBadge(
+                phase: .idle, feedback: Dictation.insertionFailureMessage, scale: scale))
+            // Exercise the real SwiftUI fitting sizes. A different size here
+            // can trigger the narrow-screen fallback only at the end of dictation.
+            guard start.view.fittingSize == result.view.fittingSize else {
+                throw AppError.message("Подсказка диктовки меняет место при переходе к результату.")
+            }
+        }
         guard floatingPanelCorner(visible: desktop, size: badge) == NSPoint(x: 1344, y: 968),
               floatingPanelCorner(visible: leftDisplay, size: NSSize(width: 322, height: 52)) == NSPoint(x: -364, y: 883),
               floatingPanelCorner(visible: desktop, size: badge, avoiding: [lowerPanel]) == NSPoint(x: 1344, y: 968),
