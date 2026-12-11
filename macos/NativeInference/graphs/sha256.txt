@@ -1,0 +1,2 @@
+27f7d3d392ff5d6ec56e1489313fd39ce5b8cdfdd36c6deb0670270bcf0243e6  ./gigaam-weight-only.onnx
+d070d3575fc14f018be4351dca5ecfe3e0d2ca5defbfccbc162d707b20e5b37b  ./nemotron-apple.onnx

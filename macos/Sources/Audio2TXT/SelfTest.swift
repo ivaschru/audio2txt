@@ -71,6 +71,7 @@ enum SelfTest {
         let decoded = try JSONDecoder().decode(Transcript.self, from: json)
         guard decoded == input else { throw AppError.message("Длинная расшифровка не прошла проверку сохранения.") }
         try checkExport(input)
+        try checkCopyTranscriptPath(input, in: directory)
         try checkRemoval(input, in: directory)
         try checkRetention(input, in: directory)
         try checkTrashRetention(input, in: directory)
@@ -338,6 +339,43 @@ enum SelfTest {
               restored.localText == text, restored.trashExpiresAt == nil,
               FileManager.default.fileExists(atPath: root.appendingPathComponent(legacy.id.uuidString).path) else {
             throw AppError.message("Восстановленная запись попала под очистку корзины.")
+        }
+    }
+
+    private static func checkCopyTranscriptPath(_ input: Transcript, in directory: URL) throws {
+        let library = directory.appendingPathComponent("Export Library", isDirectory: true)
+        let model = Library(libraryRoot: library, restoreAccount: false)
+        let id = UUID()
+        let recording = library.appendingPathComponent(id.uuidString)
+        let target = recording.appendingPathComponent("Расшифровка.txt")
+        let clipboard = NSPasteboard.withUniqueName()
+        defer { clipboard.releaseGlobally() }
+
+        // Text-only cabinet entries start without a recording directory.
+        let first = TranscriptExport(input, title: "Встреча", includeSpeakers: true, includeTimes: true)
+        model.copyTranscriptPath(first, for: id, clipboard: clipboard)
+        guard clipboard.string(forType: .string) == target.path,
+              try String(contentsOf: target, encoding: .utf8) == first.plainText else {
+            throw AppError.message("Путь к новому TXT или настройки экспорта неверны.")
+        }
+
+        // A later click updates the same file with the currently shown text
+        // and options. Switching title must not strand the copied path.
+        let updated = TranscriptExport(input, title: "Новое название", includeSpeakers: false, includeTimes: false)
+        model.copyTranscriptPath(updated, for: id, clipboard: clipboard)
+        guard clipboard.string(forType: .string) == target.path,
+              try String(contentsOf: target, encoding: .utf8) == updated.plainText,
+              try FileManager.default.contentsOfDirectory(atPath: recording.path) == [target.lastPathComponent] else {
+            throw AppError.message("Повторное копирование должно обновить тот же TXT.")
+        }
+
+        // Block just the destination directory. A failed save must not put
+        // a path to nonexistent text into the user's clipboard.
+        let invalid = UUID()
+        try Data().write(to: library.appendingPathComponent(invalid.uuidString))
+        model.copyTranscriptPath(first, for: invalid, clipboard: clipboard)
+        guard clipboard.string(forType: .string) == target.path, model.failure != nil else {
+            throw AppError.message("Неудачная запись TXT заменила содержимое буфера обмена.")
         }
     }
 

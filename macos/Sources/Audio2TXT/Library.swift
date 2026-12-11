@@ -483,6 +483,28 @@ final class Library: ObservableObject {
         }
     }
 
+    func copyTranscriptPath(_ transcript: TranscriptExport, for id: UUID,
+                            clipboard: NSPasteboard = .general) {
+        do {
+            // Cabinet-only entries may not have a directory yet. Keep one
+            // stable TXT per recording, even after a rename or a change of
+            // export settings, so previously copied paths still work.
+            let directory = folder(id)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let target = directory.appendingPathComponent("Расшифровка.txt")
+            try transcript.data(for: .txt).write(to: target, options: .atomic)
+
+            // Publish the absolute path only after the new TXT is on disk.
+            // If writing fails, keep the user's old clipboard contents.
+            clipboard.clearContents()
+            if clipboard.setString(target.path, forType: .string) {
+                notice = "Путь к TXT-файлу скопирован"
+            } else {
+                failure = "Не удалось скопировать путь к TXT-файлу."
+            }
+        } catch { failure = "Не удалось сохранить TXT-файл. \(error.localizedDescription)" }
+    }
+
     func skipMeetingSuggestion() { detector.dismissSuggestion() }
 
     func startRecording() async {
@@ -953,7 +975,7 @@ enum Offline {
 
     // A previous installation can have the native v2 marker before the
     // exact ONNX diarization files needed by this build are available.
-    static var modelMarker: String { usesPortableEngine ? "ready-portable-v1" : "ready-v2" }
+    static var modelMarker: String { usesPortableEngine ? "ready-portable-overlap-v2" : "ready-v2" }
 
     struct DecodedDuration: Decodable {
         let duration: Int

@@ -1,0 +1,5 @@
+# Модели Audio2TXT
+
+- Для распознавания речи используется [GigaAM v4 от ai-sage](https://huggingface.co/ai-sage/GigaAM-v4) и [экспорт RNN-T от Altushkins](https://huggingface.co/Altushkins/GigaAM-v4-onnx/tree/f19f6cc687410b5e9e5bb5953f8415feda43fc51). Оба источника под MIT. Audio2TXT изменяет вычисление энкодера и сохраняет исходные квантизованные коэффициенты.
+- Для определения говорящих используется [Nemotron 3 Diarization от NVIDIA в экспорте ONNX Community](https://huggingface.co/onnx-community/Nemotron-3-Diarization-ONNX/tree/353b6f8ad2cac3580e982d7fbdf0a010786b0406) на условиях [OpenMDW 1.1](https://openmdw.ai/). В графе для Apple Audio2TXT использует нативные операции Accelerate и исходные веса.
+- Для разделения речи при перебиваниях используется модель [Conv-TasNet Libri2Mix Joris Cosentino и соавторов](https://huggingface.co/JorisCos/ConvTasNet_Libri2Mix_sepclean_16k) в [экспорте ONNX от welcomyou](https://huggingface.co/welcomyou/convtasnet-libri2mix-16k-onnx/tree/da50e0fa7789356790994bc898290134fef5d42d). Audio2TXT скачивает этот ONNX без изменений по [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).

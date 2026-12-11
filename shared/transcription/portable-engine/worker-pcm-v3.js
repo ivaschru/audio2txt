@@ -107,7 +107,18 @@ function commitCheckpoint(checkpoint) {
   });
 }
 
-async function transcribe(source, total, diarize, resume) {
+function decodePortable(block) {
+  const stream = recognizer.createStream();
+  try {
+    stream.acceptWaveform(sampleRate, block);
+    recognizer.decode(stream);
+    return recognizer.getResult(stream);
+  } finally {
+    stream.free();
+  }
+}
+
+async function transcribe(source, total, diarize, resume, inference) {
   const cues = [];
   const words = [];
   for (let start = resume?.offset ?? 0; start < total;) {
@@ -121,37 +132,32 @@ async function transcribe(source, total, diarize, resume) {
     const previousWords = words.length;
     const excerpt = window.subarray(0, count);
     if (excerpt.some((value) => value !== 0)) {
-      const stream = recognizer.createStream();
-      try {
-        // GigaAM needs a minimum input window for very short recordings.
-        const block = excerpt.length >= sampleRate / 4 ? excerpt : new Float32Array(sampleRate / 4);
-        if (block !== excerpt) block.set(excerpt);
-        stream.acceptWaveform(sampleRate, block);
-        recognizer.decode(stream);
-        const result = recognizer.getResult(stream);
-        const text = result.text.trim();
-        if (text) {
-          const blockStart = Math.floor(start * 1000 / sampleRate);
-          const blockEnd = Math.round(end * 1000 / sampleRate);
-          const first = result.timestamps?.[0];
-          const last = result.timestamps?.at(-1);
-          // Recognition uses relative token times. Keep source offsets and
-          // clamp the padded end of a short clip to its true audio duration.
-          const from = Number.isFinite(first)
-            ? Math.min(blockEnd - 1, blockStart + Math.max(0, Math.round(first * 1000))) : blockStart;
-          const to = Number.isFinite(last)
-            ? Math.max(from + 1, Math.min(blockEnd, blockStart + Math.round(last * 1000) + 40)) : blockEnd;
-          if (blockEnd > blockStart) {
-            const cue = {start: from, end: to, speaker: null, text};
-            cues.push(cue);
-            if (diarize) {
-              const timed = timedWords(result, blockStart, blockEnd);
-              words.push(...(timed.length ? timed : [cue]));
-            }
+      // Keep padding, block boundaries and all time conversion in this
+      // worker. Only inference on the float samples is platform-specific.
+      const block = excerpt.length >= sampleRate / 4 ? excerpt : new Float32Array(sampleRate / 4);
+      if (block !== excerpt) block.set(excerpt);
+      const result = inference ? await Audio2TXTPCM.infer(inference, {kind: "speech", samples: block})
+        : decodePortable(block);
+      const text = result.text.trim();
+      if (text) {
+        const blockStart = Math.floor(start * 1000 / sampleRate);
+        const blockEnd = Math.round(end * 1000 / sampleRate);
+        const first = result.timestamps?.[0];
+        const last = result.timestamps?.at(-1);
+        // Recognition uses relative token times. Keep source offsets and
+        // clamp the padded end of a short clip to its true audio duration.
+        const from = Number.isFinite(first)
+          ? Math.min(blockEnd - 1, blockStart + Math.max(0, Math.round(first * 1000))) : blockStart;
+        const to = Number.isFinite(last)
+          ? Math.max(from + 1, Math.min(blockEnd, blockStart + Math.round(last * 1000) + 40)) : blockEnd;
+        if (blockEnd > blockStart) {
+          const cue = {start: from, end: to, speaker: null, text};
+          cues.push(cue);
+          if (diarize) {
+            const timed = timedWords(result, blockStart, blockEnd);
+            words.push(...(timed.length ? timed : [cue]));
           }
         }
-      } finally {
-        stream.free();
       }
     }
     if (resume) {
@@ -181,9 +187,9 @@ self.onmessage = async ({data}) => {
   const diarize = Boolean(data.diarize);
   const resume = data.resume;
   try {
-    if (!recognizer && (resume?.offset ?? 0) < total) await loadModel();
+    if (!data.inference && !recognizer && (resume?.offset ?? 0) < total) await loadModel();
     progress("Распознаю речь", resume?.offset, resume ? total : undefined);
-    const result = await transcribe(source, total, diarize, resume);
+    const result = await transcribe(source, total, diarize, resume, data.inference);
     // Only the old message contract can request the original Float32 input.
     const returnSamples = Boolean(samples) && diarize && data.returnSamples !== false;
     self.postMessage({

@@ -534,7 +534,7 @@ struct LibraryView: View {
                         .accessibilityAddTraits(.isHeader)
                     Text("· \(text.cues.count) реплик").audioFont(.callout).foregroundStyle(secondary)
                     Spacer()
-                    exportMenu(text, title: item.title)
+                    exportMenu(text, item: item)
                 }
                 // A just-synced copy is identical. The picker only adds a
                 // choice when both copies exist and contain different data.
@@ -576,9 +576,9 @@ struct LibraryView: View {
         }
     }
 
-    private func exportMenu(_ text: Transcript, title: String) -> some View {
+    private func exportMenu(_ text: Transcript, item: Item) -> some View {
         func snapshot() -> TranscriptExport {
-            TranscriptExport(text, title: title, includeSpeakers: exportSpeakers, includeTimes: exportTimes)
+            TranscriptExport(text, title: item.title, includeSpeakers: exportSpeakers, includeTimes: exportTimes)
         }
         return ActionMenu(.secondary, title: "Экспорт") {
             Toggle("Имена говорящих", isOn: $exportSpeakers)
@@ -592,6 +592,7 @@ struct LibraryView: View {
             }
             Divider()
             Button("Копировать в буфер обмена") { model.copyTranscript(snapshot()) }
+            Button("Копировать путь к TXT-файлу") { model.copyTranscriptPath(snapshot(), for: item.id) }
         } label: {
             Label("Экспорт", systemImage: "square.and.arrow.up")
         }

@@ -1,20 +1,70 @@
-// Native Swift owns the file selection and saves the document. These workers
-// produce the same data as Mac and release one model before starting the next.
+// The native app grants this page access only to one recording and the
+// bundled workers. Keep all models and worker state scoped to that job.
 const assets = "/audio/local-assets/";
 const bridge = window.webkit.messageHandlers.engine;
 
-function runWorker(name, options, report) {
-  const worker = new Worker(assets + name, {type: options.module ? "module" : "classic"});
+// Exactly one request is in flight on a worker. GigaAM stays warm between
+// requests, but its recognizer creates a fresh stream for each waveform.
+async function request(worker, data, report, transfer = []) {
+  const native = window.webkit.messageHandlers.inference;
+  if (!native || (!data.pcm && !data.samples)) return send(worker, data, report, transfer);
+  const {port1, port2} = new MessageChannel();
+  port1.onmessage = async ({data: job}) => {
+    try {
+      // WKScriptMessageHandler transports property-list values. Encode the
+      // exact typed-array view, never the rest of the backing PCM window.
+      if (job.kind === "speech") {
+        job.samples = encode(job.samples);
+        port1.postMessage({result: JSON.parse(await native.postMessage(job))});
+      } else {
+        for (const input of job.inputs) input.data = encode(input.data);
+        const result = await native.postMessage(job);
+        for (const output of result) output.data = decode(output.data);
+        port1.postMessage({result}, result.map(out => out.data.buffer));
+      }
+    } catch (error) {
+      port1.postMessage({error: String(error)});
+    }
+  };
+  try {
+    return await send(worker, {...data, inference: port2}, report, [...transfer, port2]);
+  } finally {
+    port1.close();
+  }
+}
+
+function encode(view) {
+  const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+  if (bytes.toBase64) return bytes.toBase64();
+  let text = "";
+  for (let i = 0; i < bytes.length; i += 8192) text += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  return btoa(text);
+}
+
+function decode(text) {
+  const bytes = Uint8Array.fromBase64 ? Uint8Array.fromBase64(text) : Uint8Array.from(atob(text), c => c.charCodeAt(0));
+  return new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+}
+
+function send(worker, data, report, transfer) {
   return new Promise((resolve, reject) => {
     worker.onerror = event => reject(new Error(event.message || "Не удалось запустить локальный модуль."));
     worker.onmessage = ({data}) => {
       if (data.type === "progress") report(data);
-      if (data.type === "checkpoint") worker.postMessage({type: "checkpoint-committed"});
       if (data.type === "error") reject(new Error(data.message));
       if (data.type === "result") resolve(data);
     };
-    worker.postMessage(options.data);
-  }).finally(() => worker.terminate());
+    worker.postMessage(data, transfer);
+  });
+}
+
+async function once(name, data, report, transfer) {
+  const worker = new Worker(assets + name, {type: "module"});
+  try {
+    return await request(worker, data, report, transfer);
+  } finally {
+    worker.terminate();
+  }
 }
 
 function progress(label, percent) {
@@ -25,36 +75,73 @@ function fraction({loaded, total}) {
   return total > 0 ? Math.min(1, loaded / total) : 0;
 }
 
+async function recognize(pcm, speakers) {
+  const asr = new Worker(assets + "worker-pcm-v3.js");
+  const diarizer = speakers ? new Worker(assets + "diarizer/worker-pcm-v3.js", {type: "module"}) : null;
+  // The models read the same immutable Blob. Neither pass chooses the
+  // other's boundaries. Combine their progress so a slower model cannot
+  // rewind the UI when it finishes loading after its neighbour.
+  let speech = 0, voices = 0;
+  function report() {
+    const done = speakers ? 9 + 49 * speech + 22 * voices : 9 + 90 * speech;
+    progress(speakers ? "Распознавание речи и разметка говорящих" : "Распознавание речи", done);
+  }
+  try {
+    const [draft, activity] = await Promise.all([
+      request(asr, {pcm, diarize: speakers}, data => {
+        speech = Math.max(speech, data.label === "Распознаю речь"
+          ? 0.15 + 0.85 * fraction(data) : 0.15 * fraction(data));
+        report();
+      }),
+      diarizer && request(diarizer, {pcm, turnsOnly: true}, data => {
+        voices = Math.max(voices, data.label === "Размечаю говорящих"
+          ? 0.15 + 0.85 * fraction(data) : 0.15 * fraction(data));
+        report();
+      }).finally(() => diarizer.terminate()),
+    ]);
+    if (!draft.document.cues.length) throw new Error("В записи не обнаружена речь.");
+    if (!speakers) return draft.document;
+
+    // Nemotron has released its heap. The assembly worker loads Conv-TasNet
+    // lazily and transfers only separated PCM to the existing ASR worker.
+    // The port carries no samples at all on a recording without overlaps.
+    const {port1, port2} = new MessageChannel();
+    port1.onmessage = async ({data: samples}) => {
+      try {
+        const {words} = await request(asr, {samples, diarize: true, returnSamples: false},
+          () => {}, [samples.buffer]);
+        port1.postMessage({words});
+      } catch (error) {
+        port1.postMessage({error: error.message});
+      }
+    };
+    try {
+      const result = await once("diarizer/worker-pcm-v3.js",
+        {type: "separate-overlaps", pcm, words: draft.words, turns: activity.turns, asrPort: port2},
+        data => {
+          if (data.label === "Разделяю наложения голосов") progress(data.label, 80 + 19 * fraction(data));
+        }, [port2]);
+      return result.document;
+    } finally {
+      port1.close();
+    }
+  } finally {
+    // Also stop a sibling pass if the other one failed or returned no text.
+    asr.terminate();
+    diarizer?.terminate();
+  }
+}
+
 window.runAudio2TXT = async (speakers) => {
   try {
     const root = await navigator.storage.getDirectory();
     let document;
     try {
-      const {pcm} = await runWorker("prepare.js", {
-        module: true, data: {url: new URL("recording", location.href).href},
-      }, data => progress("Подготовка аудио", 1 + 8 * fraction(data)));
-      const asrEnd = speakers ? 69 : 99;
-      const draft = await runWorker("worker-pcm-v3.js", {
-        data: {pcm, diarize: speakers},
-      }, data => {
-        if (data.label === "Распознаю речь") {
-          progress("Распознавание", 20 + (asrEnd - 20) * fraction(data));
-        } else {
-          progress("Загрузка модели распознавания", 10 + 9 * fraction(data));
-        }
-      });
-      if (!draft.document.cues.length) throw new Error("В записи не обнаружена речь.");
-      document = speakers ? (await runWorker("diarizer/worker-pcm-v3.js", {
-        module: true, data: {pcm, words: draft.words},
-      }, data => {
-        if (data.label === "Размечаю говорящих") {
-          progress("Разделение по говорящим", 78 + 21 * fraction(data));
-        } else {
-          progress("Загрузка модели говорящих", 70 + 7 * fraction(data));
-        }
-      })).document : draft.document;
-      // The decoder emits 16 kHz mono s16 PCM. Mac stores the decoded
-      // bounds alongside cues so rounding in AAC metadata cannot clip them.
+      const {pcm} = await once("prepare.js", {url: new URL("recording", location.href).href},
+        data => progress("Подготовка аудио", 1 + 8 * fraction(data)));
+      document = await recognize(pcm, speakers);
+      // Mono s16 at 16 kHz gives 32 bytes per millisecond. Preserve the
+      // decoder's end time even when container metadata rounds it differently.
       document.duration_ms = Math.round(pcm.size / 32);
     } finally {
       await Promise.allSettled(["source", "pcm"].map(name => root.removeEntry(name)));

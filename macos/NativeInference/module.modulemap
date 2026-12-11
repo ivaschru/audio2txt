@@ -1,0 +1,4 @@
+module Audio2TXTInference {
+    header "Inference.h"
+    export *
+}

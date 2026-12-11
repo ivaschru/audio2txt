@@ -29,6 +29,9 @@ DIAR_FILE = "Nemotron-3-Diarization.q8_0.gguf"
 DIAR_SHA = "08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1"
 PORTABLE_BUNDLE = Path(__file__).resolve().with_name("portable-engine")
 PORTABLE_DIAR_MODEL = "nemotron-353b6f8"
+PORTABLE_OVERLAP_MODEL = "convtasnet-da50e0f"
+PORTABLE_OVERLAP_URL = "https://huggingface.co/welcomyou/convtasnet-libri2mix-16k-onnx/resolve/da50e0fa7789356790994bc898290134fef5d42d/convtasnet_16k.onnx"
+PORTABLE_OVERLAP_SHA = "22185d8e13bf5251c0eeab09e52099ac76c063cd9a5e5df1f5c242f535f6f151"
 PORTABLE_DIAR = "https://huggingface.co/onnx-community/Nemotron-3-Diarization-ONNX/resolve/353b6f8ad2cac3580e982d7fbdf0a010786b0406"
 PORTABLE_DIAR_FILES = {
     "config.json": "a758bf59867e27a7d92cf7a9149cae6dfc212b408b2ba74bfb87994708a803c5",
@@ -109,7 +112,13 @@ def setup(root, bundled_uv=None):
             download(f"{PORTABLE_DIAR}/{source}", diar / name, digest,
                      fallback=f"https://audio2txt.ru/audio/local-assets/model/{PORTABLE_DIAR_MODEL}/{name}")
         (root / "ready").touch()
-        (root / "ready-portable-v1").touch()
+        # Existing installations reuse the verified ASR and diarization
+        # files. The new marker is committed only after the separator exists.
+        separation = root / PORTABLE_OVERLAP_MODEL
+        separation.mkdir(exist_ok=True)
+        download(PORTABLE_OVERLAP_URL, separation / "convtasnet_16k.onnx", PORTABLE_OVERLAP_SHA,
+                 fallback=f"https://audio2txt.ru/audio/local-assets/model/{PORTABLE_OVERLAP_MODEL}/convtasnet_16k.onnx")
+        (root / "ready-portable-overlap-v2").touch()
         return
     arch, digest = ARCHIVES[platform.machine()]
     archive = root / "nemo.tar.gz.tmp"

@@ -3,8 +3,24 @@ set -euo pipefail
 # Xcode caches absolute paths. Resolve macOS aliases such as /var before
 # using separate build folders for the two architectures.
 cd -P "$(dirname "$0")"
-swift build -c release
-bin="$(swift build -c release --show-bin-path)"
+# The portable workers still own timing and assembly. For the shipped
+# engine both Mac architectures run the same native model bridge.
+build_binary() {
+    local architecture="$1"
+    shift
+    local config=() paths path
+    if [[ -n "${AUDIO2TXT_PORTABLE_ENGINE:-}" ]]; then
+        paths="$(./prepare-native-inference.sh "$architecture")"
+        config=(-Xswiftc -I -Xswiftc "$PWD/NativeInference")
+        while IFS= read -r path; do
+            config+=(-Xlinker "$path")
+        done <<< "$paths"
+        config+=(-Xlinker -lc++ -Xlinker -framework -Xlinker Accelerate -Xlinker -framework -Xlinker CoreML)
+    fi
+    swift build -c release "$@" "${config[@]}" >&2
+    swift build -c release "$@" --show-bin-path
+}
+bin="$(build_binary "$(uname -m)")"
 bundle="$PWD/dist/Audio2TXT.app"
 # Build in a fresh directory, so no helper or legacy module can carry over.
 staging="$(mktemp -d "$PWD/.build/audio2txt-bundle.XXXXXXXX")"
@@ -26,8 +42,7 @@ if [[ -n "${AUDIO2TXT_INTEL_UV:-}" ]]; then
     # SwiftPM can use the same Xcode products path for either triple.
     # A separate build directory keeps the second build from replacing ARM.
     intel_options=(--scratch-path "$PWD/.build/Intel" --triple x86_64-apple-macosx15.0)
-    swift build -c release "${intel_options[@]}"
-    intel_bin="$(swift build -c release "${intel_options[@]}" --show-bin-path)"
+    intel_bin="$(build_binary x86_64 "${intel_options[@]}")"
     lipo -create "$bin/Audio2TXT" "$intel_bin/Audio2TXT" -output "$bundle/Contents/MacOS/Audio2TXT"
     lipo -create "$uv" "$AUDIO2TXT_INTEL_UV" -output "$bundle/Contents/MacOS/uv"
 else
@@ -59,6 +74,12 @@ if [[ -n "${AUDIO2TXT_PORTABLE_ENGINE:-}" ]]; then
         done
     done
     install -m 644 Resources/EngineHost/{index.html,host.js,prepare.js} "$engine/"
+    # Descriptions of the Apple graphs are signed with the app. Their bulk
+    # tensors stay in the model cache used by the existing downloader.
+    graphs=NativeInference/graphs
+    (cd "$graphs" && shasum -a 256 -c sha256.txt)
+    mkdir -p "$bundle/Contents/Resources/PortableEngine"
+    install -m 644 "$graphs/"*.onnx "$bundle/Contents/Resources/PortableEngine/"
 fi
 install -m 644 Resources/{uv-LICENSE-MIT,uv-LICENSE-APACHE} "$bundle/Contents/Resources/"
 swift Resources/Icon.swift "$bundle/Contents/Resources/Audio2TXT.icns"

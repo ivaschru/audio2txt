@@ -1,12 +1,44 @@
+#if canImport(Audio2TXTInference)
+import Audio2TXTInference
+#endif
 import AppKit
 import WebKit
 
 @MainActor
 final class MacTranscriber: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
-    // Keep this temporary storage separate from the app's sign-in and Safari.
-    // Each job gets its own loopback port and therefore its own OPFS origin.
-    private static let scratchStore = WKWebsiteDataStore(
-        forIdentifier: UUID(uuidString: "9F03BA41-D631-41F5-A4A8-940A43EF5296")!)
+    // Разные порты изолируют входные файлы в WebKit, но removeData
+    // очищает сразу все порты одного хранилища. Поэтому параллельным
+    // процессам приложения и --transcribe-local нужны разные хранилища.
+    // Внутри процесса экземпляр общий, порядок очистки задаёт jobs.
+    private static let scratch = reserveScratch()
+
+    private static func reserveScratch() -> (store: WKWebsiteDataStore, lease: FileHandle?) {
+        let files = FileManager.default
+        let folder = URL.applicationSupportDirectory
+            .appending(path: "Audio2TXT/TranscriptionStores", directoryHint: .isDirectory)
+        try? files.createDirectory(at: folder, withIntermediateDirectories: true)
+        let names = (try? files.contentsOfDirectory(atPath: folder.path)) ?? []
+        // Старые сборки без блокировок могут работать одновременно с
+        // новой и очистить старое хранилище в любой момент. Исключаем его
+        // из пула, в том числе при обновлении с промежуточной сборки.
+        // Остальные UUID возвращаются в пул и при аварийном завершении.
+        let original = UUID(uuidString: "9F03BA41-D631-41F5-A4A8-940A43EF5296")!
+        let known = names.compactMap { UUID(uuidString: $0) }.filter { $0 != original }
+        for id in known + [UUID()] {
+            let path = folder.appendingPathComponent(id.uuidString).path
+            // macOS атомарно захватывает свободный файл при открытии.
+            // Занятый пропускаем без ожидания. Дескриптор остаётся жив
+            // до выхода процесса и не наследуется дочерними программами.
+            let fd = open(path, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK | O_CLOEXEC, 0o600)
+            if fd >= 0 {
+                return (WKWebsiteDataStore(forIdentifier: id),
+                        FileHandle(fileDescriptor: fd, closeOnDealloc: true))
+            }
+        }
+        // Временный сбой записи каталога не должен мешать распознаванию.
+        // В этом случае новый UUID никем не занят и очищается как обычно.
+        return (WKWebsiteDataStore(forIdentifier: UUID()), nil)
+    }
     private static var cleanUp: Task<Void, Never>?
     private static var jobs = 0
     private let speakers: Bool
@@ -32,7 +64,7 @@ final class MacTranscriber: NSObject, WKScriptMessageHandler, WKNavigationDelega
         let engine = MacTranscriber(speakers: speakers, progress: progress)
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
-            return try await engine.load(page)
+            return try await engine.load(page, models: models)
         } onCancel: {
             Task { @MainActor in engine.complete(.failure(CancellationError())) }
         }
@@ -43,7 +75,7 @@ final class MacTranscriber: NSObject, WKScriptMessageHandler, WKNavigationDelega
         // the next request, without removing the WKWebsiteDataStore itself.
         cleanUp = Task {
             let types: Set<String> = [WKWebsiteDataTypeFileSystem, WKWebsiteDataTypeFetchCache, WKWebsiteDataTypeCookies]
-            await scratchStore.removeData(ofTypes: types, modifiedSince: .distantPast)
+            await scratch.store.removeData(ofTypes: types, modifiedSince: .distantPast)
         }
     }
 
@@ -78,10 +110,17 @@ final class MacTranscriber: NSObject, WKScriptMessageHandler, WKNavigationDelega
         exit(1)
     }
 
-    private func load(_ page: URL) async throws -> Data {
+    private func load(_ page: URL, models: URL) async throws -> Data {
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = Self.scratchStore
+        configuration.websiteDataStore = Self.scratch.store
         configuration.userContentController.add(self, name: "engine")
+        #if canImport(Audio2TXTInference)
+        // A release bundle ships the native Apple graphs. Developer builds
+        // without those graphs keep using the portable workers.
+        if Audio2TXTUsesSharedEncoder() {
+            Audio2TXTInstallInference(configuration.userContentController, models, page)
+        }
+        #endif
         // This worker has no visible page. It must finish while the user
         // keeps the library closed or uses another app in a different Space.
         configuration.preferences.inactiveSchedulingPolicy = .none

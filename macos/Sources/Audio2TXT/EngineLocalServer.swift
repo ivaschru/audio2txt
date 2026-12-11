@@ -90,6 +90,8 @@ final class EngineLocalServer: @unchecked Sendable {
             return models.appending(path: name)
         case "nemotron-353b6f8" where ["config.json", "processor_config.json", "model_quantized.onnx", "model_quantized.onnx_data"].contains(name):
             return models.appending(path: "nemotron-353b6f8").appending(path: name)
+        case "convtasnet-da50e0f" where name == "convtasnet_16k.onnx":
+            return models.appending(path: "convtasnet-da50e0f").appending(path: name)
         default: return nil
         }
     }
