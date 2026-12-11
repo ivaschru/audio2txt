@@ -10,14 +10,16 @@ build_binary() {
     shift
     local config=() paths path
     if [[ -n "${AUDIO2TXT_PORTABLE_ENGINE:-}" ]]; then
-        paths="$(./prepare-native-inference.sh "$architecture")"
+        paths="$(./prepare-native-inference.sh "$architecture")" || return
         config=(-Xswiftc -I -Xswiftc "$PWD/NativeInference")
         while IFS= read -r path; do
             config+=(-Xlinker "$path")
         done <<< "$paths"
         config+=(-Xlinker -lc++ -Xlinker -framework -Xlinker Accelerate -Xlinker -framework -Xlinker CoreML)
     fi
-    swift build -c release "$@" "${config[@]}" >&2
+    # bash does not preserve errexit inside the command substitution used by
+    # the caller. Report the failing build instead of returning a missing path.
+    swift build -c release "$@" "${config[@]}" >&2 || return
     swift build -c release "$@" --show-bin-path
 }
 bin="$(build_binary "$(uname -m)")"

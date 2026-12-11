@@ -52,9 +52,16 @@ enum SelfTest {
         let buffer = AVAudioPCMBuffer(pcmFormat: output.processingFormat, frameCapacity: 72_000)!
         try output.read(into: buffer)
         func amplitude(_ range: Range<Int>, frequency: Double) -> Double {
-            abs(range.reduce(0.0) { total, i in
-                total + Double(buffer.floatChannelData![0][i]) * sin(2 * .pi * frequency * Double(i) / format.sampleRate)
-            }) * 2 / Double(range.count)
+            // Correlate with a sine at the source frequency. Named Float/Double
+            // conversions keep this readable and compilable on older Swift SDKs.
+            let channel = buffer.floatChannelData![0]
+            let radiansPerFrame = (2 * Double.pi * frequency) / format.sampleRate
+            var total = 0.0
+            for frame in range {
+                let phase = Double(frame) * radiansPerFrame
+                total += Double(channel[frame]) * sin(phase)
+            }
+            return abs(total) * 2 / Double(range.count)
         }
         guard amplitude(7000..<16000, frequency: 880) < 0.015,
               amplitude(30000..<42000, frequency: 880) > 0.1,
