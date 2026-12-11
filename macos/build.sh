@@ -38,9 +38,11 @@ uv="$(command -v uv)"
 if [[ -n "${AUDIO2TXT_INTEL_UV:-}" ]]; then
     # Build both entry points. A universal launcher with an ARM-only uv
     # would open on Intel but could never install the local engine.
-    lipo -verify_arch arm64 "$bin/Audio2TXT"
-    lipo -verify_arch arm64 "$uv"
-    lipo -verify_arch x86_64 "$AUDIO2TXT_INTEL_UV"
+    # Xcode 16's lipo takes the input before -verify_arch, which consumes
+    # the remaining arguments as architecture names.
+    lipo "$bin/Audio2TXT" -verify_arch arm64
+    lipo "$uv" -verify_arch arm64
+    lipo "$AUDIO2TXT_INTEL_UV" -verify_arch x86_64
     # SwiftPM can use the same Xcode products path for either triple.
     # A separate build directory keeps the second build from replacing ARM.
     intel_options=(--scratch-path "$PWD/.build/Intel" --triple x86_64-apple-macosx15.0)
