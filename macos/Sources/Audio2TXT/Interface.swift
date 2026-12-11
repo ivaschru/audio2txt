@@ -1114,22 +1114,33 @@ private struct ModelSetupProgressView: View {
     }
 }
 
+final class DictationBadgeHostingView: NSHostingView<DictationBadge> {
+    // Begin dragging on the first click even while the destination app is active.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 struct DictationBadge: View {
     let phase: Dictation.Phase
     let feedback: String?
     let scale: AudioTextScale
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            // Reserve room for the multiline result from the start. Replacing
-            // a short status with the copy instructions must not make the
-            // window reflow below another floating panel.
-            card(Dictation.insertionFailureMessage, icon: "waveform").hidden()
-            card(feedback ?? phase.rawValue, icon: phase == .listening ? "mic.fill" : "waveform")
+        ZStack(alignment: .leading) {
+            // Give the draggable card one visible hit area and reserve enough
+            // height for the multiline instructions before dictation starts.
+            label(Dictation.insertionFailureMessage, icon: "waveform").hidden()
+            label(feedback ?? phase.rawValue, icon: phase == .listening ? "mic.fill" : "waveform")
         }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 10)
+        .frame(width: 310, alignment: .leading)
+        .environment(\.audioTextScale, scale)
+        .foregroundStyle(ink)
+        .background(paper, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(stroke, lineWidth: 1))
     }
 
-    private func card(_ message: String, icon: String) -> some View {
+    private func label(_ message: String, icon: String) -> some View {
         HStack(spacing: 9) {
             Image(systemName: icon)
                 .foregroundStyle(accent)
@@ -1138,13 +1149,6 @@ struct DictationBadge: View {
                 .audioFont(.callout, weight: .semibold)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 10)
-        .environment(\.audioTextScale, scale)
-        .foregroundStyle(ink)
-        .background(paper, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(stroke, lineWidth: 1))
-        .frame(maxWidth: 310)
     }
 }
 
