@@ -13,12 +13,37 @@ struct DictationShortcut: Codable, Equatable {
         return event.modifierFlags.contains(.function)
     }
 
+    private static func modifierMask(_ flags: NSEvent.ModifierFlags) -> UInt32 {
+        var mask: UInt32 = 0
+        if flags.contains(.control) { mask |= UInt32(controlKey) }
+        if flags.contains(.option) { mask |= UInt32(optionKey) }
+        if flags.contains(.shift) { mask |= UInt32(shiftKey) }
+        if flags.contains(.command) { mask |= UInt32(cmdKey) }
+        return mask
+    }
+
+    init(functionFlags: NSEvent.ModifierFlags) {
+        code = UInt32(kVK_Function)
+        modifiers = Self.modifierMask(functionFlags)
+        key = "Fn"
+    }
+
+    func functionChordPressed(in event: NSEvent) -> Bool? {
+        guard isFunctionModifier, event.type == .flagsChanged else { return nil }
+        if modifiers == 0 {
+            // A bare Fn activates only on its own press. Releasing another
+            // modifier while Fn stays down must not start a new dictation.
+            return Self.functionKeyPressed(in: event).map { $0 && Self.modifierMask(event.modifierFlags) == 0 }
+        }
+        // Flags describe the whole chord after each key transition. Either
+        // order of pressing works, and releasing either key ends a hold.
+        return event.modifierFlags.contains(.function) && Self.modifierMask(event.modifierFlags) == modifiers
+    }
+
     init?(_ event: NSEvent) {
         if event.type == .flagsChanged {
             guard Self.functionKeyPressed(in: event) == true else { return nil }
-            code = UInt32(kVK_Function)
-            modifiers = 0
-            key = "Fn"
+            self = Self(functionFlags: event.modifierFlags)
             return
         }
         let flags = event.modifierFlags
@@ -26,11 +51,7 @@ struct DictationShortcut: Codable, Equatable {
                             kVK_F10, kVK_F11, kVK_F12, kVK_F13, kVK_F14, kVK_F15, kVK_F16, kVK_F17,
                             kVK_F18, kVK_F19, kVK_F20]
         let code = Int(event.keyCode)
-        var mask: UInt32 = 0
-        if flags.contains(.control) { mask |= UInt32(controlKey) }
-        if flags.contains(.option) { mask |= UInt32(optionKey) }
-        if flags.contains(.shift) { mask |= UInt32(shiftKey) }
-        if flags.contains(.command) { mask |= UInt32(cmdKey) }
+        let mask = Self.modifierMask(flags)
 
         let label: String
         if let n = functionKeys.firstIndex(of: code) {
@@ -62,6 +83,26 @@ struct DictationShortcut: Codable, Equatable {
         [(controlKey, "⌃"), (optionKey, "⌥"), (shiftKey, "⇧"), (cmdKey, "⌘")]
             .filter { modifiers & UInt32($0.0) != 0 }
             .map(\.1).joined() + key
+    }
+}
+
+struct FunctionShortcutAssignment {
+    private var pending: DictationShortcut?
+    private var heldModifiers: UInt32 = 0
+
+    mutating func receive(_ event: NSEvent) -> DictationShortcut? {
+        let fnPressed = DictationShortcut.functionKeyPressed(in: event)
+        if fnPressed == false {
+            defer { self = Self() }
+            return pending
+        }
+        guard fnPressed == true || (pending != nil && event.modifierFlags.contains(.function)) else { return nil }
+        let candidate = DictationShortcut(functionFlags: event.modifierFlags)
+        // Keep the modifier combination even if the user lets go of those
+        // keys before Fn. Only a new press can change the pending shortcut.
+        if pending == nil || candidate.modifiers & ~heldModifiers != 0 { pending = candidate }
+        heldModifiers = candidate.modifiers
+        return nil
     }
 }
 
@@ -97,7 +138,7 @@ final class DictationHotKey {
             // monitor sees events sent to other apps, the local one fills in
             // while Audio2TXT is focused. Neither listens to typed text.
             let handleFunction: (NSEvent) -> Void = { [weak self] event in
-                if let pressed = DictationShortcut.functionKeyPressed(in: event) {
+                if let pressed = shortcut.functionChordPressed(in: event) {
                     self?.onKey?(pressed)
                 }
             }

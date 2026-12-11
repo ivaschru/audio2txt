@@ -21,6 +21,7 @@ struct MenuSmoke {
         Task { @MainActor in
             do {
                 try await run()
+                try await checkPasteShortcut()
                 print("Native menu smoke passed.")
                 exit(0)
             } catch {
@@ -47,6 +48,47 @@ struct MenuSmoke {
         guard first !== second,
               !second.items.contains(where: { $0.title == "Первый пункт" }) else {
             throw Failure("Native menu kept a previous SwiftUI snapshot.")
+        }
+    }
+
+    private final class PasteProbe: NSTextView {
+        var pasteCount = 0
+
+        override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+            if item.action == #selector(paste(_:)) { return true }
+            return super.validateUserInterfaceItem(item)
+        }
+
+        override func paste(_ sender: Any?) {
+            // Verify that AppKit routes the command without touching the
+            // system clipboard on a developer Mac or the CI runner.
+            pasteCount += 1
+        }
+    }
+
+    @MainActor
+    private static func checkPasteShortcut() async throws {
+        let menu = ApplicationMenu.make()
+        let previousMenu = NSApp.mainMenu
+        NSApp.mainMenu = menu
+        defer { NSApp.mainMenu = previousMenu }
+        let frame = NSRect(x: 0, y: 0, width: 260, height: 110)
+        let window = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+        let editor = PasteProbe(frame: frame)
+        window.contentView = editor
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+        for _ in 0..<40 where NSApp.keyWindow !== window {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        guard NSApp.keyWindow === window, window.makeFirstResponder(editor),
+              let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command],
+                                           timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                           characters: "v", charactersIgnoringModifiers: "v", isARepeat: false,
+                                           keyCode: 9),
+              menu.performKeyEquivalent(with: event), editor.pasteCount == 1 else {
+            throw Failure("Command-V did not reach the focused text editor.")
         }
     }
 

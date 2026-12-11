@@ -98,7 +98,7 @@ final class Dictation: ObservableObject {
     private var keyState = DictationKeyState()
     private var session: Session?
     private var keyMonitor: Any?
-    private var pendingFunctionShortcut: DictationShortcut?
+    private var functionAssignment = FunctionShortcutAssignment()
     private var lastFinished: TimeInterval?
     private var unloadTask: Task<Void, Never>?
 
@@ -142,20 +142,12 @@ final class Dictation: ObservableObject {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
             guard let self else { return event }
             if event.type == .flagsChanged {
-                guard let pressed = DictationShortcut.functionKeyPressed(in: event) else {
-                    self.pendingFunctionShortcut = nil
-                    return event
-                }
-                // Wait for release so Fn+F1 still assigns F1 on keyboards
+                // Wait for Fn release so Fn+F1 still assigns F1 on keyboards
                 // where the top row defaults to brightness and media keys.
-                if pressed {
-                    self.pendingFunctionShortcut = DictationShortcut(event)
-                } else if let shortcut = self.pendingFunctionShortcut {
-                    self.acceptShortcut(shortcut)
-                }
-                return nil
+                if let shortcut = self.functionAssignment.receive(event) { self.acceptShortcut(shortcut) }
+                return DictationShortcut.functionKeyPressed(in: event) == nil ? event : nil
             }
-            self.pendingFunctionShortcut = nil
+            self.functionAssignment = FunctionShortcutAssignment()
             if event.keyCode == 53 { self.finishShortcutAssignment(); return nil }
             guard let shortcut = DictationShortcut(event) else {
                 self.shortcutFeedback = "Нажмите Fn, F1–F20 или сочетание с ⌘, ⌥ либо ⌃."
@@ -167,8 +159,8 @@ final class Dictation: ObservableObject {
     }
 
     private func acceptShortcut(_ shortcut: DictationShortcut) {
-        // Check Carbon collisions even with dictation off. Bare Fn is a
-        // modifier, so it can be saved before Accessibility is granted.
+        // Check Carbon collisions even with dictation off. Fn shortcuts use
+        // flag events and can be saved before Accessibility is granted.
         guard shortcut.isFunctionModifier || hotkey.register(shortcut) else {
             shortcutFeedback = "Эту клавишу уже использует система или другое приложение."
             return
@@ -181,7 +173,7 @@ final class Dictation: ObservableObject {
         guard assigningShortcut else { return }
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         keyMonitor = nil
-        pendingFunctionShortcut = nil
+        functionAssignment = FunctionShortcutAssignment()
         assigningShortcut = false
         configureShortcut()
     }
