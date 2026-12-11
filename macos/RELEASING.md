@@ -27,6 +27,8 @@
 
 ## Локальный выпуск
 
+Сценарий подписи проверяет `com.apple.security.device.audio-input` в готовом приложении, включая образы для каждой архитектуры. Hardened Runtime требует этого признака в подписи основного приложения, чтобы macOS разрешила использовать уже выданный пользователем доступ к микрофону. [Audio Input](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.device.audio-input)
+
 `./package.sh` на Mac с Apple Silicon и Rosetta готовит DMG трёх архитектур в `dist/installers/`. Для выпуска задайте `AUDIO2TXT_SIGN_IDENTITY` и `AUDIO2TXT_NOTARY_PROFILE` для существующей Связки ключей. Для пробной упаковки достаточно `./package.sh` без параметров подписи.
 
 1. Соберите приложение для нужных архитектур и проверьте локальное распознавание на общих файлах. Подпишите DMG Developer ID, дождитесь нотариализации, прикрепите билет и проверьте Gatekeeper.

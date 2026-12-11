@@ -88,20 +88,7 @@ fi
 install -m 644 Resources/{uv-LICENSE-MIT,uv-LICENSE-APACHE} "$bundle/Contents/Resources/"
 swift Resources/Icon.swift "$bundle/Contents/Resources/Audio2TXT.icns"
 
-# A distribution certificate and notarization are separate from a valid
-# development signature used for the pilot on this Mac.
-identity="$(printenv AUDIO2TXT_SIGN_IDENTITY || printf -- -)"
-sign_options=(--timestamp=none)
-if [[ "$identity" == "Developer ID Application:"* ]]; then
-    sign_options=(--options runtime --timestamp)
-fi
-# Sign nested executables first so the final signature seals the same updater
-# and helpers that will be installed from the DMG.
-for component in "$sparkle/Versions/B/Autoupdate" "$sparkle/Versions/B/Updater.app" \
-    "$sparkle/Versions/B/XPCServices/"*.xpc "$sparkle" "$bundle/Contents/MacOS/uv" "$bundle"; do
-    codesign --force --sign "$identity" "${sign_options[@]}" "$component"
-done
-codesign --verify --strict --deep "$bundle"
+./sign-bundle.sh "$bundle"
 if [[ -n "${AUDIO2TXT_INTEL_UV:-}" ]]; then
     arch -arm64 "$bundle/Contents/MacOS/Audio2TXT" --self-test
     arch -x86_64 "$bundle/Contents/MacOS/Audio2TXT" --self-test
