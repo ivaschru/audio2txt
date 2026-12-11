@@ -22,7 +22,7 @@ codesign --verify --strict --deep "$bundle"
 
 # Read back the executable's signature after re-signing a thin bundle too.
 # A structurally valid signature can still silently omit the microphone grant.
-if [[ "$(codesign -d --entitlements - "$bundle" 2>/dev/null |
+if [[ "$(codesign -d --xml --entitlements - "$bundle" 2>/dev/null |
           /usr/bin/plutil -extract 'com\.apple\.security\.device\.audio-input' raw -)" != true ]]; then
     printf 'Missing Audio Input entitlement in %s\n' "$bundle" >&2
     exit 1
