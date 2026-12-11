@@ -31,11 +31,6 @@ output="$PWD/dist/installers"
 mkdir -p "$output"
 temporary=$(mktemp -d "$PWD/dist/.installers.XXXXXXXX")
 trap 'rm -rf -- "$temporary"' EXIT
-sign_options=(--timestamp=none)
-if [[ "$AUDIO2TXT_SIGN_IDENTITY" == 'Developer ID Application:'* ]]; then
-    sign_options=(--options runtime --timestamp)
-fi
-
 for architecture in arm64 x86_64 universal; do
     bundle="$app"
     if [[ "$architecture" != universal ]]; then
@@ -52,11 +47,7 @@ for architecture in arm64 x86_64 universal; do
                 mv "$temporary/thin" "$binary"
             fi
         done < <(find "$bundle/Contents" -type f -perm -111 -print0)
-        sparkle="$bundle/Contents/Frameworks/Sparkle.framework"
-        for component in "$sparkle/Versions/B/Autoupdate" "$sparkle/Versions/B/Updater.app" \
-            "$sparkle/Versions/B/XPCServices/"*.xpc "$sparkle" "$bundle/Contents/MacOS/uv" "$bundle"; do
-            codesign --force --sign "$AUDIO2TXT_SIGN_IDENTITY" "${sign_options[@]}" "$component"
-        done
+        ./sign-bundle.sh "$bundle"
         arch "-$architecture" "$bundle/Contents/MacOS/Audio2TXT" --self-test
     fi
     name="Audio2TXT-$version-$build-macOS-$architecture.dmg"
