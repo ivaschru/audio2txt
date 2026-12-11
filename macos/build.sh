@@ -44,22 +44,21 @@ for module in audio_blocks.py recognition_rules.py recognize_onnx.py diarize.py;
 done
 engine="$bundle/Contents/Resources/portable-engine"
 if [[ -n "${AUDIO2TXT_PORTABLE_ENGINE:-}" ]]; then
-    # Copy only the prepared runtime. Models are downloaded by setup to the
-    # user's cache and their bytes are checked against the browser revision.
+    # Only the checked browser assets and their license notices are
+    # packaged. An older build cache may still contain a Node executable.
     prepared="$AUDIO2TXT_PORTABLE_ENGINE"
-    mkdir -p "$engine/bin"
-    install -m 755 "$prepared/bin/node" "$engine/bin/node"
-    for script in portable_commands.py worker.js check-asr-timing.cjs check-diarizer-timing.mjs timing-fixture-pcm.cjs; do
-        install -m 644 "$prepared/$script" "$engine/"
-    done
+    manifest="$PWD/Resources/engine.sha256"
+    (cd "$prepared" && shasum -a 256 -c "$manifest")
+    mkdir -p "$engine"/{runtime,diarizer,decoder}
+    while read -r digest file; do
+        install -m 644 "$prepared/$file" "$engine/$file"
+    done < "$manifest"
     for directory in decoder runtime diarizer; do
-        ditto "$prepared/$directory" "$engine/$directory"
+        for notice in "$prepared/$directory/"*.LICENSE* "$prepared/$directory/"*Notices*; do
+            if [[ -f "$notice" ]]; then install -m 644 "$notice" "$engine/$directory/"; fi
+        done
     done
-    install -m 644 "$prepared/Node.LICENSE.txt" "$engine/"
-    lipo -verify_arch arm64 "$engine/bin/node"
-    if [[ -n "${AUDIO2TXT_INTEL_UV:-}" ]]; then
-        lipo -verify_arch x86_64 "$engine/bin/node"
-    fi
+    install -m 644 Resources/EngineHost/{index.html,host.js,prepare.js} "$engine/"
 fi
 install -m 644 Resources/{uv-LICENSE-MIT,uv-LICENSE-APACHE} "$bundle/Contents/Resources/"
 swift Resources/Icon.swift "$bundle/Contents/Resources/Audio2TXT.icns"
@@ -70,37 +69,6 @@ identity="$(printenv AUDIO2TXT_SIGN_IDENTITY || printf -- -)"
 sign_options=(--timestamp=none)
 if [[ "$identity" == "Developer ID Application:"* ]]; then
     sign_options=(--options runtime --timestamp)
-fi
-if [[ -d "$engine" ]]; then
-    # V8 compiles WebAssembly under hardened runtime. Intel V8 also needs
-    # executable memory outside MAP_JIT. Attach that exception only to the
-    # x86_64 slice of the Node helper, leaving the ARM slice and app hardened.
-    cat > "$staging/node-entitlements.plist" <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>
-PLIST
-    node="$engine/bin/node"
-    entitlements="$staging/node-entitlements.plist"
-    if [[ -n "${AUDIO2TXT_INTEL_UV:-}" ]]; then
-        intel_entitlements="$staging/node-intel-entitlements.plist"
-        cp "$entitlements" "$intel_entitlements"
-        /usr/libexec/PlistBuddy -c 'Add :com.apple.security.cs.allow-unsigned-executable-memory bool true' "$intel_entitlements"
-        for slice in arm64 x86_64; do
-            lipo -thin "$slice" "$node" -output "$staging/node-$slice"
-            chmod 755 "$staging/node-$slice"
-        done
-        codesign --force --sign "$identity" "${sign_options[@]}" \
-            --entitlements "$entitlements" "$staging/node-arm64"
-        codesign --force --sign "$identity" "${sign_options[@]}" \
-            --entitlements "$intel_entitlements" "$staging/node-x86_64"
-        lipo -create "$staging/node-arm64" "$staging/node-x86_64" -output "$node"
-        arch -x86_64 "$node" -e 'new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0]))'
-    else
-        codesign --force --sign "$identity" "${sign_options[@]}" --entitlements "$entitlements" "$node"
-    fi
-    codesign --verify --strict "$node"
-    arch -arm64 "$node" -e 'new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0]))'
 fi
 # Sign nested executables first so the final signature seals the same updater
 # and helpers that will be installed from the DMG.

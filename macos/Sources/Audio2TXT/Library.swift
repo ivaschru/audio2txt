@@ -657,10 +657,22 @@ final class Library: ObservableObject {
         defer { working[item.id] = nil }
         let result = folder(item.id).appendingPathComponent(".transcription-incomplete.json")
         do {
-            try await Offline.run(interpreter: models.appendingPathComponent("python/bin/python").path,
-                                  mode: "recognize", models: models,
-                                  arguments: [file.path, result.path] + (speakers ? [] : ["--no-speakers"]))
-            let data = try Data(contentsOf: result)
+            let data: Data
+            if let engine = Offline.portableEngine {
+                // The system WebKit process owns the WASM modules. It reads
+                // disk-backed audio from this job only, even with the UI closed.
+                data = try await MacTranscriber.transcribe(file, models: models,
+                    resources: engine, speakers: speakers) { [weak self] stage, percent in
+                    let message = "\(stage) · \(percent)%"
+                    if self?.working[item.id] != message { self?.working[item.id] = message }
+                }
+            } else {
+                // Keep the development build without portable assets usable.
+                try await Offline.run(interpreter: models.appendingPathComponent("python/bin/python").path,
+                                      mode: "recognize", models: models,
+                                      arguments: [file.path, result.path] + (speakers ? [] : ["--no-speakers"]))
+                data = try Data(contentsOf: result)
+            }
             let decoder = JSONDecoder()
             var text = try decoder.decode(Transcript.self, from: data)
             let canonicalDuration: Int?
@@ -932,9 +944,12 @@ final class Library: ObservableObject {
 }
 
 enum Offline {
-    static let usesPortableEngine = Bundle.main.resourceURL.map {
-        FileManager.default.fileExists(atPath: $0.appendingPathComponent("portable-engine", isDirectory: true).path)
-    } ?? false
+    static let portableEngine: URL? = Bundle.main.resourceURL.flatMap { root in
+        let engine = root.appending(path: "portable-engine", directoryHint: .isDirectory)
+        return FileManager.default.fileExists(atPath: engine.appending(path: "index.html").path) ? engine : nil
+    }
+
+    static var usesPortableEngine: Bool { portableEngine != nil }
 
     // A previous installation can have the native v2 marker before the
     // exact ONNX diarization files needed by this build are available.

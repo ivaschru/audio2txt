@@ -126,40 +126,16 @@ def setup(root, bundled_uv=None):
     (root / "ready-v2").touch()
 
 
-def portable_transcript(root, audio, directory, *, distinguish_speakers):
-    # The commands and WebAssembly come from the signed app. The separate
-    # model cache is prepared from the locked revisions in setup().
-    bundle = PORTABLE_BUNDLE
-    sys.path.insert(0, str(bundle))
-    from portable_commands import diarization_command, normalization_command, recognition_command
-
-    pcm = directory / "mono.wav"
-    asr = directory / "words.json"
-    speakers = directory / "speakers.json"
-    subprocess.run(normalization_command(bundle, audio, pcm), check=True)
-    with wave.open(str(pcm), "rb") as wav:
-        duration = wav.getnframes() / wav.getframerate()
-        if duration > 6 * 3600:
-            raise RuntimeError("Запись длится больше 6 часов.")
-
-    subprocess.run(recognition_command(bundle, pcm, asr, diarize=distinguish_speakers,
-                                       model_dir=root), check=True)
-    document = json.loads(asr.read_text(encoding="utf-8"))["document"]
-    if distinguish_speakers and document["cues"]:
-        subprocess.run(diarization_command(bundle, pcm, asr, speakers,
-                                           model_dir=root / PORTABLE_DIAR_MODEL), check=True)
-        document = json.loads(speakers.read_text(encoding="utf-8"))
-    # Playback metadata can round AAC differently. Keep the decoded bounds
-    # when the app later exports or uploads the exact same cues.
-    document["duration_ms"] = int(duration * 1000 + 0.5)
-    return document
-
 def recognize(root, audio, output, *, distinguish_speakers=True):
     if PORTABLE_BUNDLE.is_dir():
-        # Keep the imported recording untouched. Closing the temporary
-        # directory removes all intermediate audio even if a model fails.
-        with tempfile.TemporaryDirectory(prefix="audio2txt-local-") as directory:
-            document = portable_transcript(root, audio, Path(directory), distinguish_speakers=distinguish_speakers)
+        # Keep the command-line entry point in sync with the library. The
+        # executable runs the signed bundle's WebKit workers without any UI.
+        binary = PORTABLE_BUNDLE.parents[1] / "MacOS" / "Audio2TXT"
+        command = [binary, "--transcribe-local", root.resolve(), audio.resolve()]
+        if not distinguish_speakers:
+            command.append("--no-speakers")
+        result = subprocess.run(command, stdout=subprocess.PIPE, check=True)
+        document = json.loads(result.stdout)
     else:
         document = native_transcript(root, audio, distinguish_speakers=distinguish_speakers)
     if not document["cues"]:

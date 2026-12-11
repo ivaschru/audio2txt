@@ -7,6 +7,9 @@ import SwiftUI
 @MainActor
 struct Application {
     static func main() {
+        if CommandLine.arguments.dropFirst().first == "--transcribe-local" {
+            MacTranscriber.runCommand(Array(CommandLine.arguments.dropFirst(2)))
+        }
         if CommandLine.arguments.contains("--self-test") {
             do {
                 try SelfTest.run()

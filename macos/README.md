@@ -4,11 +4,11 @@ Audio2TXT записывает микрофон и звук Mac, расшифр�
 
 ## Установка
 
-Нужна macOS 15 или новее. Версии для Apple Silicon и Intel публикуются в [GitHub Releases](https://github.com/ivaschru/audio2txt/releases). Универсальная версия 1.0.1 также доступна на [audio2txt.ru](https://audio2txt.ru/audio/assets/macos/Audio2TXT-1.0.1-25-macOS-universal.dmg).
+Нужна macOS 15 или новее. Версии для Apple Silicon и Intel публикуются в [GitHub Releases](https://github.com/ivaschru/audio2txt/releases/tag/macos-v1.0.3). Для старых установок доступно универсальное переходное обновление на audio2txt.ru.
 
 ## Сборка
 
-Для сборки на Apple Silicon понадобятся Xcode с инструментами командной строки и [uv](https://docs.astral.sh/uv/). Сценарий подготовки загружает закреплённые версии Node.js и WASM и проверяет SHA-256. Веса моделей скачиваются самим приложением.
+Для сборки на Apple Silicon понадобятся Xcode с инструментами командной строки и [uv](https://docs.astral.sh/uv/). Локальная расшифровка использует системный WebKit. Сценарий подготовки скачивает три модуля WebAssembly и проверяет SHA-256 всего комплекта. Веса моделей скачиваются самим приложением.
 
 ```bash
 ./prepare-portable-engine.sh
