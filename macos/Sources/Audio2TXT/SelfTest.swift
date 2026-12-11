@@ -186,26 +186,26 @@ enum SelfTest {
         let desktop = NSRect(x: 0, y: 0, width: 1710, height: 980)
         let leftDisplay = NSRect(x: -1440, y: 45, width: 1410, height: 850)
         let badge = NSSize(width: 354, height: 52)
-        let lowerPanel = NSRect(x: 1300, y: 500, width: 397, height: 220)
-        let cornerPanel = NSRect(x: 1380, y: 850, width: 318, height: 118)
-        let narrowDesktop = NSRect(x: 0, y: 0, width: 640, height: 650)
-        let widePanel = NSRect(x: 160, y: 480, width: 468, height: 158)
+        let dropped = NSRect(x: -1200, y: 420, width: badge.width, height: badge.height)
+        let saved = DictationBadgePosition(frame: dropped, visible: leftDisplay, displayID: "secondary")
+        let restored = try JSONDecoder().decode(DictationBadgePosition.self, from: JSONEncoder().encode(saved))
+        let smallerDisplay = NSRect(x: 0, y: 0, width: 640, height: 400)
         for scale in AudioTextScale.allCases {
             let start = NSHostingController(rootView: DictationBadge(phase: .listening, feedback: nil, scale: scale))
             let result = NSHostingController(rootView: DictationBadge(
                 phase: .idle, feedback: Dictation.insertionFailureMessage, scale: scale))
-            // Exercise the real SwiftUI fitting sizes. A different size here
-            // can trigger the narrow-screen fallback only at the end of dictation.
+            // The start and result use the same visible area, including at the
+            // bottom or left edge where resizing would otherwise need clamping.
             guard start.view.fittingSize == result.view.fittingSize else {
                 throw AppError.message("Подсказка диктовки меняет место при переходе к результату.")
             }
         }
         guard floatingPanelCorner(visible: desktop, size: badge) == NSPoint(x: 1344, y: 968),
               floatingPanelCorner(visible: leftDisplay, size: NSSize(width: 322, height: 52)) == NSPoint(x: -364, y: 883),
-              floatingPanelCorner(visible: desktop, size: badge, avoiding: [lowerPanel]) == NSPoint(x: 1344, y: 968),
-              floatingPanelCorner(visible: desktop, size: badge, avoiding: [lowerPanel, cornerPanel]) == NSPoint(x: 1018, y: 968),
-              floatingPanelCorner(visible: narrowDesktop, size: NSSize(width: 520, height: 60), avoiding: [widePanel])
-                == NSPoint(x: 108, y: 472) else {
+              DictationBadgePosition.defaultPosition.origin(for: badge, in: desktop) == NSPoint(x: 1344, y: 916),
+              restored == saved, restored.displayID == "secondary",
+              restored.origin(for: badge, in: leftDisplay) == dropped.origin,
+              restored.origin(for: badge, in: smallerDisplay) == .zero else {
             throw AppError.message("Неверное положение плавающей панели на рабочем экране.")
         }
     }

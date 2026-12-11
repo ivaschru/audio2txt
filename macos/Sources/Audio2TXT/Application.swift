@@ -41,7 +41,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
     private var recordingStopTime: AnyCancellable?
     private weak var recordingMenuItem: NSMenuItem?
     private var meeting: NSPanel?
-    private var dictationPanel: NSPanel?
+    private var dictationPanel: DictationBadgePanel?
+    private lazy var dictationBadgePosition = UserDefaults.standard.data(forKey: DictationBadgePosition.settingsKey)
+        .flatMap { try? JSONDecoder().decode(DictationBadgePosition.self, from: $0) }
     private var dictationUpdates: AnyCancellable?
     private var hideDictationPanel: Task<Void, Never>?
     private var errors: AnyCancellable?
@@ -402,7 +404,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
         }
         if let capture { fitFloatingPanel(capture) }
         capture?.orderFrontRegardless()
-        if dictationPanel?.isVisible == true { positionDictationPanel() }
     }
 
     private func showMeeting(_ name: String) {
@@ -418,31 +419,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
         meeting = window
         fitFloatingPanel(window)
         window.orderFrontRegardless()
-        if dictationPanel?.isVisible == true { positionDictationPanel() }
     }
 
     private func refreshDictationPanel() {
         hideDictationPanel?.cancel()
         if dictation.phase == .idle && dictation.feedback == nil {
-            dictationPanel?.orderOut(nil)
+            if dictationPanel?.isDraggingBadge != true { dictationPanel?.orderOut(nil) }
             return
         }
         if dictationPanel == nil {
-            let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
-                                backing: .buffered, defer: false)
+            let panel = DictationBadgePanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                                            backing: .buffered, defer: false)
             configureFloatingPanel(panel)
             panel.isOpaque = false
             panel.backgroundColor = .clear
             panel.hasShadow = true
-            panel.ignoresMouseEvents = true
+            // Keep the badge above the recording and meeting panels without
+            // letting any of those windows move it away from its saved location.
+            panel.level = .statusBar
             panel.setAccessibilityLabel("Диктовка Audio2TXT")
+            panel.onDragStarted = { [weak self] in self?.hideDictationPanel?.cancel() }
+            panel.onDragFinished = { [weak self, weak panel] screen in
+                guard let self, let panel else { return }
+                if let screen {
+                    let position = DictationBadgePosition(frame: panel.frame, visible: screen.visibleFrame,
+                                                          displayID: screen.dictationDisplayID)
+                    self.dictationBadgePosition = position
+                    UserDefaults.standard.set(try? JSONEncoder().encode(position),
+                                              forKey: DictationBadgePosition.settingsKey)
+                }
+                self.refreshDictationPanel()
+            }
             dictationPanel = panel
         }
-        guard let panel = dictationPanel else { return }
-        // Keep the focus in the destination app, even while showing feedback.
-        panel.contentViewController = NSHostingController(rootView: DictationBadge(
+        // Avoid resizing or dismissing the window under the user's pointer.
+        // Finishing the drag refreshes the current state and its timeout.
+        guard let panel = dictationPanel, !panel.isDraggingBadge else { return }
+        panel.contentView = DictationBadgeHostingView(rootView: DictationBadge(
             phase: dictation.phase, feedback: dictation.feedback, scale: model.textScale))
-        positionDictationPanel()
+        positionDictationPanel(panel)
         panel.orderFrontRegardless()
         if dictation.phase == .idle {
             hideDictationPanel = Task { [weak panel] in
@@ -452,12 +467,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
         }
     }
 
-    private func positionDictationPanel() {
-        guard let panel = dictationPanel else { return }
-        // Keep the visible badge on its original display as the text changes.
-        // A newly shown badge still starts on the display under the pointer.
-        fitFloatingPanel(panel, screen: panel.isVisible ? panel.screen : nil,
-                         avoiding: [capture, meeting].compactMap { $0 })
+    private func positionDictationPanel(_ panel: DictationBadgePanel) {
+        if let view = panel.contentView { panel.setContentSize(view.fittingSize) }
+        let screens = NSScreen.screens
+        guard let primary = screens.first else { return }
+        // The default stays on the primary display. If a saved display is
+        // disconnected, use the default temporarily without overwriting it.
+        let savedScreen = dictationBadgePosition.flatMap { saved in
+            screens.first { $0.dictationDisplayID == saved.displayID }
+        }
+        let position = savedScreen == nil ? .defaultPosition : dictationBadgePosition ?? .defaultPosition
+        panel.setFrameOrigin(position.origin(for: panel.frame.size, in: (savedScreen ?? primary).visibleFrame))
     }
 
     private func makeMeetingPanel() -> NSPanel {
@@ -488,39 +508,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
     }
 
-    private func fitFloatingPanel(_ panel: NSPanel, screen existingScreen: NSScreen? = nil,
-                                  avoiding otherPanels: [NSPanel] = []) {
+    private func fitFloatingPanel(_ panel: NSPanel, screen existingScreen: NSScreen? = nil) {
         if let view = panel.contentViewController?.view { panel.setContentSize(view.fittingSize) }
         // The menu bar item can be anywhere, including near the middle of
         // a wide display. Drop the panel in the corner of the current screen.
         let mouse = NSEvent.mouseLocation
         guard let screen = existingScreen ?? NSScreen.screens.first(where: { $0.frame.contains(mouse) })
                 ?? NSScreen.main else { return }
-        let occupied = otherPanels.filter { $0.isVisible && $0.isOnActiveSpace && $0.screen == screen }.map(\.frame)
-        panel.setFrameTopLeftPoint(floatingPanelCorner(visible: screen.visibleFrame, size: panel.frame.size, avoiding: occupied))
+        panel.setFrameTopLeftPoint(floatingPanelCorner(visible: screen.visibleFrame, size: panel.frame.size))
     }
 }
 
-func floatingPanelCorner(visible: NSRect, size: NSSize, avoiding occupied: [NSRect] = []) -> NSPoint {
+func floatingPanelCorner(visible: NSRect, size: NSSize) -> NSPoint {
     let inset: CGFloat = 12
-    let gap: CGFloat = 8
-    let corner = NSRect(x: max(visible.minX + inset, visible.maxX - size.width - inset),
-                        y: visible.maxY - size.height - inset, width: size.width, height: size.height)
-    var frame = corner
-    // Keep the dictation badge on the top row beside any recording controls.
-    // A panel elsewhere on the screen cannot displace a free corner.
-    for obstacle in occupied.sorted(by: { $0.minX > $1.minX }) where frame.intersects(obstacle) {
-        frame.origin.x = obstacle.minX - size.width - gap
-    }
-    if frame.minX >= visible.minX + inset { return NSPoint(x: frame.minX, y: frame.maxY) }
-
-    // On a narrow display where the top row cannot fit both panels, stack the
-    // badge below the windows it would actually overlap in the right column.
-    frame = corner
-    for obstacle in occupied.sorted(by: { $0.maxY > $1.maxY }) where frame.intersects(obstacle) {
-        frame.origin.y = obstacle.minY - size.height - gap
-    }
-    return NSPoint(x: frame.minX, y: max(frame.maxY, visible.minY + size.height + inset))
+    return NSPoint(x: max(visible.minX + inset, visible.maxX - size.width - inset), y: visible.maxY - inset)
 }
 
 // Borderless windows cannot become key by default. Allow keyboard focus
