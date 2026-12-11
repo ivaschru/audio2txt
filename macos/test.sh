@@ -8,8 +8,4 @@ cd -P "$(dirname "$0")"
 engine="$(./prepare-portable-engine.sh)"
 AUDIO2TXT_PORTABLE_ENGINE="$engine" AUDIO2TXT_SIGN_IDENTITY=- ./build.sh
 
-mkdir -p .build/smoke
-xcrun swiftc -parse-as-library Sources/Audio2TXT/NativeActionMenu.swift Tests/MenuSmoke.swift \
-    -o .build/smoke/MenuSmoke
-.build/smoke/MenuSmoke
-node Tests/normalize-smoke.mjs "$engine/decoder"
+./Tests/run.sh "$engine"
