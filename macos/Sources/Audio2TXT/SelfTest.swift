@@ -122,7 +122,7 @@ enum SelfTest {
                 return nil
             }
             event.type = .flagsChanged
-            event.flags = flags.contains(.function) ? .maskSecondaryFn : []
+            event.flags = CGEventFlags(rawValue: UInt64(flags.rawValue))
             return NSEvent(cgEvent: event)
         }
         guard let fnDown = modifierEvent(code: UInt16(kVK_Function), flags: .function),
@@ -133,6 +133,28 @@ enum SelfTest {
               DictationShortcut.functionKeyPressed(in: fnUp) == false,
               DictationShortcut(other) == nil else {
             throw AppError.message("Назначение горячей клавиши не распознаёт отдельные нажатие и отпускание Fn.")
+        }
+        guard let commandDown = modifierEvent(code: UInt16(kVK_Command), flags: .command),
+              let commandWhileFn = modifierEvent(code: UInt16(kVK_Command), flags: [.command, .function]),
+              let fnWhileCommand = modifierEvent(code: UInt16(kVK_Function), flags: [.command, .function]),
+              let commandUpWhileFn = modifierEvent(code: UInt16(kVK_Command), flags: .function),
+              let fnUpWhileCommand = modifierEvent(code: UInt16(kVK_Function), flags: .command),
+              let chord = DictationShortcut(fnWhileCommand), chord.title == "⌘Fn",
+              chord.functionChordPressed(in: commandDown) == false,
+              chord.functionChordPressed(in: fnWhileCommand) == true,
+              chord.functionChordPressed(in: commandWhileFn) == true,
+              chord.functionChordPressed(in: commandUpWhileFn) == false,
+              chord.functionChordPressed(in: fnUpWhileCommand) == false,
+              DictationShortcut(fnDown)?.functionChordPressed(in: fnWhileCommand) == false else {
+            throw AppError.message("Горячая клавиша ⌘Fn должна срабатывать при обоих порядках нажатия.")
+        }
+        var commandFirst = FunctionShortcutAssignment()
+        var fnFirst = FunctionShortcutAssignment()
+        guard commandFirst.receive(commandDown) == nil, commandFirst.receive(fnWhileCommand) == nil,
+              commandFirst.receive(commandUpWhileFn) == nil, commandFirst.receive(fnUp) == chord,
+              fnFirst.receive(fnDown) == nil, fnFirst.receive(commandWhileFn) == nil,
+              fnFirst.receive(fnUpWhileCommand) == chord else {
+            throw AppError.message("Назначение должно запоминать ⌘Fn при обоих порядках нажатия и отпускания.")
         }
         var keys = DictationKeyState()
         guard keys.receive(pressed: true, hold: true, active: false) == .start,

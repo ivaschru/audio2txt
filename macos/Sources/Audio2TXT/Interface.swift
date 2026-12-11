@@ -3,6 +3,7 @@ import AVFoundation
 import CoreGraphics
 import CoreText
 import ServiceManagement
+import Sparkle
 import SwiftUI
 
 private let ink = Color.adaptive(light: 0x202623, dark: 0xf2efeb)
@@ -84,6 +85,7 @@ struct Brand: View {
 struct LibraryView: View {
     @ObservedObject var model: Library
     let restart: () -> Void
+    let openSettings: () -> Void
     @State private var edited: RenameDraft?
     @FocusState private var focusedRenameID: UUID?
     @State private var tab = TextTab.local
@@ -208,6 +210,7 @@ struct LibraryView: View {
                         Spacer(minLength: 0)
                         syncButtons
                         accountMenu(account)
+                        settingsButton
                     }
                     // Large text and long addresses can exceed the minimum
                     // window width. Keep every action visible in two rows.
@@ -216,6 +219,7 @@ struct LibraryView: View {
                             Brand()
                             Spacer(minLength: 0)
                             accountMenu(account)
+                            settingsButton
                         }
                         HStack(spacing: 13) { syncButtons }
                     }
@@ -228,9 +232,17 @@ struct LibraryView: View {
                     Button("Войти в Audio2TXT", systemImage: "person.crop.circle") { model.signIn() }
                         .buttonStyle(ActionButtonStyle(.secondary))
                         .disabled(model.authBusy)
+                    settingsButton
                 }
             }
         }.padding(.horizontal, 20).padding(.vertical, 13)
+    }
+
+    private var settingsButton: some View {
+        Button(action: openSettings) { Image(systemName: "gearshape") }
+            .buttonStyle(ActionButtonStyle(.icon))
+            .help("Настройки")
+            .accessibilityLabel("Настройки")
     }
 
     @ViewBuilder private var syncButtons: some View {
@@ -848,26 +860,44 @@ private struct LaunchAtLoginSetting: View {
     }
 }
 
+@MainActor
+final class UpdateSchedule: ObservableObject {
+    @Published var nextCheck: Date?
+}
+
 struct SettingsView: View {
-    private enum Section: String { case general, dictation }
+    private enum Section: String, CaseIterable {
+        case general, dictation, updates
+
+        var title: String {
+            switch self {
+            case .general: "Основное"
+            case .dictation: "Диктовка"
+            case .updates: "Обновления"
+            }
+        }
+    }
     @ObservedObject var model: Library
     @ObservedObject var dictation: Dictation
+    let updater: SPUUpdater
+    let updateSchedule: UpdateSchedule
+    let checkForUpdates: () -> Void
     let openRecordingSetup: () -> Void
     @State private var section = Section.general
 
     var body: some View {
         VStack(spacing: 0) {
-            ActionSegments("Раздел настроек", selection: $section, options: [.general, .dictation]) {
-                $0 == .general ? "Основное" : "Диктовка"
-            }
+            ActionSegments("Раздел настроек", selection: $section, options: Section.allCases) { $0.title }
             .padding(.horizontal, 22)
             .padding(.vertical, 11)
             Divider()
             ScrollView {
-                if section == .dictation {
-                    dictationSettings
-                } else {
-                    generalSettings
+                switch section {
+                case .general: generalSettings
+                case .dictation: dictationSettings
+                case .updates:
+                    UpdatesSettings(updater: updater, schedule: updateSchedule,
+                                    canRestart: model.canQuit && !dictation.inProgress, checkForUpdates: checkForUpdates)
                 }
             }
         }
@@ -998,6 +1028,62 @@ struct SettingsView: View {
         }
         .padding(22)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct UpdatesSettings: View {
+    let updater: SPUUpdater
+    @ObservedObject var schedule: UpdateSchedule
+    let canRestart: Bool
+    let checkForUpdates: () -> Void
+    @State private var lastCheck: Date?
+    @State private var canCheck = false
+    @State private var automaticChecks = false
+    @State private var automaticInstallation = false
+    @State private var allowsAutomaticInstallation = false
+
+    private var version: String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "—"
+        guard let build = info?["CFBundleVersion"] as? String else { return version }
+        return "\(version) (\(build))"
+    }
+
+    private var nextCheckText: String {
+        guard automaticChecks else { return "Выключена" }
+        guard let date = schedule.nextCheck else { return "Пока не запланирована" }
+        return "Около \(date.formatted(date: .abbreviated, time: .shortened))"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 15) {
+            LabeledContent("Версия Audio2TXT", value: version)
+            LabeledContent("Последняя проверка", value: lastCheck?.formatted(date: .abbreviated, time: .shortened)
+                           ?? "Ещё не проверяли")
+            LabeledContent("Следующая автопроверка", value: nextCheckText)
+            Button("Проверить обновления…", action: checkForUpdates)
+                .buttonStyle(ActionButtonStyle(.secondary))
+                .disabled(!canCheck || !canRestart)
+            Divider()
+            Toggle("Проверять обновления автоматически", isOn: Binding(get: { automaticChecks }, set: {
+                updater.automaticallyChecksForUpdates = $0
+            }))
+            .toggleStyle(.switch)
+            Toggle("Устанавливать обновления автоматически", isOn: Binding(get: { automaticInstallation }, set: {
+                updater.automaticallyDownloadsUpdates = $0
+            }))
+            .toggleStyle(.switch)
+            .disabled(!allowsAutomaticInstallation)
+        }
+        .padding(22)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // Sparkle owns both the settings and the live availability of the
+        // check button, including checks begun from the status menu.
+        .onReceive(updater.publisher(for: \.lastUpdateCheckDate)) { lastCheck = $0 }
+        .onReceive(updater.publisher(for: \.canCheckForUpdates)) { canCheck = $0 }
+        .onReceive(updater.publisher(for: \.automaticallyChecksForUpdates)) { automaticChecks = $0 }
+        .onReceive(updater.publisher(for: \.automaticallyDownloadsUpdates)) { automaticInstallation = $0 }
+        .onReceive(updater.publisher(for: \.allowsAutomaticUpdates)) { allowsAutomaticInstallation = $0 }
     }
 }
 

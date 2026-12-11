@@ -47,6 +47,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
     private var errors: AnyCancellable?
     private var recordingSetup: AnyCancellable?
     private var updates: SPUStandardUpdaterController!
+    private let updateSchedule = UpdateSchedule()
     private var usingUpdateMirror = false
     private var updateReadiness: AnyCancellable?
     private var appearanceChanges: AnyCancellable?
@@ -54,7 +55,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
     private var deferredInstall: (() -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        installWindowShortcuts()
+        NSApp.mainMenu = ApplicationMenu.make()
         updates = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self, userDriverDelegate: nil)
         // Sparkle may finish downloading while a capture is being saved.
         // Resume its installation callback only after both capture flags clear.
@@ -122,27 +123,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
         }
     }
 
-    private func installWindowShortcuts() {
-        // A menu-bar-only app has no storyboard menu. Install the standard
-        // AppKit key equivalents for when one of its windows has focus.
-        // Perform Close targets the focused window through the responder
-        // chain. Terminate goes through the delegate's recording guard.
-        let menu = NSMenu()
-        let application = NSMenuItem()
-        let applicationMenu = NSMenu(title: "Audio2TXT")
-        applicationMenu.addItem(withTitle: "Закрыть Audio2TXT", action: #selector(NSApplication.terminate(_:)),
-                                keyEquivalent: "q")
-        application.submenu = applicationMenu
-        menu.addItem(application)
-
-        let file = NSMenuItem()
-        let fileMenu = NSMenu(title: "Файл")
-        fileMenu.addItem(withTitle: "Закрыть окно", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
-        file.submenu = fileMenu
-        menu.addItem(file)
-        NSApp.mainMenu = menu
-    }
-
     func applicationDidBecomeActive(_ notification: Notification) {
         dictation.refreshAccess()
     }
@@ -204,6 +184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
         let check = add(menu, "Проверить обновления…", #selector(checkForUpdates), icon: nil)
         check.isEnabled = canQuit && updates.updater.canCheckForUpdates
         let auto = add(menu, "Устанавливать обновления автоматически", #selector(toggleAutomaticUpdates), icon: nil)
+        auto.isEnabled = updates.updater.allowsAutomaticUpdates
         auto.state = updates.updater.automaticallyDownloadsUpdates ? .on : .off
         menu.addItem(.separator())
         let quit = add(menu, "Закрыть Audio2TXT", #selector(quitApp), icon: nil)
@@ -258,6 +239,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
     }
 
     @objc private func checkForUpdates(_ sender: Any?) {
+        guard canQuit, updates.updater.canCheckForUpdates else { return }
         updates.checkForUpdates(sender)
     }
 
@@ -267,6 +249,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
 
     func feedURLString(for updater: SPUUpdater) -> String? {
         UpdateSources.feed(mirrored: usingUpdateMirror)
+    }
+
+    func updater(_ updater: SPUUpdater, willScheduleUpdateCheckAfterDelay delay: TimeInterval) {
+        // Sparkle adjusts its delay when it already has an update to resume.
+        // Its scheduler is the authority for the date shown in Settings.
+        updateSchedule.nextCheck = Date(timeIntervalSinceNow: delay)
+    }
+
+    func updaterWillNotScheduleUpdateCheck(_ updater: SPUUpdater) {
+        updateSchedule.nextCheck = nil
+    }
+
+    func updater(_ updater: SPUUpdater, mayPerform updateCheck: SPUUpdateCheck) throws {
+        // A manual or scheduled check supersedes the old planned date.
+        updateSchedule.nextCheck = nil
     }
 
     func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
@@ -323,9 +320,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
             window.minSize = NSSize(width: 830, height: 570)
             window.isReleasedWhenClosed = false
             window.collectionBehavior.insert(.moveToActiveSpace)
-            window.contentViewController = NSHostingController(rootView: LibraryView(model: model, restart: { [weak self] in
-                self?.restartForRecordingAccess()
-            }))
+            window.contentViewController = NSHostingController(rootView: LibraryView(
+                model: model,
+                restart: { [weak self] in self?.restartForRecordingAccess() },
+                openSettings: { [weak self] in self?.showSettings() }
+            ))
             window.center()
             window.setFrameAutosaveName("Audio2TXT.Library")
             main = window
@@ -340,11 +339,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
             window.title = "Настройки Audio2TXT"
             window.isReleasedWhenClosed = false
             window.collectionBehavior.insert(.moveToActiveSpace)
-            window.contentViewController = NSHostingController(rootView: SettingsView(model: model, dictation: dictation,
-                                                                                       openRecordingSetup: { [weak self] in
-                self?.model.showRecordingSetup = true
-                self?.showMain()
-            }))
+            window.contentViewController = NSHostingController(rootView: SettingsView(
+                model: model,
+                dictation: dictation,
+                updater: updates.updater,
+                updateSchedule: updateSchedule,
+                checkForUpdates: { [weak self] in self?.checkForUpdates(nil) },
+                openRecordingSetup: { [weak self] in
+                    self?.model.showRecordingSetup = true
+                    self?.showMain()
+                }
+            ))
             window.center()
             settings = window
         }
