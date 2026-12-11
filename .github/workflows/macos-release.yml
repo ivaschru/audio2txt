@@ -23,7 +23,9 @@ concurrency:
 jobs:
   verify:
     name: Verify packaging without credentials
-    if: github.ref == 'refs/heads/main' && !inputs.publish
+    # This job has no release environment or write access, so branches can
+    # verify changes to packaging before they reach main.
+    if: ${{ !inputs.publish }}
     runs-on: macos-15
     timeout-minutes: 30
     steps:

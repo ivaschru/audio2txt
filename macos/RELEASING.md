@@ -4,7 +4,7 @@
 
 ## GitHub Actions
 
-В [macOS release](https://github.com/ivaschru/audio2txt/actions/workflows/macos-release.yml) выберите `Run workflow` на `main`. По умолчанию прогон собирает три DMG с локальной ad-hoc подписью и сохраняет их как артефакт проверки. Он не меняет теги, релизы или ленты.
+В [macOS release](https://github.com/ivaschru/audio2txt/actions/workflows/macos-release.yml) выберите `Run workflow` для проверяемой ветки. По умолчанию прогон собирает три DMG с локальной ad-hoc подписью и сохраняет их как артефакт проверки. Теги, релизы и ленты меняются только при публикации из `main`.
 
 Для публичного выпуска увеличьте `CFBundleShortVersionString` и `CFBundleVersion` в `Resources/Info.plist`, проверьте CI на `main` и запустите workflow с `publish` и заметками о выпуске. Runner собирает обе архитектуры с нативным движком, подписывает и нотариализует DMG, затем подписывает все шесть лент Sparkle. Публикация запускается отдельной задачей после сборки и проверяет, что те же байты доступны на GitHub и зеркале. Смена лент происходит после этой проверки. Официальными остаются опубликованные GitHub Releases и подписанное зеркало.
 
