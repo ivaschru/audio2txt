@@ -57,6 +57,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = ApplicationMenu.make()
         updates = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self, userDriverDelegate: nil)
+        // Request the launch check before Sparkle's first scheduler cycle.
+        // Sparkle schedules subsequent checks and owns the user's preference.
+        if updates.updater.automaticallyChecksForUpdates {
+            updates.updater.checkForUpdatesInBackground()
+        }
         // Sparkle may finish downloading while a capture is being saved.
         // Resume its installation callback only after both capture flags clear.
         updateReadiness = model.$recordingSince.combineLatest(model.$captureBusy).sink { [weak self] since, busy in
@@ -449,15 +454,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
 
     private func positionDictationPanel() {
         guard let panel = dictationPanel else { return }
-        fitFloatingPanel(panel)
-        // Recording and meeting panels occupy the main corner. Leave them
-        // there while the small dictation status uses the next free line.
-        guard let screen = panel.screen else { return }
-        let visible = [capture, meeting].compactMap { $0 }
-            .filter { $0.isVisible && $0.screen == screen }
-        if let bottom = visible.map({ $0.frame.minY }).min() {
-            panel.setFrameTopLeftPoint(NSPoint(x: panel.frame.minX, y: bottom - 8))
-        }
+        fitFloatingPanel(panel, avoiding: [capture, meeting].compactMap { $0 })
     }
 
     private func makeMeetingPanel() -> NSPanel {
@@ -488,20 +485,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
     }
 
-    private func fitFloatingPanel(_ panel: NSPanel, screen existingScreen: NSScreen? = nil) {
+    private func fitFloatingPanel(_ panel: NSPanel, screen existingScreen: NSScreen? = nil,
+                                  avoiding otherPanels: [NSPanel] = []) {
         if let view = panel.contentViewController?.view { panel.setContentSize(view.fittingSize) }
         // The menu bar item can be anywhere, including near the middle of
         // a wide display. Drop the panel in the corner of the current screen.
         let mouse = NSEvent.mouseLocation
         guard let screen = existingScreen ?? NSScreen.screens.first(where: { $0.frame.contains(mouse) })
                 ?? NSScreen.main else { return }
-        panel.setFrameTopLeftPoint(floatingPanelCorner(visible: screen.visibleFrame, width: panel.frame.width))
+        let occupied = otherPanels.filter { $0.isVisible && $0.isOnActiveSpace && $0.screen == screen }.map(\.frame)
+        panel.setFrameTopLeftPoint(floatingPanelCorner(visible: screen.visibleFrame, size: panel.frame.size, avoiding: occupied))
     }
 }
 
-func floatingPanelCorner(visible: NSRect, width: CGFloat) -> NSPoint {
+func floatingPanelCorner(visible: NSRect, size: NSSize, avoiding occupied: [NSRect] = []) -> NSPoint {
     let inset: CGFloat = 12
-    return NSPoint(x: max(visible.minX + inset, visible.maxX - width - inset), y: visible.maxY - inset)
+    let gap: CGFloat = 8
+    let corner = NSRect(x: max(visible.minX + inset, visible.maxX - size.width - inset),
+                        y: visible.maxY - size.height - inset, width: size.width, height: size.height)
+    var frame = corner
+    // Keep the dictation badge on the top row beside any recording controls.
+    // A panel elsewhere on the screen cannot displace a free corner.
+    for obstacle in occupied.sorted(by: { $0.minX > $1.minX }) where frame.intersects(obstacle) {
+        frame.origin.x = obstacle.minX - size.width - gap
+    }
+    if frame.minX >= visible.minX + inset { return NSPoint(x: frame.minX, y: frame.maxY) }
+
+    // On a narrow display where the top row cannot fit both panels, stack the
+    // badge below the windows it would actually overlap in the right column.
+    frame = corner
+    for obstacle in occupied.sorted(by: { $0.maxY > $1.maxY }) where frame.intersects(obstacle) {
+        frame.origin.y = obstacle.minY - size.height - gap
+    }
+    return NSPoint(x: frame.minX, y: max(frame.maxY, visible.minY + size.height + inset))
 }
 
 // Borderless windows cannot become key by default. Allow keyboard focus

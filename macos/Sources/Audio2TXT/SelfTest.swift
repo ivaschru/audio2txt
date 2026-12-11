@@ -184,9 +184,18 @@ enum SelfTest {
     private static func checkFloatingPanels() throws {
         let desktop = NSRect(x: 0, y: 0, width: 1710, height: 980)
         let leftDisplay = NSRect(x: -1440, y: 45, width: 1410, height: 850)
-        guard floatingPanelCorner(visible: desktop, width: 354) == NSPoint(x: 1344, y: 968),
-              floatingPanelCorner(visible: leftDisplay, width: 322) == NSPoint(x: -364, y: 883) else {
-            throw AppError.message("Плавающие окна должны открываться в правом верхнем углу рабочего экрана.")
+        let badge = NSSize(width: 354, height: 52)
+        let lowerPanel = NSRect(x: 1300, y: 500, width: 397, height: 220)
+        let cornerPanel = NSRect(x: 1380, y: 850, width: 318, height: 118)
+        let narrowDesktop = NSRect(x: 0, y: 0, width: 640, height: 650)
+        let widePanel = NSRect(x: 160, y: 480, width: 468, height: 158)
+        guard floatingPanelCorner(visible: desktop, size: badge) == NSPoint(x: 1344, y: 968),
+              floatingPanelCorner(visible: leftDisplay, size: NSSize(width: 322, height: 52)) == NSPoint(x: -364, y: 883),
+              floatingPanelCorner(visible: desktop, size: badge, avoiding: [lowerPanel]) == NSPoint(x: 1344, y: 968),
+              floatingPanelCorner(visible: desktop, size: badge, avoiding: [lowerPanel, cornerPanel]) == NSPoint(x: 1018, y: 968),
+              floatingPanelCorner(visible: narrowDesktop, size: NSSize(width: 520, height: 60), avoiding: [widePanel])
+                == NSPoint(x: 108, y: 472) else {
+            throw AppError.message("Неверное положение плавающей панели на рабочем экране.")
         }
     }
 
