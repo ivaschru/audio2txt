@@ -9,4 +9,7 @@ mkdir -p .build/smoke
 xcrun swiftc -parse-as-library Sources/Audio2TXT/NativeActionMenu.swift Tests/MenuSmoke.swift \
     -o .build/smoke/MenuSmoke
 .build/smoke/MenuSmoke
+xcrun swiftc -parse-as-library Sources/Audio2TXT/AudioImport.swift Tests/ImportSmoke.swift \
+    -o .build/smoke/ImportSmoke
+.build/smoke/ImportSmoke
 node Tests/normalize-smoke.mjs "$engine/decoder"

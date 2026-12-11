@@ -51,7 +51,15 @@ def check(path, expected):
         return hashlib.file_digest(stream, "sha256").hexdigest() == expected
 
 
-def download(url, destination, expected, *, fallback=None):
+def report_model_progress(completed, total, name=None, received=None):
+    # The Mac UI consumes these records while the installer is still running.
+    # Diagnostics on stderr and usual uv output stay plain text.
+    print("audio2txt-models " + json.dumps({
+        "completed": completed, "total": total, "fileName": name, "receivedBytes": received,
+    }), flush=True)
+
+
+def download(url, destination, expected, *, fallback=None, on_bytes=None):
     if check(destination, expected):
         return
     with tempfile.TemporaryDirectory(prefix=".download-", dir=destination.parent) as directory:
@@ -59,10 +67,32 @@ def download(url, destination, expected, *, fallback=None):
 
         def fetch(source, retries):
             # A stalled connection also needs to yield to the alternate host.
-            subprocess.run(["/usr/bin/curl", "--fail", "--silent", "--show-error", "--location",
-                            "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "15",
-                            "--speed-limit", "1024", "--speed-time", "20",
-                            "--retry", str(retries), source, "-o", temporary], check=True)
+            command = ["/usr/bin/curl", "--fail", "--silent", "--show-error", "--location",
+                       "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "15",
+                       "--speed-limit", "1024", "--speed-time", "20",
+                       "--retry", str(retries), source, "-o", temporary]
+            # Measure bytes written by curl. Content-Length may be unavailable
+            # after redirects, so the overall bar counts verified files.
+            if on_bytes is not None:
+                on_bytes(0)
+            with subprocess.Popen(command) as transfer:
+                previous = 0
+                while True:
+                    try:
+                        status = transfer.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        status = None
+                    try:
+                        received = temporary.stat().st_size
+                    except FileNotFoundError:
+                        received = 0
+                    if on_bytes is not None and received != previous:
+                        on_bytes(received)
+                    previous = received
+                    if status is not None:
+                        break
+                if status != 0:
+                    raise subprocess.CalledProcessError(status, command)
             return check(temporary, expected)
 
         if fallback:
@@ -100,8 +130,22 @@ def setup(root, bundled_uv=None):
         packages += ["sherpa-onnx==1.12.40", "sherpa-onnx-core==1.12.40", "numpy==2.2.6"]
     if packages:
         subprocess.run([uv, "pip", "install", "--python", python, *packages], check=True)
+    nemo = root / "nemo"
+    needs_nemo = not portable and not (nemo / "lib/libnemo_speech_asr_c.dylib").is_file()
+    total = len(MODEL_FILES) + (len(PORTABLE_DIAR_FILES) + 1 if portable else 1 + needs_nemo)
+    completed = 0
+
+    def fetch_model(url, destination, digest, *, fallback=None, label=None):
+        nonlocal completed
+        name = label or destination.name
+        report_model_progress(completed, total, name)
+        download(url, destination, digest, fallback=fallback,
+                 on_bytes=lambda received: report_model_progress(completed, total, name, received))
+        completed += 1
+        report_model_progress(completed, total)
+
     for name, digest in MODEL_FILES.items():
-        download(f"{ASR}/{name}", root / name, digest, fallback=f"{MODEL_MIRROR}/{name}")
+        fetch_model(f"{ASR}/{name}", root / name, digest, fallback=f"{MODEL_MIRROR}/{name}")
     if portable:
         # Keep model files outside the signed bundle. Both sources must
         # supply the exact same bytes as the published browser revision.
@@ -109,28 +153,28 @@ def setup(root, bundled_uv=None):
         diar.mkdir(exist_ok=True)
         for source, digest in PORTABLE_DIAR_FILES.items():
             name = Path(source).name
-            download(f"{PORTABLE_DIAR}/{source}", diar / name, digest,
-                     fallback=f"https://audio2txt.ru/audio/local-assets/model/{PORTABLE_DIAR_MODEL}/{name}")
+            fetch_model(f"{PORTABLE_DIAR}/{source}", diar / name, digest,
+                        fallback=f"https://audio2txt.ru/audio/local-assets/model/{PORTABLE_DIAR_MODEL}/{name}")
         (root / "ready").touch()
         # Existing installations reuse the verified ASR and diarization
         # files. The new marker is committed only after the separator exists.
         separation = root / PORTABLE_OVERLAP_MODEL
         separation.mkdir(exist_ok=True)
-        download(PORTABLE_OVERLAP_URL, separation / "convtasnet_16k.onnx", PORTABLE_OVERLAP_SHA,
-                 fallback=f"https://audio2txt.ru/audio/local-assets/model/{PORTABLE_OVERLAP_MODEL}/convtasnet_16k.onnx")
+        fetch_model(PORTABLE_OVERLAP_URL, separation / "convtasnet_16k.onnx", PORTABLE_OVERLAP_SHA,
+                    fallback=f"https://audio2txt.ru/audio/local-assets/model/{PORTABLE_OVERLAP_MODEL}/convtasnet_16k.onnx")
         (root / "ready-portable-overlap-v2").touch()
         return
     arch, digest = ARCHIVES[platform.machine()]
     archive = root / "nemo.tar.gz.tmp"
-    nemo = root / "nemo"
-    if not (nemo / "lib/libnemo_speech_asr_c.dylib").is_file():
+    if needs_nemo:
         name = f"nemo-speech-0.3.0-macos-{arch}-cpu.tar.gz"
-        download(f"https://github.com/NVIDIA/NeMo-Speech.cpp/releases/download/v0.3.0/{name}", archive, digest)
+        fetch_model(f"https://github.com/NVIDIA/NeMo-Speech.cpp/releases/download/v0.3.0/{name}",
+                    archive, digest, label=name)
         nemo.mkdir(exist_ok=True)
         subprocess.run(["/usr/bin/tar", "-xzf", archive, "-C", nemo, "--strip-components", "1",
                         "--no-same-owner"], check=True)
         archive.unlink()
-    download(f"{DIAR}/{DIAR_FILE}", root / DIAR_FILE, DIAR_SHA, fallback=f"{MODEL_MIRROR}/{DIAR_FILE}")
+    fetch_model(f"{DIAR}/{DIAR_FILE}", root / DIAR_FILE, DIAR_SHA, fallback=f"{MODEL_MIRROR}/{DIAR_FILE}")
     (root / "ready").touch()
     (root / "ready-v2").touch()
 
