@@ -1,0 +1,12 @@
+name: Pinned macOS build tools
+description: Install the same Node and uv versions for the Mac checks and release build
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+      with:
+        node-version: '24'
+    - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+      with:
+        version: '0.11.21'
+        enable-cache: false

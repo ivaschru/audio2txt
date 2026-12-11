@@ -4,7 +4,7 @@ cd "$(dirname "$0")"
 
 # Build and sign the DMG before generating its feed entry. Only the public
 # manifest and archive leave the build machine. Sparkle signs with Keychain.
-bundle="$PWD/dist/Audio2TXT.app"
+bundle="${AUDIO2TXT_BUNDLE:-$PWD/dist/Audio2TXT.app}"
 metadata="$bundle/Contents/Info.plist"
 version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$metadata")"
 build="$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$metadata")"
@@ -18,9 +18,13 @@ case "$(lipo -archs "$bundle/Contents/MacOS/Audio2TXT")" in
     *) printf 'Unsupported Audio2TXT architectures.\n' >&2; exit 1 ;;
 esac
 asset="Audio2TXT-$version-$build-macOS-$target_arch.dmg"
-dmg="$PWD/Audio2TXT-$version-macOS-$target_arch.dmg"
+dmg="${AUDIO2TXT_DMG_FILE:-$PWD/Audio2TXT-$version-macOS-$target_arch.dmg}"
 signer="$PWD/.build/artifacts/sparkle/Sparkle/bin/sign_update"
 account=ru.audio2txt.macos
+key=(--account "$account")
+if [[ -n "${AUDIO2TXT_SPARKLE_KEY_FILE:-}" ]]; then
+    key=(--ed-key-file "$AUDIO2TXT_SPARKLE_KEY_FILE")
+fi
 # The two delivery routes carry identically signed packages. The XML
 # differs because each route serves its own enclosure and must be signed
 # independently as the final bytes the updater will read.
@@ -30,9 +34,11 @@ target="${3:-$PWD/dist/updates}"
 feed="$target/${feed_url##*/}"
 mkdir -p "$target"
 codesign --verify --strict "$dmg"
-signature="$("$signer" --account "$account" -p "$dmg")"
+signature="$("$signer" "${key[@]}" -p "$dmg")"
 size="$(stat -f '%z' "$dmg")"
-cp -p "$dmg" "$target/$asset"
+if [[ "${AUDIO2TXT_APPCAST_ONLY:-0}" != 1 ]]; then
+    cp -p "$dmg" "$target/$asset"
+fi
 cat > "$feed" <<XML
 <?xml version="1.0" encoding="UTF-8"?>
 <rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
@@ -51,7 +57,7 @@ cat > "$feed" <<XML
   </channel>
 </rss>
 XML
-"$signer" --account "$account" "$feed"
-"$signer" --account "$account" --verify "$feed"
-"$signer" --account "$account" --verify "$target/$asset" "$signature"
+"$signer" "${key[@]}" "$feed"
+"$signer" "${key[@]}" --verify "$feed"
+"$signer" "${key[@]}" --verify "$dmg" "$signature"
 printf '%s\n' "$target"
