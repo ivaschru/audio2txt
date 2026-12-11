@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import CoreGraphics
 import CoreText
+import ServiceManagement
 import SwiftUI
 
 private let ink = Color.adaptive(light: 0x202623, dark: 0xf2efeb)
@@ -320,15 +321,20 @@ struct LibraryView: View {
                     .padding(.horizontal, 10)
             }
             Divider()
-            Button {
-                Task { await model.setupModels() }
-            } label: {
-                Label(model.modelsReady ? "Локальные модели готовы" :
-                    (model.installingModels ? "Загрузка моделей…" : "Скачать локальные модели"),
-                    systemImage: model.modelsReady ? "checkmark.circle" : "arrow.down.circle")
+            Group {
+                if model.installingModels {
+                    ModelSetupProgressView(progress: model.modelSetupProgress)
+                } else {
+                    Button {
+                        Task { await model.setupModels() }
+                    } label: {
+                        Label(model.modelsReady ? "Локальные модели готовы" : "Скачать локальные модели",
+                              systemImage: model.modelsReady ? "checkmark.circle" : "arrow.down.circle")
+                    }
+                    .disabled(model.modelsReady)
+                    .buttonStyle(ActionButtonStyle(.quiet))
+                }
             }
-            .disabled(model.modelsReady || model.installingModels)
-            .buttonStyle(ActionButtonStyle(.quiet))
             .padding(.horizontal, 10).padding(.vertical, 8)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -797,6 +803,51 @@ private struct RecordingSetupView: View {
     }
 }
 
+private struct LaunchAtLoginSetting: View {
+    // macOS owns the setting. Reading it again on activation reflects changes
+    // made in System Settings without keeping a second copy in UserDefaults.
+    @State private var status = SMAppService.mainApp.status
+    @State private var failure: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle("Запускать при входе в macOS", isOn: Binding(get: {
+                status == .enabled || status == .requiresApproval
+            }, set: setLaunchAtLogin))
+            .toggleStyle(.switch)
+            if status == .requiresApproval {
+                Text("Разрешите автозапуск Audio2TXT в системных настройках.")
+                    .audioFont(.caption).foregroundStyle(.secondary)
+                Button("Открыть объекты входа…") { SMAppService.openSystemSettingsLoginItems() }
+                    .buttonStyle(ActionButtonStyle(.secondary))
+            }
+            if let failure {
+                Text(failure).audioFont(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .onAppear { status = SMAppService.mainApp.status }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            status = SMAppService.mainApp.status
+        }
+    }
+
+    private func setLaunchAtLogin(_ enabled: Bool) {
+        let service = SMAppService.mainApp
+        failure = nil
+        defer { status = service.status }
+        do {
+            if enabled { try service.register() }
+            else { try service.unregister() }
+        } catch {
+            // Some macOS releases return an error while waiting for approval.
+            // In that state the explanation and link above are the next step.
+            if service.status != .requiresApproval {
+                failure = "Не удалось изменить автозапуск. \(error.localizedDescription)"
+            }
+        }
+    }
+}
+
 struct SettingsView: View {
     private enum Section: String { case general, dictation }
     @ObservedObject var model: Library
@@ -844,6 +895,8 @@ struct SettingsView: View {
                 Text("Размер текста").audioFont(.section, weight: .semibold)
                 ActionSegments("Размер текста", selection: $model.textScale, options: AudioTextScale.allCases) { $0.title }
             }
+            Divider()
+            LaunchAtLoginSetting()
             Divider()
             VStack(alignment: .leading, spacing: 6) {
                 Toggle("Синхронизировать автоматически", isOn: Binding(get: { model.automaticSyncEnabled },
@@ -926,11 +979,12 @@ struct SettingsView: View {
             }
             if dictation.preferences.enabled {
                 if !dictation.modelsAvailable {
-                    Button(model.installingModels ? "Загружаем модель…" : "Скачать локальную модель") {
-                        Task { await model.setupModels() }
+                    if model.installingModels {
+                        ModelSetupProgressView(progress: model.modelSetupProgress)
+                    } else {
+                        Button("Скачать локальную модель") { Task { await model.setupModels() } }
+                            .buttonStyle(ActionButtonStyle(.secondary))
                     }
-                    .buttonStyle(ActionButtonStyle(.secondary))
-                    .disabled(model.installingModels)
                 }
                 if !dictation.canInsert {
                     VStack(alignment: .leading, spacing: 6) {
@@ -944,6 +998,33 @@ struct SettingsView: View {
         }
         .padding(22)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct ModelSetupProgressView: View {
+    let progress: ModelSetupProgress?
+
+    private var detail: String {
+        guard let progress else { return "Подготовка компонентов…" }
+        let count = "Файлов готово: \(progress.completed) из \(progress.total)"
+        guard let bytes = progress.receivedBytes, bytes > 0 else { return count }
+        let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        return "\(count) · \(size)"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text("Загрузка моделей…").audioFont(.callout, weight: .medium)
+            if let progress {
+                ProgressView(value: Double(progress.completed), total: Double(progress.total))
+            } else {
+                ProgressView()
+            }
+            Text(detail).audioFont(.caption).foregroundStyle(.secondary).monospacedDigit()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .help(progress?.fileName ?? detail)
+        .accessibilityElement(children: .combine)
     }
 }
 

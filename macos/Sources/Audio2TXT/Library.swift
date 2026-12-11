@@ -62,6 +62,7 @@ final class Library: ObservableObject {
     @Published private(set) var syncBusy = false
     @Published private(set) var authBusy = false
     @Published private(set) var installingModels = false
+    @Published private(set) var modelSetupProgress: ModelSetupProgress?
     @Published var notice: String? { didSet { undoRemoval = nil } }
     @Published private(set) var undoRemoval: UUID?
     @Published var failure: String?
@@ -595,19 +596,34 @@ final class Library: ObservableObject {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         guard await panel.begin() == .OK, let source = panel.url else { return }
-        let id = UUID()
         do {
-            let duration = try await AVURLAsset(url: source).load(.duration).seconds
-            guard duration.isFinite, duration > 0 else { throw AppError.message("Не удалось прочитать длительность.") }
-            let name = "import." + source.pathExtension.lowercased()
-            try FileManager.default.createDirectory(at: folder(id), withIntermediateDirectories: true)
-            try FileManager.default.copyItem(at: source, to: folder(id).appendingPathComponent(name))
+            try await importAudio(from: source)
+        } catch {
+            failure = "Не удалось импортировать «\(source.lastPathComponent)». \(error.localizedDescription)"
+        }
+    }
+
+    private func importAudio(from source: URL) async throws {
+        let metadata = try await AudioImport.inspect(source)
+        guard metadata.duration.isFinite, metadata.duration > 0 else {
+            throw AppError.message("Не удалось прочитать длительность.")
+        }
+        let name = metadata.fileExtension.isEmpty ? "import" : "import." + metadata.fileExtension
+        let id = UUID()
+        let directory = folder(id)
+        let files = FileManager.default
+        try files.createDirectory(at: directory, withIntermediateDirectories: false)
+        do {
+            try files.copyItem(at: source, to: directory.appendingPathComponent(name))
             let item = Item(id: id, title: source.deletingPathExtension().lastPathComponent,
-                            duration: duration, audioFile: name)
+                            duration: metadata.duration, audioFile: name)
             try transaction { $0.append(item) }
             selected = id
         } catch {
-            failure = error.localizedDescription
+            // This folder belongs to the failed import; without an index entry
+            // nobody could reopen the partial copy or remove it from the UI.
+            try? files.removeItem(at: directory)
+            throw error
         }
     }
 
@@ -662,9 +678,14 @@ final class Library: ObservableObject {
     func setupModels() async {
         guard !installingModels else { return }
         installingModels = true
-        defer { installingModels = false }
+        defer {
+            modelSetupProgress = nil
+            installingModels = false
+        }
         do {
-            try await Offline.setup(models: models)
+            try await Offline.setup(models: models) { [weak self] progress in
+                self?.modelSetupProgress = progress
+            }
             modelsReady = true
             notice = "Локальные модели готовы."
         } catch { failure = error.localizedDescription }
@@ -965,6 +986,15 @@ final class Library: ObservableObject {
     }
 }
 
+struct ModelSetupProgress: Decodable, Sendable {
+    let completed: Int
+    let total: Int
+    let fileName: String?
+    let receivedBytes: Int64?
+
+    static let linePrefix = "audio2txt-models "
+}
+
 enum Offline {
     static let portableEngine: URL? = Bundle.main.resourceURL.flatMap { root in
         let engine = root.appending(path: "portable-engine", directoryHint: .isDirectory)
@@ -985,13 +1015,13 @@ enum Offline {
         }
     }
 
-    static func setup(models: URL) async throws {
+    static func setup(models: URL, onProgress: @escaping @MainActor @Sendable (ModelSetupProgress) -> Void) async throws {
         guard let setup = Bundle.main.url(forResource: "setup-models", withExtension: "sh"),
               let uv = Bundle.main.url(forAuxiliaryExecutable: "uv"),
               let script = Bundle.main.url(forResource: "offline", withExtension: "py") else {
             throw AppError.message("В сборке отсутствует установщик локальных моделей.")
         }
-        try await launch("/bin/bash", [setup.path, uv.path, script.path, models.path])
+        try await launch("/bin/bash", [setup.path, uv.path, script.path, models.path], onProgress: onProgress)
     }
 
     static func run(interpreter: String, mode: String, models: URL, arguments: [String] = []) async throws {
@@ -1001,22 +1031,43 @@ enum Offline {
         try await launch(interpreter, ["-I", script.path, mode, models.path] + arguments)
     }
 
-    private static func launch(_ executable: String, _ arguments: [String]) async throws {
+    private static func launch(_ executable: String, _ arguments: [String],
+                               onProgress: (@MainActor @Sendable (ModelSetupProgress) -> Void)? = nil) async throws {
         try await Task.detached(priority: .userInitiated) {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: executable)
             process.arguments = arguments
-            let err = Pipe()
-            process.standardOutput = FileHandle.nullDevice
-            process.standardError = err
+            let pipe = Pipe()
+            process.standardOutput = onProgress == nil ? FileHandle.nullDevice : pipe
+            process.standardError = pipe
             try process.run()
-            // Drain the pipe before waiting. A long processing log cannot stall
-            // the child when its stderr exceeds the OS pipe buffer.
-            let diagnostic = err.fileHandleForReading.readDataToEndOfFile()
+            // Drain while the child runs, off the main actor. Setup writes
+            // newline-delimited progress and diagnostics to the same pipe.
+            // A read may split one record, so keep its tail for the next chunk.
+            let reader = pipe.fileHandleForReading
+            var pending = Data()
+            var diagnostic: String?
+            let decoder = JSONDecoder()
+            while true {
+                let chunk = reader.availableData
+                if chunk.isEmpty { break }
+                pending.append(chunk)
+                while let newline = pending.firstIndex(of: 0x0A) {
+                    let line = String(decoding: pending[..<newline], as: UTF8.self)
+                    pending.removeSubrange(...newline)
+                    if let onProgress, line.hasPrefix(ModelSetupProgress.linePrefix),
+                       let progress = try? decoder.decode(ModelSetupProgress.self,
+                           from: Data(line.dropFirst(ModelSetupProgress.linePrefix.count).utf8)) {
+                        await onProgress(progress)
+                    } else if !line.isEmpty {
+                        diagnostic = line
+                    }
+                }
+            }
             process.waitUntilExit()
             guard process.terminationStatus == 0 else {
-                let line = String(decoding: diagnostic, as: UTF8.self).split(separator: "\n").last
-                throw AppError.message(line.map(String.init) ?? "Локальный движок завершился с ошибкой.")
+                if !pending.isEmpty { diagnostic = String(decoding: pending, as: UTF8.self) }
+                throw AppError.message(diagnostic ?? "Локальный движок завершился с ошибкой.")
             }
         }.value
     }
