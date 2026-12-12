@@ -21,7 +21,7 @@ struct MenuSmoke {
         Task { @MainActor in
             do {
                 try await run()
-                try await checkPasteShortcut()
+                try await checkAppShortcuts()
                 print("Native menu smoke passed.")
                 exit(0)
             } catch {
@@ -66,9 +66,16 @@ struct MenuSmoke {
         }
     }
 
+    private final class SettingsProbe: NSObject {
+        private(set) var openCount = 0
+
+        @objc func open(_ sender: Any?) { openCount += 1 }
+    }
+
     @MainActor
-    private static func checkPasteShortcut() async throws {
-        let menu = ApplicationMenu.make()
+    private static func checkAppShortcuts() async throws {
+        let settings = SettingsProbe()
+        let menu = ApplicationMenu.make(settingsTarget: settings, settingsAction: #selector(SettingsProbe.open(_:)))
         let previousMenu = NSApp.mainMenu
         NSApp.mainMenu = menu
         defer { NSApp.mainMenu = previousMenu }
@@ -89,6 +96,15 @@ struct MenuSmoke {
                                            keyCode: 9),
               menu.performKeyEquivalent(with: event), editor.pasteCount == 1 else {
             throw Failure("Command-V did not reach the focused text editor.")
+        }
+        // Settings must open from a focused window, including when a text
+        // editor owns the first responder. Drive the real application menu.
+        guard let preferences = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command],
+                                                 timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                                 characters: ",", charactersIgnoringModifiers: ",",
+                                                 isARepeat: false, keyCode: 43),
+              menu.performKeyEquivalent(with: preferences), settings.openCount == 1 else {
+            throw Failure("Command-comma did not open settings.")
         }
     }
 

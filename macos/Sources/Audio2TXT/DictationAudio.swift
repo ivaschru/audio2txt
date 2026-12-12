@@ -7,10 +7,13 @@ final class DictationCapture {
     private let engine = AVAudioEngine()
     private let lock = NSLock()
     private var active = true
-    private var chunker = DictationChunker()
-    private let onChunk: (Data) -> Void
+    private var chunker: DictationChunker
+    private let onChunk: (DictationChunk) -> Void
 
-    init(onChunk: @escaping (Data) -> Void) { self.onChunk = onChunk }
+    init(streaming: Bool, onChunk: @escaping (DictationChunk) -> Void) {
+        chunker = DictationChunker(streaming: streaming)
+        self.onChunk = onChunk
+    }
 
     func start() throws {
         let input = engine.inputNode
@@ -66,10 +69,15 @@ final class DictationCapture {
         lock.unlock()
     }
 
-    private func emit(_ chunk: [Float]) {
-        let bytes = chunk.withUnsafeBytes { Data($0) }
-        DispatchQueue.main.async { self.onChunk(bytes) }
+    private func emit(_ chunk: DictationChunk) {
+        DispatchQueue.main.async { self.onChunk(chunk) }
     }
+}
+
+struct DictationChunk {
+    let samples: [Float]
+    let leadingOverlap: Int
+    let trailingOverlap: Int
 }
 
 struct DictationChunker {
@@ -77,38 +85,92 @@ struct DictationChunker {
     private static let leadingFrames = rate / 4
     private static let pauseFrames = rate * 3 / 5
     private static let limitFrames = rate * 20
+    private static let shortPauseFrames = rate * 12 / 100
+    private static let pauseSearchFrames = rate * 2
+    private static let overlapHalfFrames = rate * 3 / 2
+    private static let pauseContextFrames = rate * 3 / 2
+    private static let retainedPauseFrames = rate * 2
+    private let streaming: Bool
+    private var previewedPause = false
     private var leading: [Float] = []
     private var speech: [Float] = []
     private var silenceFrames = 0
+    private var lastPause: Int?
+    private var leadingOverlap = 0
 
-    mutating func append(_ samples: UnsafeBufferPointer<Float>) -> [Float]? {
+    init(streaming: Bool) { self.streaming = streaming }
+
+    mutating func append(_ samples: UnsafeBufferPointer<Float>) -> DictationChunk? {
         guard !samples.isEmpty else { return nil }
         // Keep a quarter-second before each onset so a quiet initial consonant
-        // survives the pause boundary. Silence is only used to finalize chunks.
+        // survives the pause boundary. Shorter gaps also provide a safe cut
+        // for long chunks near the model's normal decode window.
         let rmsSquared = samples.reduce(Float.zero) { $0 + $1 * $1 } / Float(samples.count)
         let signal = rmsSquared >= 0.000009
-        if speech.isEmpty && !signal {
+        let longerThanRetainedPause = previewedPause && silenceFrames >= Self.retainedPauseFrames
+        if !signal && (speech.isEmpty || longerThanRetainedPause) {
+            // After a very long pause, preserve the newest pre-roll so a
+            // quiet word onset still precedes the first above-threshold tap.
             leading.append(contentsOf: samples)
             if leading.count > Self.leadingFrames {
                 leading.removeFirst(leading.count - Self.leadingFrames)
             }
             return nil
         }
-        if speech.isEmpty {
-            speech = leading
+        if speech.isEmpty || longerThanRetainedPause {
+            speech.append(contentsOf: leading)
             leading.removeAll(keepingCapacity: true)
         }
         speech.append(contentsOf: samples)
         silenceFrames = signal ? 0 : silenceFrames + samples.count
-        if silenceFrames >= Self.pauseFrames || speech.count >= Self.limitFrames { return finish() }
-        return nil
+        // The live preview at this pause already emitted its stable text.
+        // Accumulate the gap for punctuation while waiting for the speaker.
+        if previewedPause && !signal { return nil }
+        previewedPause = false
+        if streaming && silenceFrames >= Self.pauseFrames {
+            // Paste the stable portion now and let the next decode hear the
+            // end of this phrase again with its continuation. Otherwise the
+            // model treats a thinking pause as the end of the sentence.
+            previewedPause = true
+            return split(at: speech.count, overlap: min(speech.count, Self.pauseContextFrames))
+        }
+        if silenceFrames >= Self.shortPauseFrames { lastPause = speech.count - silenceFrames / 2 }
+        guard speech.count >= Self.limitFrames else { return nil }
+        if let pause = lastPause, pause >= Self.limitFrames - Self.pauseSearchFrames {
+            // With insertion on key release, keep ordinary thinking pauses in
+            // the same decode. At the model window's limit, cut in silence and
+            // replay only the short phrase ending so punctuation can settle.
+            return split(at: pause, overlap: Self.pauseContextFrames)
+        }
+        // When the speaker continues through the limit, capture half the
+        // overlap on the far side of the boundary. Both decodes can then
+        // recognize words across it with phonetic context on either side.
+        guard speech.count >= Self.limitFrames + Self.overlapHalfFrames else { return nil }
+        return split(at: speech.count, overlap: Self.overlapHalfFrames * 2)
     }
 
-    mutating func finish() -> [Float]? {
+    mutating func finish() -> DictationChunk? {
         guard !speech.isEmpty else { return nil }
-        let chunk = speech
-        speech = []
-        silenceFrames = 0
+        if previewedPause {
+            // No new speech since the live preview. Send only its exact
+            // retained context so the worker commits the last decoded words.
+            speech.removeLast(speech.count - leadingOverlap)
+            leading.removeAll(keepingCapacity: true)
+            previewedPause = false
+        }
+        return split(at: speech.count, overlap: 0)
+    }
+
+    private mutating func split(at end: Int, overlap: Int) -> DictationChunk {
+        let chunk = DictationChunk(samples: Array(speech[..<end]),
+                                   leadingOverlap: leadingOverlap, trailingOverlap: overlap)
+        // Preserve the shared context, or the suffix after an earlier pause.
+        // Retaining an overlap-only tail also lets a key release flush text
+        // withheld at a forced boundary, even with no new samples after it.
+        speech = Array(speech[(end - overlap)...])
+        silenceFrames = min(silenceFrames, speech.count)
+        lastPause = nil
+        leadingOverlap = overlap
         return chunk
     }
 }

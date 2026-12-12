@@ -2,7 +2,7 @@ import AppKit
 
 @MainActor
 enum ApplicationMenu {
-    static func make() -> NSMenu {
+    static func make(settingsTarget: AnyObject, settingsAction: Selector) -> NSMenu {
         // A menu-bar-only app has no storyboard menu. Install the standard
         // AppKit key equivalents for when one of its windows has focus.
         // Perform Close targets the focused window through the responder
@@ -10,6 +10,9 @@ enum ApplicationMenu {
         let menu = NSMenu()
         let application = NSMenuItem()
         let applicationMenu = NSMenu(title: "Audio2TXT")
+        let settings = applicationMenu.addItem(withTitle: "Настройки…", action: settingsAction, keyEquivalent: ",")
+        settings.target = settingsTarget
+        applicationMenu.addItem(.separator())
         applicationMenu.addItem(withTitle: "Закрыть Audio2TXT", action: #selector(NSApplication.terminate(_:)),
                                 keyEquivalent: "q")
         application.submenu = applicationMenu

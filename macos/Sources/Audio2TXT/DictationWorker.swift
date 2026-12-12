@@ -4,6 +4,12 @@ import Foundation
 /// The serial queue owns the resident child and both pipes. The app can queue
 /// a warm-up while the microphone is already recording its first phrase.
 final class DictationWorker {
+    private struct Request: Encodable {
+        let pcm: Data
+        let leadingOverlap: Int
+        let trailingOverlap: Int
+    }
+
     private struct Reply: Decodable {
         var ready: Bool?
         var text: String?
@@ -27,13 +33,17 @@ final class DictationWorker {
         perform({ try self.open() }, done)
     }
 
-    func recognize(_ pcm: Data, done: @escaping (Result<String, Error>) -> Void) {
+    func recognize(_ chunk: DictationChunk, done: @escaping (Result<String, Error>) -> Void) {
         perform({
             try self.open()
             guard let input = self.input else { throw Self.disconnected }
-            var request = pcm.base64EncodedData()
-            request.append(10)
-            try input.write(contentsOf: request)
+            // JSON keeps the exact overlap sample counts with the PCM. Data's
+            // standard base64 encoding preserves the private line protocol.
+            let pcm = chunk.samples.withUnsafeBytes { Data($0) }
+            var line = try JSONEncoder().encode(Request(pcm: pcm, leadingOverlap: chunk.leadingOverlap,
+                                                        trailingOverlap: chunk.trailingOverlap))
+            line.append(10)
+            try input.write(contentsOf: line)
             let response = try self.receive()
             guard let text = response.text else { throw Self.disconnected }
             return text

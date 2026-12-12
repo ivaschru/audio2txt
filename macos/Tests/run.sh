@@ -14,3 +14,5 @@ xcrun swiftc -parse-as-library Sources/Audio2TXT/AudioImport.swift Tests/ImportS
     -o .build/smoke/ImportSmoke
 .build/smoke/ImportSmoke
 node Tests/normalize-smoke.mjs "$engine/decoder"
+
+python3 -B Tests/DictationStitchSmoke.py

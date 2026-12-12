@@ -86,23 +86,168 @@ enum SelfTest {
         try checkMeterCadence()
         try checkMeetingSuggestions()
         try checkRecordingAccess()
+        try checkOnboarding()
         try checkDictation()
+        try checkDictationFocusRecovery()
         try checkFloatingPanels()
     }
 
     private static func checkRecordingAccess() throws {
-        // Verify the four launch cases without requesting any permissions on
-        // the build machine or modifying the actual app's saved decisions.
+        // Reading the current status is separate from asking macOS for access.
         for microphone in [AVAuthorizationStatus.authorized, .notDetermined, .denied, .restricted] {
             for systemAudio in [false, true] {
                 let access = RecordingAccess(microphone: microphone, systemAudio: systemAudio)
-                let needsSetup = microphone != .authorized || !systemAudio
-                guard access.ready == !needsSetup,
-                      access.shouldOfferSetup(alreadyOffered: false) == needsSetup,
-                      !access.shouldOfferSetup(alreadyOffered: true) else {
-                    throw AppError.message("Экран разрешений показан при неверном состоянии доступа.")
+                guard access.ready == (microphone == .authorized && systemAudio) else {
+                    throw AppError.message("Неверное состояние разрешений для записи.")
                 }
             }
+        }
+    }
+
+    private static func checkOnboarding() throws {
+        // Use an isolated domain to check persistence across instances without
+        // showing the tour or changing the installed app's preferences.
+        let suite = "ru.audio2txt.macos.self-test." + UUID().uuidString
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            throw AppError.message("Не удалось создать тестовые настройки онбординга.")
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let intro = Onboarding(defaults: defaults)
+        intro.offerOnFirstVisit()
+        guard intro.step == .intro, intro.showsQuickStart else {
+            throw AppError.message("Первый визит не предложил «Быстрый старт».")
+        }
+        for expected in [Onboarding.Step.add, .transcribe, .export, .dictation] {
+            intro.next()
+            guard intro.step == expected else {
+                throw AppError.message("Шаги «Быстрого старта» показаны не по порядку.")
+            }
+        }
+        intro.back()
+        guard intro.step == .export else {
+            throw AppError.message("Не удалось вернуться к предыдущему шагу «Быстрого старта».")
+        }
+        intro.next()
+        intro.next()
+        intro.offerOnFirstVisit()
+        guard intro.step == nil else {
+            throw AppError.message("Завершённый «Быстрый старт» снова предложен автоматически.")
+        }
+
+        intro.open()
+        intro.hideQuickStart()
+        let reopened = Onboarding(defaults: defaults)
+        reopened.offerOnFirstVisit()
+        guard !intro.showsQuickStart, intro.step == nil,
+              !reopened.showsQuickStart, reopened.step == nil else {
+            throw AppError.message("Скрытие «Быстрого старта» не сохранилось для библиотеки.")
+        }
+        var closedCount = 0
+        reopened.open { closedCount += 1 }
+        guard reopened.step == .intro, !reopened.showsQuickStart else {
+            throw AppError.message("Настройки не открыли «Быстрый старт» отдельно от кнопки в библиотеке.")
+        }
+        reopened.dismiss()
+        reopened.dismiss()
+        guard reopened.step == nil, closedCount == 1 else {
+            throw AppError.message("«Быстрый старт» не вернулся к экрану, откуда его открыли.")
+        }
+    }
+
+    private static func checkDictationFocusRecovery() throws {
+        var focusedField: String? = "Заметки/Текст"
+        var postingWorks = true
+        var posted: [String] = []
+        var results: [Bool] = []
+        var remainingText = ""
+        var restorations = 0
+        var instant = ContinuousClock.now
+        var jobs: [(delay: Duration, action: @MainActor () -> Void)] = []
+        let paste = DictationPaste(attempt: { text in
+            guard let focusedField else { return .waitingForFocus }
+            guard postingWorks else { return .failed }
+            posted.append("\(focusedField):\(text)")
+            return .posted { restorations += 1 }
+        }, now: { instant }, schedule: { delay, action in
+            jobs.append((delay, action))
+            return {}
+        })
+        func tick() {
+            let job = jobs.removeFirst()
+            instant = instant.advanced(by: job.delay)
+            job.action()
+        }
+        func insert(_ text: String) {
+            paste.insert(text) { inserted in
+                results.append(inserted)
+                if !inserted { remainingText += text }
+            }
+        }
+
+        // Move to an app with no editor active, then focus its message field.
+        // This test never touches Accessibility or the pasteboard.
+        insert("первая")
+        focusedField = nil
+        insert(" вторая")
+        guard jobs.count == 1 else { throw AppError.message("Неверная очередь вставки диктовки.") }
+        tick()
+        insert(" третья")
+        guard posted == ["Заметки/Текст:первая"], results == [true], jobs.count == 1 else {
+            throw AppError.message("Диктовка попыталась вставить текст в отсутствие активного поля.")
+        }
+        focusedField = "Мессенджер/Сообщение"
+        tick()
+        guard jobs.count == 1 else { throw AppError.message("После смены фокуса вставка не возобновилась.") }
+        tick()
+        guard posted == ["Заметки/Текст:первая", "Мессенджер/Сообщение: вторая третья"],
+              results == [true, true, true], restorations == 2,
+              jobs.isEmpty else {
+            throw AppError.message("При смене приложения диктовка потеряла, повторила или перепутала текст.")
+        }
+
+        // A posting error keeps all words queued without a completion.
+        // The next fragment can retry in a different field of the same app.
+        postingWorks = false
+        insert(" четвёртая")
+        guard results == [true, true, true], jobs.isEmpty else {
+            throw AppError.message("Неудачная вставка потеряла часть диктовки до следующей фразы.")
+        }
+        focusedField = "Мессенджер/Поиск"
+        postingWorks = true
+        insert(" пятая")
+        guard jobs.count == 1 else { throw AppError.message("Накопленная диктовка не вставилась в активное поле.") }
+        tick()
+        guard posted == ["Заметки/Текст:первая", "Мессенджер/Сообщение: вторая третья",
+                         "Мессенджер/Поиск: четвёртая пятая"],
+              results == [true, true, true, true, true], restorations == 3, jobs.isEmpty else {
+            throw AppError.message("Диктовка не повторила неудачную вставку вместе со следующей фразой.")
+        }
+
+        // With no editor focused at the end, save only the remaining words.
+        focusedField = nil
+        insert(" шестая")
+        insert(" седьмая.")
+        paste.finish()
+        let finished = instant
+        for _ in 0..<8 where !jobs.isEmpty { tick() }
+        let remainder = Dictation.Undelivered(text: remainingText, isPartial: results.contains(true))
+        guard jobs.isEmpty, posted.count == 3, results == [true, true, true, true, true, false, false],
+              finished.duration(to: instant) == .seconds(1), remainder?.text == "шестая седьмая.",
+              remainder?.isPartial == true else {
+            throw AppError.message("При частичной вставке диктовка не сохранила точный остаток текста.")
+        }
+
+        paste.cancel()
+        results = []
+        remainingText = ""
+        focusedField = "Заметки/Текст"
+        postingWorks = false
+        insert("Вся фраза.")
+        paste.finish()
+        let whole = Dictation.Undelivered(text: remainingText, isPartial: results.contains(true))
+        guard results == [false], jobs.isEmpty, whole?.text == "Вся фраза.", whole?.isPartial == false else {
+            throw AppError.message("При полной ошибке вставки диктовка не сохранила всю фразу.")
         }
     }
 
@@ -167,18 +312,61 @@ enum SelfTest {
             throw AppError.message("Горячая клавиша диктовки неверно обрабатывает удержание или повторное нажатие.")
         }
 
-        // A live phrase is delivered after a pause. Leading silence alone
-        // produces nothing, and releasing the key flushes the remaining speech.
-        var chunker = DictationChunker()
+        // Live insertion can show stable words on a pause. A second silence
+        // packet must stay with the phrase ending until speech resumes.
+        var live = DictationChunker(streaming: true)
         let quiet = Array(repeating: Float.zero, count: 10_000)
         let signal = Array(repeating: Float(0.1), count: 4_000)
-        guard quiet.withUnsafeBufferPointer({ chunker.append($0) }) == nil,
-              chunker.finish() == nil,
+        guard quiet.withUnsafeBufferPointer({ live.append($0) }) == nil,
+              live.finish() == nil,
+              signal.withUnsafeBufferPointer({ live.append($0) }) == nil,
+              let preview = quiet.withUnsafeBufferPointer({ live.append($0) }), preview.samples.count == 18_000,
+              quiet.withUnsafeBufferPointer({ live.append($0) }) == nil,
+              signal.withUnsafeBufferPointer({ live.append($0) }) == nil,
+              let resumed = live.finish(), resumed.leadingOverlap == preview.trailingOverlap,
+              resumed.samples == preview.samples + quiet + signal else {
+            throw AppError.message("Разбиение диктовки потеряло начало фразы или её продолжение после паузы.")
+        }
+        // If key-up follows a preview with no new speech, commit the audio
+        // already recognized by the worker without decoding the silence again.
+        guard signal.withUnsafeBufferPointer({ live.append($0) }) == nil,
+              let paused = quiet.withUnsafeBufferPointer({ live.append($0) }),
+              quiet.withUnsafeBufferPointer({ live.append($0) }) == nil,
+              let finalContext = live.finish(), finalContext.leadingOverlap == paused.trailingOverlap,
+              finalContext.samples.elementsEqual(paused.samples.suffix(paused.trailingOverlap)) else {
+            throw AppError.message("Диктовка не завершила фразу при отпускании клавиши на паузе.")
+        }
+        // Insertion on release keeps hesitation inside one decode so the
+        // recognizer can continue the sentence across a pause.
+        var chunker = DictationChunker(streaming: false)
+        guard signal.withUnsafeBufferPointer({ chunker.append($0) }) == nil,
+              quiet.withUnsafeBufferPointer({ chunker.append($0) }) == nil,
               signal.withUnsafeBufferPointer({ chunker.append($0) }) == nil,
-              quiet.withUnsafeBufferPointer({ chunker.append($0) })?.count == 18_000,
-              signal.withUnsafeBufferPointer({ chunker.append($0) }) == nil,
-              chunker.finish()?.count == 4_000 else {
-            throw AppError.message("Разбиение диктовки потеряло начало фразы или её хвост.")
+              chunker.finish()?.samples == signal + quiet + signal else {
+            throw AppError.message("Пауза не должна завершать фразу при вставке после диктовки.")
+        }
+        // A 150 ms pause near the model limit still chooses a cut in silence.
+        // The next window hears the phrase ending and all samples after it.
+        let beforePause = Array(repeating: Float(0.1), count: 19 * DictationChunker.rate)
+        let shortPause = Array(repeating: Float.zero, count: 2400)
+        let afterPause = Array(repeating: Float(0.2), count: DictationChunker.rate)
+        guard beforePause.withUnsafeBufferPointer({ chunker.append($0) }) == nil,
+              shortPause.withUnsafeBufferPointer({ chunker.append($0) }) == nil,
+              let atPause = afterPause.withUnsafeBufferPointer({ chunker.append($0) }),
+              let tail = chunker.finish(), atPause.samples.count == beforePause.count + shortPause.count / 2,
+              tail.leadingOverlap == atPause.trailingOverlap,
+              tail.samples.prefix(tail.leadingOverlap).elementsEqual(atPause.samples.suffix(atPause.trailingOverlap)),
+              atPause.samples + tail.samples.dropFirst(tail.leadingOverlap) == beforePause + shortPause + afterPause else {
+            throw AppError.message("Граница длинной диктовки потеряла звук на короткой паузе.")
+        }
+        let continuous = Array(repeating: Float(0.1), count: 344_000)
+        // Even when key-up follows the forced split immediately, emit the
+        // retained overlap so the recognizer can release its pending words.
+        guard let forced = continuous.withUnsafeBufferPointer({ chunker.append($0) }),
+              let overlap = chunker.finish(), forced.trailingOverlap == 48_000,
+              overlap.leadingOverlap == forced.trailingOverlap, overlap.trailingOverlap == 0,
+              forced.samples.suffix(overlap.leadingOverlap).elementsEqual(overlap.samples) else {
+            throw AppError.message("Разбиение длинной диктовки потеряло перекрытие при отпускании клавиши.")
         }
     }
 
@@ -192,12 +380,15 @@ enum SelfTest {
         let smallerDisplay = NSRect(x: 0, y: 0, width: 640, height: 400)
         for scale in AudioTextScale.allCases {
             let start = NSHostingController(rootView: DictationBadge(phase: .listening, feedback: nil, scale: scale))
-            let result = NSHostingController(rootView: DictationBadge(
-                phase: .idle, feedback: Dictation.insertionFailureMessage, scale: scale))
             // The start and result use the same visible area, including at the
             // bottom or left edge where resizing would otherwise need clamping.
-            guard start.view.fittingSize == result.view.fittingSize else {
-                throw AppError.message("Подсказка диктовки меняет место при переходе к результату.")
+            for feedback in [Dictation.insertionFailureMessage, Dictation.partialInsertionFailureMessage] {
+                let result = NSHostingController(rootView: DictationBadge(
+                    phase: .idle, feedback: feedback, scale: scale, recovery: .init(copy: {}, dismiss: {})))
+                guard start.view.fittingSize == result.view.fittingSize,
+                      result.view.fittingSize.height > DictationBadge.actionAreaHeight else {
+                    throw AppError.message("Подсказка диктовки меняет место или теряет область перетаскивания.")
+                }
             }
         }
         guard floatingPanelCorner(visible: desktop, size: badge) == NSPoint(x: 1344, y: 968),

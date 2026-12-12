@@ -7,8 +7,13 @@ from pathlib import Path
 import numpy as np
 import sherpa_onnx
 
-RATE = 16000
+# Isolated Python ignores the script directory as an import path. Resolve
+# helpers from the same signed bundle directory as the dictation worker.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from dictation_stitch import RATE, DictationStitcher
+
 MINIMUM = RATE // 4
+VAD_WINDOW = 512
 
 
 def recognizer(root):
@@ -21,23 +26,70 @@ def recognizer(root):
     )
 
 
+def speech_detector(path):
+    # The preview uses the tested 16 kHz export and keeps the short onset
+    # threshold that let quiet one-word answers through the synthetic test.
+    config = sherpa_onnx.VadModelConfig()
+    config.sample_rate = RATE
+    config.num_threads = 1
+    config.silero_vad.model = str(path)
+    config.silero_vad.window_size = VAD_WINDOW
+    config.silero_vad.threshold = 0.5
+    config.silero_vad.min_speech_duration = 0.08
+    config.silero_vad.min_silence_duration = 0.2
+    return sherpa_onnx.VoiceActivityDetector(config, buffer_size_in_seconds=30)
+
+
+def contains_speech(detector, samples):
+    # Each PCM message is an independent phrase candidate. Reset the model
+    # and its pending spans before evaluating it so a previous utterance
+    # cannot cause the next noise-only message to pass the gate.
+    detector.reset()
+    remainder = -len(samples) % VAD_WINDOW
+    padded = np.pad(samples, (0, remainder)) if remainder else samples
+    for start in range(0, len(padded), VAD_WINDOW):
+        detector.accept_waveform(padded[start:start + VAD_WINDOW])
+    # The user's key release can end the phrase before its trailing pause.
+    detector.flush()
+    return not detector.empty()
+
+
 def reply(**fields):
     print(json.dumps(fields, ensure_ascii=False), flush=True)
 
 
 def run(root):
     model = recognizer(root)
+    # The signed preview includes the detector next to this worker. Other
+    # build configurations continue to use just the installed GigaAM model.
+    vad_path = Path(__file__).with_name("silero_vad.onnx")
+    detector = speech_detector(vad_path) if vad_path.is_file() else None
+    stitcher = DictationStitcher()
     reply(ready=True)
     for line in sys.stdin.buffer:
         # Each finalized utterance gets its own stream. Dropping every stream
         # keeps the worker's retained memory independent of past dictations.
-        samples = np.frombuffer(base64.b64decode(line), dtype="<f4")
-        if len(samples) < MINIMUM:
-            samples = np.pad(samples, (0, MINIMUM - len(samples)))
-        stream = model.create_stream()
-        stream.accept_waveform(RATE, samples)
-        model.decode_stream(stream)
-        reply(text=stream.result.text.strip())
+        request = json.loads(line)
+        samples = np.frombuffer(base64.b64decode(request['pcm']), dtype="<f4")
+        frames = len(samples)
+        leading, trailing = request['leadingOverlap'], request['trailingOverlap']
+        result = None
+        # When key-up immediately follows a forced cut, this request contains
+        # only previously decoded context. Flush the pending tail as-is;
+        # decoding it again would discard the context from before the overlap.
+        has_new_audio = frames > leading
+        if has_new_audio and (detector is None or contains_speech(detector, samples)):
+            # Silero classifies the chunk. GigaAM receives the original
+            # samples, including the context on both sides of the boundary.
+            if frames < MINIMUM:
+                samples = np.pad(samples, (0, MINIMUM - frames))
+            stream = model.create_stream()
+            stream.accept_waveform(RATE, samples)
+            model.decode_stream(stream)
+            result = stream.result
+        # A noise-only final chunk can still commit words carried forward
+        # from a previous decode, so it must also reach the stitcher.
+        reply(text=stitcher.append(result, frames, leading, trailing))
 
 
 if __name__ == "__main__":

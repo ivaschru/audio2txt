@@ -2,71 +2,165 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 
-/// A dictation stays bound to its first text field, including while the model
-/// is loading. Keep references to accessibility objects, never field contents.
-struct DictationTarget {
-    private let pid: pid_t
-    private let field: AXUIElement
-
-    static func focused() -> Self? {
-        guard AXIsProcessTrusted(), let process = NSWorkspace.shared.frontmostApplication,
-              let field = currentField(process.processIdentifier) else { return nil }
-        return Self(pid: process.processIdentifier, field: field)
+/// Resolve the destination from the current desktop state each time. Query
+/// accessibility traits only. Reading the contents of the field isn't needed.
+@MainActor
+private enum DictationFocus {
+    static func editableProcess() -> pid_t? {
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              let field = focusedElement(pid), acceptsText(field) else { return nil }
+        // The user can switch apps while the accessibility requests run.
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid ? pid : nil
     }
 
-    private static func currentField(_ pid: pid_t) -> AXUIElement? {
+    private static func focusedElement(_ pid: pid_t) -> AXUIElement? {
         let app = AXUIElementCreateApplication(pid)
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value) == .success,
               let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-        let field = unsafeDowncast(value, to: AXUIElement.self)
-        var role: CFTypeRef?
-        AXUIElementCopyAttributeValue(field, kAXRoleAttribute as CFString, &role)
-        guard let role = role as? String,
-              [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole].contains(role) else { return nil }
-        var subrole: CFTypeRef?
-        AXUIElementCopyAttributeValue(field, kAXSubroleAttribute as CFString, &subrole)
-        guard subrole as? String != kAXSecureTextFieldSubrole else { return nil }
-        return field
+        return unsafeDowncast(value, to: AXUIElement.self)
     }
 
-    @MainActor
-    func focusedProcess() -> pid_t? {
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-              let current = Self.currentField(pid), CFEqual(current, field) else { return nil }
-        return pid
+    private static func acceptsText(_ field: AXUIElement) -> Bool {
+        func attribute(_ name: String) -> CFTypeRef? {
+            var value: CFTypeRef?
+            AXUIElementCopyAttributeValue(field, name as CFString, &value)
+            return value
+        }
+        // Private password controls must not receive text automatically.
+        guard attribute(kAXSubroleAttribute) as? String != kAXSecureTextFieldSubrole,
+              attribute(kAXEnabledAttribute) as? Bool != false else { return false }
+        if let editable = attribute(kAXIsEditableAttribute) as? Bool { return editable }
+        if let role = attribute(kAXRoleAttribute) as? String,
+           [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole].contains(role) {
+            return true
+        }
+        // Some custom editors use a different AX role and advertise an
+        // ability to replace their selected text instead.
+        var replaceable: DarwinBoolean = false
+        return AXUIElementIsAttributeSettable(field, kAXSelectedTextAttribute as CFString, &replaceable) == .success
+            && replaceable.boolValue
     }
 }
 
 @MainActor
 final class DictationPaste {
+    enum Attempt {
+        case waitingForFocus
+        case posted(restore: () -> Void)
+        case failed
+    }
+
+    typealias Schedule = (Duration, @escaping @MainActor () -> Void) -> () -> Void
+
     private struct Request {
         let text: String
-        let target: DictationTarget?
         let done: (Bool) -> Void
     }
 
+    private let attempt: (String) -> Attempt
+    private let now: () -> ContinuousClock.Instant
+    private let schedule: Schedule
     private var queue: [Request] = []
-    private var savedItems: [NSPasteboardItem] = []
-    private var appliedCount: Int?
-    private var restoration: Task<Void, Never>?
+    private var focusDeadline: ContinuousClock.Instant?
+    private var focusRetry: (() -> Void)?
+    private var pasteInFlight: (() -> Void)?
 
-    func insert(_ text: String, into target: DictationTarget?, done: @escaping (Bool) -> Void) {
-        queue.append(Request(text: text, target: target, done: done))
+    init() {
+        attempt = Self.post
+        now = { .now }
+        schedule = { delay, action in
+            let task = Task {
+                do { try await Task.sleep(for: delay) } catch { return }
+                action()
+            }
+            return { task.cancel() }
+        }
+    }
+
+    init(attempt: @escaping (String) -> Attempt,
+         now: @escaping () -> ContinuousClock.Instant, schedule: @escaping Schedule) {
+        self.attempt = attempt
+        self.now = now
+        self.schedule = schedule
+    }
+
+    func insert(_ text: String, done: @escaping (Bool) -> Void) {
+        queue.append(Request(text: text, done: done))
+        next()
+    }
+
+    func finish() {
+        // While the microphone or model is running, a temporary focus change
+        // can recover at any point. At completion keep the copy fallback
+        // available promptly if no editable field gains focus.
+        focusDeadline = now().advanced(by: .seconds(1))
         next()
     }
 
     private func next() {
-        guard restoration == nil, !queue.isEmpty else { return }
-        let request = queue.removeFirst()
-        guard let pid = request.target?.focusedProcess(), CGPreflightPostEventAccess(),
-              let down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
+        guard pasteInFlight == nil, focusRetry == nil, !queue.isEmpty else { return }
+        // Paste buffered words together, retaining the original spaces.
+        let text = queue.map(\.text).joined()
+        switch attempt(text) {
+        case .waitingForFocus:
+            let delay = focusDeadline.map { min(.milliseconds(150), now().duration(to: $0)) }
+                ?? .milliseconds(150)
+            if delay <= .zero {
+                complete(takeQueue(), inserted: false)
+                return
+            }
+            focusRetry = schedule(delay) { [weak self] in
+                self?.focusRetry = nil
+                self?.next()
+            }
+        case .posted(let restore):
+            // Keep only one paste in flight. Otherwise a fast next phrase
+            // could change the pasteboard before the app reads this one.
+            let posted = takeQueue()
+            let cancel = schedule(.milliseconds(500)) { [weak self] in
+                guard let self else { return }
+                self.pasteInFlight = nil
+                restore()
+                self.complete(posted, inserted: true)
+                self.next()
+            }
+            pasteInFlight = { cancel(); restore() }
+        case .failed:
+            // Posting can fail before any event was sent. Keep the text for
+            // the next recognized fragment and make a final attempt at end.
+            if focusDeadline != nil { complete(takeQueue(), inserted: false) }
+        }
+    }
+
+    private func takeQueue() -> [Request] {
+        let requests = queue
+        queue.removeAll()
+        return requests
+    }
+
+    private func complete(_ requests: [Request], inserted: Bool) {
+        for request in requests { request.done(inserted) }
+    }
+
+    func cancel() {
+        queue.removeAll()
+        focusDeadline = nil
+        focusRetry?()
+        focusRetry = nil
+        pasteInFlight?()
+        pasteInFlight = nil
+    }
+
+    private static func post(_ text: String) -> Attempt {
+        guard AXIsProcessTrusted(), CGPreflightPostEventAccess() else { return .failed }
+        guard DictationFocus.editableProcess() != nil else { return .waitingForFocus }
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
               let up = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false) else {
-            reject(request)
-            return
+            return .failed
         }
         let board = NSPasteboard.general
-        savedItems = (board.pasteboardItems ?? []).map { original in
+        let savedItems = (board.pasteboardItems ?? []).map { original in
             let copy = NSPasteboardItem()
             for type in original.types {
                 if let data = original.data(forType: type) { copy.setData(data, forType: type) }
@@ -74,49 +168,27 @@ final class DictationPaste {
             return copy
         }
         board.clearContents()
-        guard board.setString(request.text, forType: .string) else {
+        guard board.setString(text, forType: .string) else {
             board.writeObjects(savedItems)
-            savedItems = []
-            reject(request)
-            return
+            return .failed
         }
-        appliedCount = board.changeCount
+        let appliedCount = board.changeCount
+        let restore = {
+            if appliedCount == board.changeCount {
+                board.clearContents()
+                board.writeObjects(savedItems)
+            }
+        }
+        // The field and even the app can change while a clipboard provider
+        // supplies its snapshot. Use whichever editor is active now.
+        guard let pid = DictationFocus.editableProcess() else {
+            restore()
+            return .waitingForFocus
+        }
         for event in [down, up] {
             event.flags = .maskCommand
             event.postToPid(pid)
         }
-        // Keep only one paste in flight. Otherwise a fast next phrase could
-        // change the pasteboard before the destination reads the first one.
-        restoration = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
-            guard let self else { return }
-            self.restore()
-            request.done(true)
-            self.next()
-        }
-    }
-
-    private func reject(_ request: Request) {
-        let waiting = queue
-        queue.removeAll()
-        request.done(false)
-        for pending in waiting { pending.done(false) }
-    }
-
-    func cancel() {
-        queue.removeAll()
-        restore()
-    }
-
-    private func restore() {
-        restoration?.cancel()
-        restoration = nil
-        let board = NSPasteboard.general
-        if appliedCount == board.changeCount {
-            board.clearContents()
-            board.writeObjects(savedItems)
-        }
-        appliedCount = nil
-        savedItems = []
+        return .posted(restore: restore)
     }
 }

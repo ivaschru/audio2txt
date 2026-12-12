@@ -6,15 +6,15 @@ import ServiceManagement
 import Sparkle
 import SwiftUI
 
-private let ink = Color.adaptive(light: 0x202623, dark: 0xf2efeb)
-private let accent = Color.adaptive(light: 0xa43d1d, dark: 0xff9876)
+let ink = Color.adaptive(light: 0x202623, dark: 0xf2efeb)
+let accent = Color.adaptive(light: 0xa43d1d, dark: 0xff9876)
 // Keep white button labels legible independently of the accent used for text.
 private let actionFill = Color(nsColor: .rgb(0xa43d1d))
-private let paper = Color.adaptive(light: 0xfcfaf7, dark: 0x1c1c1e)
-private let panel = Color.adaptive(light: 0xf2eee8, dark: 0x272629)
-private let secondary = Color.adaptive(light: 0x605e59, dark: 0xc2bbb5)
-private let stroke = Color.adaptive(light: 0xd9d3ca, dark: 0x555052)
-private let selection = Color.adaptive(light: 0xf9dfd0, dark: 0x482d25)
+let paper = Color.adaptive(light: 0xfcfaf7, dark: 0x1c1c1e)
+let panel = Color.adaptive(light: 0xf2eee8, dark: 0x272629)
+let secondary = Color.adaptive(light: 0x605e59, dark: 0xc2bbb5)
+let stroke = Color.adaptive(light: 0xd9d3ca, dark: 0x555052)
+let selection = Color.adaptive(light: 0xf9dfd0, dark: 0x482d25)
 private let positive = Color.adaptive(light: 0x32614e, dark: 0x88c8a9)
 let brandOrange = NSColor.rgb(0xe86438)
 
@@ -82,9 +82,65 @@ struct Brand: View {
     }
 }
 
+@MainActor
+final class MainWindowNavigation: ObservableObject {
+    @Published var showsSettings = false
+}
+
+struct MainWindowView: View {
+    @ObservedObject var model: Library
+    let dictation: Dictation
+    let onboarding: Onboarding
+    @ObservedObject var navigation: MainWindowNavigation
+    let updater: SPUUpdater
+    let updateSchedule: UpdateSchedule
+    let restart: () -> Void
+    let openSettings: () -> Void
+    let backToLibrary: () -> Void
+    let checkForUpdates: () -> Void
+
+    var body: some View {
+        ZStack {
+            // Preserve the actual library tree so the split width, transcript
+            // tab and scroll offsets survive a round trip through settings.
+            LibraryView(model: model, onboarding: onboarding, openSettings: openSettings)
+                .opacity(navigation.showsSettings ? 0 : 1)
+                .allowsHitTesting(!navigation.showsSettings)
+                .disabled(navigation.showsSettings)
+                .accessibilityHidden(navigation.showsSettings)
+            if navigation.showsSettings {
+                SettingsView(model: model, dictation: dictation, onboarding: onboarding, updater: updater,
+                             updateSchedule: updateSchedule, checkForUpdates: checkForUpdates,
+                             openRecordingSetup: { model.showRecordingSetup = true },
+                             backToLibrary: backToLibrary, returnToSettings: openSettings)
+            }
+        }
+        // These window-level presentations may be triggered by either page
+        // or by capture and network work while the menu bar is the only UI.
+        .sheet(isPresented: $model.showRecordingSetup) {
+            RecordingSetupView(model: model, restart: restart)
+                .environment(\.audioTextScale, model.textScale)
+        }
+        .alert("Audio2TXT", isPresented: Binding(get: { model.failure != nil }, set: { if !$0 { model.failure = nil } })) {
+            Button("Закрыть", role: .cancel) { model.failure = nil }
+        } message: { Text(model.failure ?? "") }
+        .alert("Облачная расшифровка", isPresented: Binding(get: { model.quote != nil }, set: { if !$0 { model.quote = nil } }),
+               presenting: model.quote) { quote in
+            Button("Запустить") {
+                if let item = model.items.first(where: { $0.id == quote.id }) {
+                    Task { await model.cloudTranscribe(item, submit: true) }
+                }
+            }
+            Button("Позже", role: .cancel) {}
+        } message: { quote in
+            Text(quote.title + "\nСтоимость по тарифу Audio2TXT — " + (Double(quote.price) / 100).formatted(.currency(code: "RUB")))
+        }
+    }
+}
+
 struct LibraryView: View {
     @ObservedObject var model: Library
-    let restart: () -> Void
+    @ObservedObject var onboarding: Onboarding
     let openSettings: () -> Void
     @State private var edited: RenameDraft?
     @FocusState private var focusedRenameID: UUID?
@@ -150,23 +206,6 @@ struct LibraryView: View {
             if let edited, edited.id != selected { cancelRename() }
             tab = model.activeItem?.localText == nil ? .cabinet : .local
         }
-        .sheet(isPresented: $model.showRecordingSetup) {
-            RecordingSetupView(model: model, restart: restart)
-        }
-        .alert("Audio2TXT", isPresented: Binding(get: { model.failure != nil }, set: { if !$0 { model.failure = nil } })) {
-            Button("Закрыть", role: .cancel) { model.failure = nil }
-        } message: { Text(model.failure ?? "") }
-        .alert("Облачная расшифровка", isPresented: Binding(get: { model.quote != nil }, set: { if !$0 { model.quote = nil } }),
-               presenting: model.quote) { quote in
-            Button("Запустить") {
-                if let item = model.items.first(where: { $0.id == quote.id }) {
-                    Task { await model.cloudTranscribe(item, submit: true) }
-                }
-            }
-            Button("Позже", role: .cancel) {}
-        } message: { quote in
-            Text(quote.title + "\nСтоимость по тарифу Audio2TXT — " + (Double(quote.price) / 100).formatted(.currency(code: "RUB")))
-        }
         .alert(removal?.title ?? "Удалить запись?", isPresented: Binding(get: { removal != nil },
                set: { if !$0 { removal = nil } }), presenting: removal) { pending in
             Button("Удалить", role: .destructive) {
@@ -177,6 +216,7 @@ struct LibraryView: View {
             Button("Отмена", role: .cancel) {}
         } message: { pending in Text(pending.message) }
         .sheet(isPresented: $showRecentlyRemoved) { RecentlyRemovedView(model: model) }
+        .onboardingTour(onboarding)
         .environment(\.audioTextScale, model.textScale)
     }
 
@@ -243,6 +283,7 @@ struct LibraryView: View {
             .buttonStyle(ActionButtonStyle(.icon))
             .help("Настройки")
             .accessibilityLabel("Настройки")
+            .onboardingTarget(.settings)
     }
 
     @ViewBuilder private var syncButtons: some View {
@@ -291,6 +332,7 @@ struct LibraryView: View {
                     Image(systemName: "plus")
                 }
                 .help("Добавить запись")
+                .onboardingTarget(.add)
             }.padding(.horizontal, 16).padding(.vertical, 15)
             ScrollView {
                 LazyVStack(spacing: 4) {
@@ -332,6 +374,8 @@ struct LibraryView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 10)
             }
+            OnboardingQuickStart(onboarding: onboarding)
+                .padding(.horizontal, 10)
             Divider()
             Group {
                 if model.installingModels {
@@ -480,8 +524,10 @@ struct LibraryView: View {
                     transcriptionControls(item, working: working, showTitle: false)
                 }
                 .disclosureGroupStyle(TranscriptionDisclosureStyle())
+                .onboardingTarget(.transcribe)
             } else {
                 transcriptionControls(item, working: working)
+                    .onboardingTarget(.transcribe)
             }
         }
         // Cabinet actions use a finished transcript, so keep them available
@@ -614,6 +660,7 @@ struct LibraryView: View {
         } label: {
             Label("Экспорт", systemImage: "square.and.arrow.up")
         }
+        .onboardingTarget(.export)
     }
 }
 
@@ -876,32 +923,49 @@ struct SettingsView: View {
             case .updates: "Обновления"
             }
         }
+
+        var icon: String {
+            switch self {
+            case .general: "slider.horizontal.3"
+            case .dictation: "mic"
+            case .updates: "arrow.clockwise"
+            }
+        }
     }
     @ObservedObject var model: Library
     @ObservedObject var dictation: Dictation
+    let onboarding: Onboarding
     let updater: SPUUpdater
     let updateSchedule: UpdateSchedule
     let checkForUpdates: () -> Void
     let openRecordingSetup: () -> Void
+    let backToLibrary: () -> Void
+    let returnToSettings: () -> Void
     @State private var section = Section.general
 
     var body: some View {
         VStack(spacing: 0) {
-            ActionSegments("Раздел настроек", selection: $section, options: Section.allCases) { $0.title }
-            .padding(.horizontal, 22)
-            .padding(.vertical, 11)
+            HStack(spacing: 14) {
+                Button("К записям", systemImage: "chevron.left", action: backToLibrary)
+                    .buttonStyle(ActionButtonStyle(.secondary))
+                Text("Настройки").audioFont(.heading, weight: .semibold)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 13)
             Divider()
-            ScrollView {
-                switch section {
-                case .general: generalSettings
-                case .dictation: dictationSettings
-                case .updates:
-                    UpdatesSettings(updater: updater, schedule: updateSchedule,
-                                    canRestart: model.canQuit && !dictation.inProgress, checkForUpdates: checkForUpdates)
+            HStack(spacing: 0) {
+                sectionList
+                Divider()
+                ScrollView {
+                    sectionContent
+                        .frame(maxWidth: 650)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
-        .frame(width: 520, height: 450)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .audioFont(.callout)
         .environment(\.audioTextScale, model.textScale)
         .background(paper).foregroundStyle(ink).tint(accent)
@@ -913,6 +977,42 @@ struct SettingsView: View {
             dictation.refreshAccess()
         }
         .onAppear { dictation.refreshAccess() }
+        // Returning to the library keeps this window key, so resign-key
+        // alone cannot disarm the shortcut assignment event monitor.
+        .onDisappear { dictation.finishShortcutAssignment() }
+    }
+
+    private var sectionList: some View {
+        VStack(spacing: 4) {
+            ForEach(Section.allCases, id: \.self) { option in
+                Button {
+                    section = option
+                } label: {
+                    Label(option.title, systemImage: option.icon)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                }
+                .buttonStyle(ActionButtonStyle(.row(selected: option == section)))
+                .accessibilityAddTraits(option == section ? .isSelected : [])
+            }
+        }
+        .padding(12)
+        .frame(width: 210)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .background(panel)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Разделы настроек")
+    }
+
+    @ViewBuilder private var sectionContent: some View {
+        switch section {
+        case .general: generalSettings
+        case .dictation: dictationSettings
+        case .updates:
+            UpdatesSettings(updater: updater, schedule: updateSchedule,
+                            canRestart: model.canQuit && !dictation.inProgress, checkForUpdates: checkForUpdates)
+        }
     }
 
     private var generalSettings: some View {
@@ -954,6 +1054,13 @@ struct SettingsView: View {
             Divider()
             Button("Разрешения для записи…", action: openRecordingSetup)
                 .buttonStyle(ActionButtonStyle(.secondary))
+            Button("Быстрый старт", systemImage: "sparkles") {
+                // Start explicitly before revealing the library so entering
+                // it does not display a separate automatic welcome.
+                onboarding.open(onDismiss: returnToSettings)
+                backToLibrary()
+            }
+            .buttonStyle(ActionButtonStyle(.secondary))
         }
         .padding(22)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1120,19 +1227,51 @@ final class DictationBadgeHostingView: NSHostingView<DictationBadge> {
 }
 
 struct DictationBadge: View {
+    struct RecoveryActions {
+        let copy: () -> Void
+        let dismiss: () -> Void
+    }
+
+    private static let verticalPadding: CGFloat = 10
+    private static let actionRowHeight: CGFloat = 32
+    static var actionAreaHeight: CGFloat { verticalPadding + actionRowHeight }
+
     let phase: Dictation.Phase
     let feedback: String?
     let scale: AudioTextScale
+    var recovery: RecoveryActions? = nil
 
     var body: some View {
         ZStack(alignment: .leading) {
-            // Give the draggable card one visible hit area and reserve enough
-            // height for the multiline instructions before dictation starts.
-            label(Dictation.insertionFailureMessage, icon: "waveform").hidden()
-            label(feedback ?? phase.rawValue, icon: phase == .listening ? "mic.fill" : "waveform")
+            // Reserve the recovery layout from the start. At the bottom edge
+            // an increase in the card's size would otherwise move its top.
+            VStack(alignment: .leading, spacing: 4) {
+                label(Dictation.partialInsertionFailureMessage, icon: "waveform")
+                Color.clear.frame(height: Self.actionRowHeight)
+            }
+            .hidden()
+            .accessibilityHidden(true)
+
+            if let recovery {
+                VStack(alignment: .leading, spacing: 4) {
+                    label(feedback ?? Dictation.insertionFailureMessage, icon: "waveform")
+                    HStack {
+                        Button("Скопировать", systemImage: "doc.on.doc", action: recovery.copy)
+                            .buttonStyle(ActionButtonStyle(.secondary))
+                            .accessibilityLabel("Скопировать невставленный текст")
+                        Spacer()
+                        Button(action: recovery.dismiss) { Image(systemName: "xmark") }
+                            .buttonStyle(ActionButtonStyle(.icon))
+                            .accessibilityLabel("Закрыть уведомление")
+                    }
+                    .frame(height: Self.actionRowHeight)
+                }
+            } else {
+                label(feedback ?? phase.rawValue, icon: phase == .listening ? "mic.fill" : "waveform")
+            }
         }
         .padding(.horizontal, 13)
-        .padding(.vertical, 10)
+        .padding(.vertical, Self.verticalPadding)
         .frame(width: 310, alignment: .leading)
         .environment(\.audioTextScale, scale)
         .foregroundStyle(ink)
@@ -1321,12 +1460,12 @@ private struct TranscriptionDisclosureStyle: DisclosureGroupStyle {
     }
 }
 
-private enum ActionRole: Equatable {
+enum ActionRole: Equatable {
     case primary, secondary, quiet, icon, playback, timestamp
     case row(selected: Bool)
 }
 
-private struct ActionButtonStyle: ButtonStyle {
+struct ActionButtonStyle: ButtonStyle {
     let role: ActionRole
 
     init(_ role: ActionRole) { self.role = role }
