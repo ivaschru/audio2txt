@@ -63,21 +63,19 @@ install -m 644 "$runtime"/{offline.py,setup-models.sh} "$bundle/Contents/Resourc
 dictation="$bundle/Contents/Resources/Dictation"
 mkdir -p "$dictation"
 install -m 644 Resources/{dictation.py,dictation_stitch.py,recognition_rules.py} "$dictation/"
-# Bundle the exact model used by the dictation experiment. This flag opts in
-# only for a test build, and the packaged app needs no downloads at runtime.
-if [[ "${AUDIO2TXT_TEST_DICTATION_VAD:-}" == 1 ]]; then
-    vad_cache="$PWD/.build/silero_vad.onnx"
-    vad_source="$vad_cache"
-    if [[ ! -f "$vad_source" ]]; then
-        vad_source="$staging/silero_vad.onnx"
-        curl -fsSL --retry 2 --max-time 60 \
-            'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx' -o "$vad_source"
-    fi
-    printf '%s  %s\n' 9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6 "$vad_source" \
-        | shasum -a 256 -c - >&2
-    if [[ "$vad_source" != "$vad_cache" ]]; then mv "$vad_source" "$vad_cache"; fi
-    install -m 644 "$vad_cache" "$PWD/Resources/silero-LICENSE" "$dictation/"
+# Every Mac build ships the same Silero model and license inside the signed
+# bundle. Verify cached bytes too, so local builds and CI use the same graph.
+vad_cache="$PWD/.build/silero_vad.onnx"
+vad_source="$vad_cache"
+if [[ ! -f "$vad_source" ]]; then
+    vad_source="$staging/silero_vad.onnx"
+    curl -fsSL --retry 2 --max-time 60 \
+        'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx' -o "$vad_source"
 fi
+printf '%s  %s\n' 9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6 "$vad_source" \
+    | shasum -a 256 -c - >&2
+if [[ "$vad_source" != "$vad_cache" ]]; then mv "$vad_source" "$vad_cache"; fi
+install -m 644 "$vad_cache" "$PWD/Resources/silero-LICENSE" "$dictation/"
 for module in audio_blocks.py recognition_rules.py recognize_onnx.py diarize.py; do
     if [[ -f "$runtime/$module" ]]; then install -m 644 "$runtime/$module" "$bundle/Contents/Resources/"; fi
 done
