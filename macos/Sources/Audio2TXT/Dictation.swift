@@ -115,7 +115,7 @@ final class Dictation: ObservableObject {
         } else {
             preferences = DictationSettings()
         }
-        worker = Bundle.main.url(forResource: "dictation", withExtension: "py").map {
+        worker = Bundle.main.url(forResource: "dictation", withExtension: "py", subdirectory: "Dictation").map {
             DictationWorker(models: models, script: $0)
         }
         hotkey.onKey = { [weak self] pressed in self?.keyChanged(pressed) }
@@ -224,9 +224,9 @@ final class Dictation: ObservableObject {
                 self.fail("Разрешите Audio2TXT доступ к микрофону в настройках macOS.")
                 return
             }
-            let capture = DictationCapture { [weak self, weak session] pcm in
+            let capture = DictationCapture { [weak self, weak session] chunk in
                 guard let self, let session, self.session === session else { return }
-                self.decode(pcm, session: session)
+                self.decode(chunk, session: session)
             }
             do {
                 try capture.start()
@@ -261,9 +261,9 @@ final class Dictation: ObservableObject {
         }
     }
 
-    private func decode(_ pcm: Data, session: Session) {
+    private func decode(_ chunk: DictationChunk, session: Session) {
         session.pendingChunks += 1
-        worker?.recognize(pcm) { [weak self, weak session] result in
+        worker?.recognize(chunk) { [weak self, weak session] result in
             guard let self, let session, self.session === session else { return }
             session.pendingChunks -= 1
             switch result {

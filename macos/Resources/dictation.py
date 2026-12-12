@@ -7,7 +7,11 @@ from pathlib import Path
 import numpy as np
 import sherpa_onnx
 
-RATE = 16000
+# Isolated Python ignores the script directory as an import path. Resolve
+# helpers from the same signed bundle directory as the dictation worker.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from dictation_stitch import RATE, DictationStitcher
+
 MINIMUM = RATE // 4
 VAD_WINDOW = 512
 
@@ -60,22 +64,32 @@ def run(root):
     # build configurations continue to use just the installed GigaAM model.
     vad_path = Path(__file__).with_name("silero_vad.onnx")
     detector = speech_detector(vad_path) if vad_path.is_file() else None
+    stitcher = DictationStitcher()
     reply(ready=True)
     for line in sys.stdin.buffer:
         # Each finalized utterance gets its own stream. Dropping every stream
         # keeps the worker's retained memory independent of past dictations.
-        samples = np.frombuffer(base64.b64decode(line), dtype="<f4")
-        if detector is not None and not contains_speech(detector, samples):
-            reply(text="")
-            continue
-        # Silero classifies the chunk. GigaAM still receives the original
-        # samples, including the context on both sides of detected speech.
-        if len(samples) < MINIMUM:
-            samples = np.pad(samples, (0, MINIMUM - len(samples)))
-        stream = model.create_stream()
-        stream.accept_waveform(RATE, samples)
-        model.decode_stream(stream)
-        reply(text=stream.result.text.strip())
+        request = json.loads(line)
+        samples = np.frombuffer(base64.b64decode(request['pcm']), dtype="<f4")
+        frames = len(samples)
+        leading, trailing = request['leadingOverlap'], request['trailingOverlap']
+        result = None
+        # When key-up immediately follows a forced cut, this request contains
+        # only previously decoded context. Flush the pending tail as-is;
+        # decoding it again would discard the context from before the overlap.
+        has_new_audio = frames > leading
+        if has_new_audio and (detector is None or contains_speech(detector, samples)):
+            # Silero classifies the chunk. GigaAM receives the original
+            # samples, including the context on both sides of the boundary.
+            if frames < MINIMUM:
+                samples = np.pad(samples, (0, MINIMUM - frames))
+            stream = model.create_stream()
+            stream.accept_waveform(RATE, samples)
+            model.decode_stream(stream)
+            result = stream.result
+        # A noise-only final chunk can still commit words carried forward
+        # from a previous decode, so it must also reach the stitcher.
+        reply(text=stitcher.append(result, frames, leading, trailing))
 
 
 if __name__ == "__main__":

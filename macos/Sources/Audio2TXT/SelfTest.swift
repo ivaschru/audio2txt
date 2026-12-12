@@ -175,10 +175,31 @@ enum SelfTest {
         guard quiet.withUnsafeBufferPointer({ chunker.append($0) }) == nil,
               chunker.finish() == nil,
               signal.withUnsafeBufferPointer({ chunker.append($0) }) == nil,
-              quiet.withUnsafeBufferPointer({ chunker.append($0) })?.count == 18_000,
+              quiet.withUnsafeBufferPointer({ chunker.append($0) })?.samples.count == 18_000,
               signal.withUnsafeBufferPointer({ chunker.append($0) }) == nil,
-              chunker.finish()?.count == 4_000 else {
+              chunker.finish()?.samples.count == 4_000 else {
             throw AppError.message("Разбиение диктовки потеряло начало фразы или её хвост.")
+        }
+        // A 150 ms pause near the old cap splits the buffer without overlap;
+        // all samples after the cut must still be present on key release.
+        let beforePause = Array(repeating: Float(0.1), count: 19 * DictationChunker.rate)
+        let shortPause = Array(repeating: Float.zero, count: 2400)
+        let afterPause = Array(repeating: Float(0.2), count: DictationChunker.rate)
+        guard beforePause.withUnsafeBufferPointer({ chunker.append($0) }) == nil,
+              shortPause.withUnsafeBufferPointer({ chunker.append($0) }) == nil,
+              let atPause = afterPause.withUnsafeBufferPointer({ chunker.append($0) }),
+              let tail = chunker.finish(), atPause.trailingOverlap == 0, tail.leadingOverlap == 0,
+              atPause.samples + tail.samples == beforePause + shortPause + afterPause else {
+            throw AppError.message("Граница длинной диктовки потеряла звук на короткой паузе.")
+        }
+        let continuous = Array(repeating: Float(0.1), count: 344_000)
+        // Even when key-up follows the forced split immediately, emit the
+        // retained overlap so the recognizer can release its pending words.
+        guard let forced = continuous.withUnsafeBufferPointer({ chunker.append($0) }),
+              let overlap = chunker.finish(), forced.trailingOverlap == 48_000,
+              overlap.leadingOverlap == forced.trailingOverlap, overlap.trailingOverlap == 0,
+              forced.samples.suffix(overlap.leadingOverlap).elementsEqual(overlap.samples) else {
+            throw AppError.message("Разбиение длинной диктовки потеряло перекрытие при отпускании клавиши.")
         }
     }
 
