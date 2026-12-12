@@ -22,7 +22,7 @@ final class Onboarding: ObservableObject {
             case .intro:
                 "За четыре подсказки покажем, где добавить аудио, расшифровать запись, экспортировать текст и настроить диктовку."
             case .add:
-                "Плюс рядом с «Записи» открывает импорт файла и запись микрофона или звука Mac."
+                "Нажми «+» рядом с «Записи», чтобы добавить файл или начать запись на Mac."
             case .transcribe:
                 "Открой запись и выбери, где расшифровать аудио."
             case .export:
@@ -96,45 +96,54 @@ final class Onboarding: ObservableObject {
         showsQuickStart = false
         if onDismiss == nil { dismiss() }
     }
-
-    fileprivate var canHideFromTour: Bool { showsQuickStart && onDismiss == nil }
 }
 
 struct OnboardingQuickStart: View {
     @ObservedObject var onboarding: Onboarding
+    @Environment(\.audioTextScale) private var textScale
+    @State private var hovered = false
 
     var body: some View {
         if onboarding.showsQuickStart {
+            let height = textScale.size(30)
+            // Match the preceding sidebar action's leading inset and icon
+            // column. The row owns the hover treatment while each button
+            // keeps its own hit area and accessibility action.
             HStack(spacing: 4) {
                 Button {
                     onboarding.open()
                 } label: {
-                    Label("Быстрый старт", systemImage: "questionmark.circle")
+                    HStack(spacing: 8) {
+                        Image(systemName: "questionmark.circle")
+                            .frame(width: 14)
+                            .accessibilityHidden(true)
+                        Text("Быстрый старт")
+                    }
+                    .padding(.leading, 8)
+                    .frame(maxWidth: .infinity, minHeight: height, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(ActionButtonStyle(.quiet))
-                Spacer(minLength: 0)
-                OnboardingHideButton(onboarding: onboarding)
-                    .onboardingTarget(.hideQuickStart)
+                .buttonStyle(.plain)
+                Button(action: onboarding.hideQuickStart) {
+                    Image(systemName: "xmark")
+                        .foregroundStyle(secondary.opacity(0.75))
+                        .frame(width: 28, height: height)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Скрыть «Быстрый старт» из библиотеки")
+                .accessibilityLabel("Скрыть «Быстрый старт» из библиотеки")
             }
+            .audioFont(.caption, weight: .medium)
+            .foregroundStyle(secondary)
+            .background(secondary.opacity(hovered ? 0.06 : 0), in: RoundedRectangle(cornerRadius: 8))
+            .onHover { hovered = $0 }
         }
-    }
-}
-
-private struct OnboardingHideButton: View {
-    let onboarding: Onboarding
-
-    var body: some View {
-        Button(action: onboarding.hideQuickStart) {
-            Image(systemName: "xmark").audioFont(.caption, weight: .semibold)
-        }
-        .buttonStyle(ActionButtonStyle(.quiet))
-        .help("Скрыть «Быстрый старт» из библиотеки")
-        .accessibilityLabel("Скрыть «Быстрый старт» из библиотеки")
     }
 }
 
 enum OnboardingTarget: Hashable {
-    case add, transcribe, export, settings, hideQuickStart
+    case add, transcribe, export, settings
 }
 
 private struct OnboardingAnchors: PreferenceKey {
@@ -161,32 +170,22 @@ private struct OnboardingTour: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            // Real actions are unavailable through the mouse or keyboard
-            // while demonstrating the same controls. Put the overlay after
-            // these modifiers so the coach still receives input.
-            .disabled(onboarding.step != nil)
-            .allowsHitTesting(onboarding.step == nil)
-            .accessibilityHidden(onboarding.step != nil)
             .overlayPreferenceValue(OnboardingAnchors.self) { anchors in
                 if let step = onboarding.step {
                     GeometryReader { geometry in
                         let target = step.target.flatMap { anchors[$0] }.map { geometry[$0] }
-                        ZStack(alignment: .bottomTrailing) {
-                            spotlight(size: geometry.size, target: target)
-                            if onboarding.canHideFromTour, let closeAnchor = anchors[.hideQuickStart] {
-                                // Let the user opt out directly from the sidebar
-                                // without unblocking any real library actions.
-                                let close = geometry[closeAnchor]
-                                OnboardingHideButton(onboarding: onboarding)
-                                    .frame(width: close.width, height: close.height)
-                                    .background(panel, in: RoundedRectangle(cornerRadius: 8))
-                                    .position(x: close.midX, y: close.midY)
-                            }
-                            OnboardingCoach(onboarding: onboarding, step: step)
-                                .frame(width: max(0, min(504, geometry.size.width - 48)))
-                                .padding(24)
-                        }
+                        spotlight(size: geometry.size, target: target)
                     }
+                    // This entire layer is decorative. In particular, the
+                    // native "+" menu beneath it still receives mouse input.
+                    .allowsHitTesting(false)
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if let step = onboarding.step {
+                    OnboardingCoach(onboarding: onboarding, step: step)
+                        .frame(maxWidth: 504)
+                        .padding(24)
                 }
             }
     }
@@ -272,6 +271,7 @@ private struct OnboardingCoach: View {
             Capsule().fill(accent).frame(width: 3).padding(.vertical, 11).allowsHitTesting(false)
         }
         .foregroundStyle(ink)
+        .contentShape(outline)
         .shadow(color: .black.opacity(0.18), radius: 16, y: 6)
         .accessibilityElement(children: .contain)
         .onAppear { nextFocused = true }
