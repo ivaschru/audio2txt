@@ -108,15 +108,18 @@ enum SelfTest {
     }
 
     private static func checkDictationFocusRecovery() throws {
-        var targetIsFocused = true
+        var focusedField: String? = "Заметки/Текст"
+        var postingWorks = true
         var posted: [String] = []
         var results: [Bool] = []
+        var remainingText = ""
         var restorations = 0
         var instant = ContinuousClock.now
         var jobs: [(delay: Duration, action: @MainActor () -> Void)] = []
-        let paste = DictationPaste(attempt: { text, _ in
-            guard targetIsFocused else { return .waitingForFocus }
-            posted.append(text)
+        let paste = DictationPaste(attempt: { text in
+            guard let focusedField else { return .waitingForFocus }
+            guard postingWorks else { return .failed }
+            posted.append("\(focusedField):\(text)")
             return .posted { restorations += 1 }
         }, now: { instant }, schedule: { delay, action in
             jobs.append((delay, action))
@@ -127,37 +130,76 @@ enum SelfTest {
             instant = instant.advanced(by: job.delay)
             job.action()
         }
+        func insert(_ text: String) {
+            paste.insert(text) { inserted in
+                results.append(inserted)
+                if !inserted { remainingText += text }
+            }
+        }
 
-        // Moving focus while a paste finishes must leave the later words
-        // queued. This test never touches Accessibility or the pasteboard.
-        paste.insert("первая", into: nil) { results.append($0) }
-        targetIsFocused = false
-        paste.insert(" вторая", into: nil) { results.append($0) }
+        // Move to an app with no editor active, then focus its message field.
+        // This test never touches Accessibility or the pasteboard.
+        insert("первая")
+        focusedField = nil
+        insert(" вторая")
         guard jobs.count == 1 else { throw AppError.message("Неверная очередь вставки диктовки.") }
         tick()
-        paste.insert(" третья", into: nil) { results.append($0) }
-        guard posted == ["первая"], results == [true], jobs.count == 1 else {
-            throw AppError.message("Диктовка попыталась вставить текст в другое поле.")
+        insert(" третья")
+        guard posted == ["Заметки/Текст:первая"], results == [true], jobs.count == 1 else {
+            throw AppError.message("Диктовка попыталась вставить текст в отсутствие активного поля.")
         }
-        targetIsFocused = true
+        focusedField = "Мессенджер/Сообщение"
         tick()
         guard jobs.count == 1 else { throw AppError.message("После смены фокуса вставка не возобновилась.") }
         tick()
-        guard posted == ["первая", " вторая третья"], results == [true, true, true], restorations == 2,
+        guard posted == ["Заметки/Текст:первая", "Мессенджер/Сообщение: вторая третья"],
+              results == [true, true, true], restorations == 2,
               jobs.isEmpty else {
-            throw AppError.message("После возврата фокуса диктовка потеряла, повторила или перепутала текст.")
+            throw AppError.message("При смене приложения диктовка потеряла, повторила или перепутала текст.")
         }
 
-        // Finishing with focus elsewhere releases the queue after its grace
-        // period so the app can offer its existing copy-last-text action.
-        targetIsFocused = false
-        paste.insert("четвёртая", into: nil) { results.append($0) }
+        // A posting error keeps all words queued without a completion.
+        // The next fragment can retry in a different field of the same app.
+        postingWorks = false
+        insert(" четвёртая")
+        guard results == [true, true, true], jobs.isEmpty else {
+            throw AppError.message("Неудачная вставка потеряла часть диктовки до следующей фразы.")
+        }
+        focusedField = "Мессенджер/Поиск"
+        postingWorks = true
+        insert(" пятая")
+        guard jobs.count == 1 else { throw AppError.message("Накопленная диктовка не вставилась в активное поле.") }
+        tick()
+        guard posted == ["Заметки/Текст:первая", "Мессенджер/Сообщение: вторая третья",
+                         "Мессенджер/Поиск: четвёртая пятая"],
+              results == [true, true, true, true, true], restorations == 3, jobs.isEmpty else {
+            throw AppError.message("Диктовка не повторила неудачную вставку вместе со следующей фразой.")
+        }
+
+        // With no editor focused at the end, save only the remaining words.
+        focusedField = nil
+        insert(" шестая")
+        insert(" седьмая.")
         paste.finish()
         let finished = instant
         for _ in 0..<8 where !jobs.isEmpty { tick() }
-        guard jobs.isEmpty, posted == ["первая", " вторая третья"], results == [true, true, true, false],
-              finished.duration(to: instant) == .seconds(1) else {
-            throw AppError.message("Диктовка не завершила ожидание отсутствующего поля.")
+        let remainder = Dictation.Undelivered(text: remainingText, isPartial: results.contains(true))
+        guard jobs.isEmpty, posted.count == 3, results == [true, true, true, true, true, false, false],
+              finished.duration(to: instant) == .seconds(1), remainder?.text == "шестая седьмая.",
+              remainder?.isPartial == true else {
+            throw AppError.message("При частичной вставке диктовка не сохранила точный остаток текста.")
+        }
+
+        paste.cancel()
+        results = []
+        remainingText = ""
+        focusedField = "Заметки/Текст"
+        postingWorks = false
+        insert("Вся фраза.")
+        paste.finish()
+        let whole = Dictation.Undelivered(text: remainingText, isPartial: results.contains(true))
+        guard results == [false], jobs.isEmpty, whole?.text == "Вся фраза.", whole?.isPartial == false else {
+            throw AppError.message("При полной ошибке вставки диктовка не сохранила всю фразу.")
         }
     }
 

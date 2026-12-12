@@ -2,39 +2,44 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 
-/// A dictation stays bound to its first text field, including while the model
-/// is loading. Keep references to accessibility objects, never field contents.
-struct DictationTarget {
-    private let pid: pid_t
-    private let field: AXUIElement
-
-    static func focused() -> Self? {
-        guard AXIsProcessTrusted(), let process = NSWorkspace.shared.frontmostApplication,
-              let field = currentField(process.processIdentifier) else { return nil }
-        return Self(pid: process.processIdentifier, field: field)
+/// Resolve the destination from the current desktop state each time. Query
+/// accessibility traits only. Reading the contents of the field isn't needed.
+@MainActor
+private enum DictationFocus {
+    static func editableProcess() -> pid_t? {
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              let field = focusedElement(pid), acceptsText(field) else { return nil }
+        // The user can switch apps while the accessibility requests run.
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid ? pid : nil
     }
 
-    private static func currentField(_ pid: pid_t) -> AXUIElement? {
+    private static func focusedElement(_ pid: pid_t) -> AXUIElement? {
         let app = AXUIElementCreateApplication(pid)
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value) == .success,
               let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-        let field = unsafeDowncast(value, to: AXUIElement.self)
-        var role: CFTypeRef?
-        AXUIElementCopyAttributeValue(field, kAXRoleAttribute as CFString, &role)
-        guard let role = role as? String,
-              [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole].contains(role) else { return nil }
-        var subrole: CFTypeRef?
-        AXUIElementCopyAttributeValue(field, kAXSubroleAttribute as CFString, &subrole)
-        guard subrole as? String != kAXSecureTextFieldSubrole else { return nil }
-        return field
+        return unsafeDowncast(value, to: AXUIElement.self)
     }
 
-    @MainActor
-    func focusedProcess() -> pid_t? {
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-              let current = Self.currentField(pid), CFEqual(current, field) else { return nil }
-        return pid
+    private static func acceptsText(_ field: AXUIElement) -> Bool {
+        func attribute(_ name: String) -> CFTypeRef? {
+            var value: CFTypeRef?
+            AXUIElementCopyAttributeValue(field, name as CFString, &value)
+            return value
+        }
+        // Private password controls must not receive text automatically.
+        guard attribute(kAXSubroleAttribute) as? String != kAXSecureTextFieldSubrole,
+              attribute(kAXEnabledAttribute) as? Bool != false else { return false }
+        if let editable = attribute(kAXIsEditableAttribute) as? Bool { return editable }
+        if let role = attribute(kAXRoleAttribute) as? String,
+           [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole].contains(role) {
+            return true
+        }
+        // Some custom editors use a different AX role and advertise an
+        // ability to replace their selected text instead.
+        var replaceable: DarwinBoolean = false
+        return AXUIElementIsAttributeSettable(field, kAXSelectedTextAttribute as CFString, &replaceable) == .success
+            && replaceable.boolValue
     }
 }
 
@@ -50,11 +55,10 @@ final class DictationPaste {
 
     private struct Request {
         let text: String
-        let target: DictationTarget?
         let done: (Bool) -> Void
     }
 
-    private let attempt: (String, DictationTarget?) -> Attempt
+    private let attempt: (String) -> Attempt
     private let now: () -> ContinuousClock.Instant
     private let schedule: Schedule
     private var queue: [Request] = []
@@ -74,31 +78,31 @@ final class DictationPaste {
         }
     }
 
-    init(attempt: @escaping (String, DictationTarget?) -> Attempt,
+    init(attempt: @escaping (String) -> Attempt,
          now: @escaping () -> ContinuousClock.Instant, schedule: @escaping Schedule) {
         self.attempt = attempt
         self.now = now
         self.schedule = schedule
     }
 
-    func insert(_ text: String, into target: DictationTarget?, done: @escaping (Bool) -> Void) {
-        queue.append(Request(text: text, target: target, done: done))
+    func insert(_ text: String, done: @escaping (Bool) -> Void) {
+        queue.append(Request(text: text, done: done))
         next()
     }
 
     func finish() {
         // While the microphone or model is running, a temporary focus change
         // can recover at any point. At completion keep the copy fallback
-        // available promptly if the original field remains unfocused.
+        // available promptly if no editable field gains focus.
         focusDeadline = now().advanced(by: .seconds(1))
+        next()
     }
 
     private func next() {
-        guard pasteInFlight == nil, focusRetry == nil, let first = queue.first else { return }
-        // Requests come from one dictation session and share its original
-        // target. Paste the backlog together, retaining the original spaces.
+        guard pasteInFlight == nil, focusRetry == nil, !queue.isEmpty else { return }
+        // Paste buffered words together, retaining the original spaces.
         let text = queue.map(\.text).joined()
-        switch attempt(text, first.target) {
+        switch attempt(text) {
         case .waitingForFocus:
             let delay = focusDeadline.map { min(.milliseconds(150), now().duration(to: $0)) }
                 ?? .milliseconds(150)
@@ -123,7 +127,9 @@ final class DictationPaste {
             }
             pasteInFlight = { cancel(); restore() }
         case .failed:
-            complete(takeQueue(), inserted: false)
+            // Posting can fail before any event was sent. Keep the text for
+            // the next recognized fragment and make a final attempt at end.
+            if focusDeadline != nil { complete(takeQueue(), inserted: false) }
         }
     }
 
@@ -146,11 +152,10 @@ final class DictationPaste {
         pasteInFlight = nil
     }
 
-    private static func post(_ text: String, to target: DictationTarget?) -> Attempt {
-        guard let target, CGPreflightPostEventAccess() else { return .failed }
-        guard target.focusedProcess() != nil else { return .waitingForFocus }
-        guard
-              let down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
+    private static func post(_ text: String) -> Attempt {
+        guard AXIsProcessTrusted(), CGPreflightPostEventAccess() else { return .failed }
+        guard DictationFocus.editableProcess() != nil else { return .waitingForFocus }
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
               let up = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false) else {
             return .failed
         }
@@ -174,9 +179,9 @@ final class DictationPaste {
                 board.writeObjects(savedItems)
             }
         }
-        // Clipboard providers may take time to supply the snapshot. Confirm
-        // that the same field is still active immediately before posting.
-        guard let pid = target.focusedProcess() else {
+        // The field and even the app can change while a clipboard provider
+        // supplies its snapshot. Use whichever editor is active now.
+        guard let pid = DictationFocus.editableProcess() else {
             restore()
             return .waitingForFocus
         }

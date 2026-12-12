@@ -49,19 +49,32 @@ final class Dictation: ObservableObject {
         case recognizing = "Распознаём диктовку"
     }
 
+    struct Undelivered: Equatable {
+        let text: String
+        let isPartial: Bool
+
+        init?(text: String, isPartial: Bool) {
+            // Fragments carry the space that joins each one to the previous
+            // fragment. Drop only that separator when copying a remainder.
+            let remainder = isPartial && text.first == " " ? String(text.dropFirst()) : text
+            guard !remainder.isEmpty else { return nil }
+            self.text = remainder
+            self.isPartial = isPartial
+        }
+    }
+
     private final class Session {
-        let target: DictationTarget?
         let mode: DictationInsertion
         var fragments: [String] = []
         var capture: DictationCapture?
         var pendingChunks = 0
         var pendingPastes = 0
         var inputClosed = false
-        var pasteFailed = false
+        var postedText = false
+        var undeliveredText = ""
         var completedRecognition = false
 
-        init(target: DictationTarget?, mode: DictationInsertion) {
-            self.target = target
+        init(mode: DictationInsertion) {
             self.mode = mode
         }
     }
@@ -83,6 +96,7 @@ final class Dictation: ObservableObject {
     @Published private(set) var feedback: String?
     @Published private(set) var shortcutFeedback: String?
     @Published private(set) var lastText = ""
+    @Published private(set) var undelivered: Undelivered?
     @Published private(set) var assigningShortcut = false
     @Published private(set) var canInsert = AXIsProcessTrusted()
     var inProgress: Bool { phase != .idle }
@@ -103,7 +117,8 @@ final class Dictation: ObservableObject {
     private var unloadTask: Task<Void, Never>?
 
     static let copyMenuTitle = "Скопировать последнюю диктовку"
-    static let insertionFailureMessage = "Текст не вставился. Меню Audio2TXT → «\(copyMenuTitle)»."
+    static let insertionFailureMessage = "Текст не вставился"
+    static let partialInsertionFailureMessage = "Часть текста не вставилась"
     private static let settingsKey = "dictationSettings"
 
     init(models: URL, defaults: UserDefaults = .standard) {
@@ -212,7 +227,8 @@ final class Dictation: ObservableObject {
             feedback = "Скачайте локальную модель в настройках диктовки."
             return
         }
-        let session = Session(target: DictationTarget.focused(), mode: preferences.insertion)
+        undelivered = nil
+        let session = Session(mode: preferences.insertion)
         self.session = session
         unloadTask?.cancel()
         unloadTask = nil
@@ -281,12 +297,12 @@ final class Dictation: ObservableObject {
     }
 
     private func deliver(_ text: String, session: Session) {
-        if session.pasteFailed { return }
         session.pendingPastes += 1
-        paste.insert(text, into: session.target) { [weak self, weak session] inserted in
+        paste.insert(text) { [weak self, weak session] inserted in
             guard let self, let session, self.session === session else { return }
             session.pendingPastes -= 1
-            session.pasteFailed = session.pasteFailed || !inserted
+            if inserted { session.postedText = true }
+            else { session.undeliveredText += text }
             self.finishIfReady(session)
         }
     }
@@ -301,9 +317,16 @@ final class Dictation: ObservableObject {
             paste.finish()
             if session.mode == .after, !text.isEmpty { deliver(text, session: session); return }
         }
-        guard session.pendingPastes == 0 else { return }
-        feedback = session.fragments.isEmpty ? "Речь не распознана."
-            : session.pasteFailed ? Self.insertionFailureMessage : nil
+        // The last failed batch can complete synchronously inside finish().
+        guard self.session === session, session.pendingPastes == 0 else { return }
+        undelivered = Undelivered(text: session.undeliveredText, isPartial: session.postedText)
+        if session.fragments.isEmpty {
+            feedback = "Речь не распознана."
+        } else if let undelivered {
+            feedback = undelivered.isPartial ? Self.partialInsertionFailureMessage : Self.insertionFailureMessage
+        } else {
+            feedback = nil
+        }
         self.session = nil
         paste.cancel()
         phase = .idle
@@ -318,10 +341,20 @@ final class Dictation: ObservableObject {
 
     func copyLastText() {
         guard !inProgress, !lastText.isEmpty else { return }
+        _ = copy(lastText)
+    }
+
+    @discardableResult
+    func copyUndeliveredText() -> Bool {
+        guard !inProgress, let undelivered else { return false }
+        return copy(undelivered.text)
+    }
+
+    private func copy(_ text: String) -> Bool {
         paste.cancel()
         let board = NSPasteboard.general
         board.clearContents()
-        board.setString(lastText, forType: .string)
+        return board.setString(text, forType: .string)
     }
 
     private func scheduleUnload() {
