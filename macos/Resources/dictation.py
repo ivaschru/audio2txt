@@ -14,6 +14,7 @@ from dictation_stitch import RATE, DictationStitcher
 
 MINIMUM = RATE // 4
 VAD_WINDOW = 512
+VAD_TARGET_RMS = 0.032  # About -30 dBFS, for detection only.
 
 
 def recognizer(root):
@@ -27,14 +28,14 @@ def recognizer(root):
 
 
 def speech_detector(path):
-    # The preview uses the tested 16 kHz export and keeps the short onset
-    # threshold that let quiet one-word answers through the synthetic test.
+    # Brief answers can end well before the usual 250 ms minimum. A slightly
+    # lower confidence threshold also preserves more words over background noise.
     config = sherpa_onnx.VadModelConfig()
     config.sample_rate = RATE
     config.num_threads = 1
     config.silero_vad.model = str(path)
     config.silero_vad.window_size = VAD_WINDOW
-    config.silero_vad.threshold = 0.5
+    config.silero_vad.threshold = 0.4
     config.silero_vad.min_speech_duration = 0.08
     config.silero_vad.min_silence_duration = 0.2
     return sherpa_onnx.VoiceActivityDetector(config, buffer_size_in_seconds=30)
@@ -45,10 +46,20 @@ def contains_speech(detector, samples):
     # and its pending spans before evaluating it so a previous utterance
     # cannot cause the next noise-only message to pass the gate.
     detector.reset()
+    # Quiet one-word replies such as «да» can trigger the microphone input
+    # yet be missed by Silero. Lift only the detector's copy, limiting gain
+    # by its largest peak. The read-only PCM for GigaAM stays unchanged.
+    rms = np.sqrt(np.mean(samples * samples))
+    if 0 < rms < VAD_TARGET_RMS:
+        samples = samples * min(VAD_TARGET_RMS / rms, 1.0 / np.max(np.abs(samples)))
+
     remainder = -len(samples) % VAD_WINDOW
     padded = np.pad(samples, (0, remainder)) if remainder else samples
     for start in range(0, len(padded), VAD_WINDOW):
         detector.accept_waveform(padded[start:start + VAD_WINDOW])
+        # A single complete speech segment qualifies the entire chunk.
+        if not detector.empty():
+            return True
     # The user's key release can end the phrase before its trailing pause.
     detector.flush()
     return not detector.empty()
@@ -60,10 +71,7 @@ def reply(**fields):
 
 def run(root):
     model = recognizer(root)
-    # The signed preview includes the detector next to this worker. Other
-    # build configurations continue to use just the installed GigaAM model.
-    vad_path = Path(__file__).with_name("silero_vad.onnx")
-    detector = speech_detector(vad_path) if vad_path.is_file() else None
+    detector = speech_detector(Path(__file__).with_name("silero_vad.onnx"))
     stitcher = DictationStitcher()
     reply(ready=True)
     for line in sys.stdin.buffer:
@@ -78,7 +86,7 @@ def run(root):
         # only previously decoded context. Flush the pending tail as-is;
         # decoding it again would discard the context from before the overlap.
         has_new_audio = frames > leading
-        if has_new_audio and (detector is None or contains_speech(detector, samples)):
+        if has_new_audio and contains_speech(detector, samples):
             # Silero classifies the chunk. GigaAM receives the original
             # samples, including the context on both sides of the boundary.
             if frames < MINIMUM:

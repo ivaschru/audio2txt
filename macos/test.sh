@@ -9,3 +9,9 @@ engine="$(./prepare-portable-engine.sh)"
 AUDIO2TXT_PORTABLE_ENGINE="$engine" AUDIO2TXT_SIGN_IDENTITY=- ./build.sh
 
 ./Tests/run.sh "$engine"
+
+# Match the resident dictation worker's Python and ONNX runtime. The smoke
+# needs only the tiny bundled VAD and runs outside release signing.
+uv run --isolated --no-project --python 3.12 \
+    --with sherpa-onnx==1.12.40 --with sherpa-onnx-core==1.12.40 --with numpy==2.2.6 \
+    python -I -B Tests/DictationVADSmoke.py
