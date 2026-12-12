@@ -298,12 +298,14 @@ final class Dictation: ObservableObject {
             lastFinished = ProcessInfo.processInfo.systemUptime
             let text = session.fragments.joined(separator: " ")
             if !text.isEmpty { lastText = text }
+            paste.finish()
             if session.mode == .after, !text.isEmpty { deliver(text, session: session); return }
         }
         guard session.pendingPastes == 0 else { return }
         feedback = session.fragments.isEmpty ? "Речь не распознана."
             : session.pasteFailed ? Self.insertionFailureMessage : nil
         self.session = nil
+        paste.cancel()
         phase = .idle
         scheduleUnload()
     }

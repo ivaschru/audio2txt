@@ -87,6 +87,7 @@ enum SelfTest {
         try checkMeetingSuggestions()
         try checkRecordingAccess()
         try checkDictation()
+        try checkDictationFocusRecovery()
         try checkFloatingPanels()
     }
 
@@ -103,6 +104,60 @@ enum SelfTest {
                     throw AppError.message("Экран разрешений показан при неверном состоянии доступа.")
                 }
             }
+        }
+    }
+
+    private static func checkDictationFocusRecovery() throws {
+        var targetIsFocused = true
+        var posted: [String] = []
+        var results: [Bool] = []
+        var restorations = 0
+        var instant = ContinuousClock.now
+        var jobs: [(delay: Duration, action: @MainActor () -> Void)] = []
+        let paste = DictationPaste(attempt: { text, _ in
+            guard targetIsFocused else { return .waitingForFocus }
+            posted.append(text)
+            return .posted { restorations += 1 }
+        }, now: { instant }, schedule: { delay, action in
+            jobs.append((delay, action))
+            return {}
+        })
+        func tick() {
+            let job = jobs.removeFirst()
+            instant = instant.advanced(by: job.delay)
+            job.action()
+        }
+
+        // Moving focus while a paste finishes must leave the later words
+        // queued. This test never touches Accessibility or the pasteboard.
+        paste.insert("первая", into: nil) { results.append($0) }
+        targetIsFocused = false
+        paste.insert(" вторая", into: nil) { results.append($0) }
+        guard jobs.count == 1 else { throw AppError.message("Неверная очередь вставки диктовки.") }
+        tick()
+        paste.insert(" третья", into: nil) { results.append($0) }
+        guard posted == ["первая"], results == [true], jobs.count == 1 else {
+            throw AppError.message("Диктовка попыталась вставить текст в другое поле.")
+        }
+        targetIsFocused = true
+        tick()
+        guard jobs.count == 1 else { throw AppError.message("После смены фокуса вставка не возобновилась.") }
+        tick()
+        guard posted == ["первая", " вторая третья"], results == [true, true, true], restorations == 2,
+              jobs.isEmpty else {
+            throw AppError.message("После возврата фокуса диктовка потеряла, повторила или перепутала текст.")
+        }
+
+        // Finishing with focus elsewhere releases the queue after its grace
+        // period so the app can offer its existing copy-last-text action.
+        targetIsFocused = false
+        paste.insert("четвёртая", into: nil) { results.append($0) }
+        paste.finish()
+        let finished = instant
+        for _ in 0..<8 where !jobs.isEmpty { tick() }
+        guard jobs.isEmpty, posted == ["первая", " вторая третья"], results == [true, true, true, false],
+              finished.duration(to: instant) == .seconds(1) else {
+            throw AppError.message("Диктовка не завершила ожидание отсутствующего поля.")
         }
     }
 
