@@ -4,7 +4,7 @@ Audio2TXT записывает микрофон и звук Mac, расшифр�
 
 ## Установка
 
-Нужна macOS 15 или новее. Версии для Apple Silicon и Intel публикуются в [GitHub Releases](https://github.com/ivaschru/audio2txt/releases/tag/macos-v1.1.1). Для старых установок доступно универсальное переходное обновление на audio2txt.ru.
+Нужна macOS 15 или новее. Версии для Apple Silicon и Intel публикуются в [GitHub Releases](https://github.com/ivaschru/audio2txt/releases/latest). Для старых установок доступно универсальное переходное обновление на audio2txt.ru.
 
 ## Настройки и импорт в сборках из `main`
 
