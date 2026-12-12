@@ -332,12 +332,15 @@ enum SelfTest {
         let smallerDisplay = NSRect(x: 0, y: 0, width: 640, height: 400)
         for scale in AudioTextScale.allCases {
             let start = NSHostingController(rootView: DictationBadge(phase: .listening, feedback: nil, scale: scale))
-            let result = NSHostingController(rootView: DictationBadge(
-                phase: .idle, feedback: Dictation.insertionFailureMessage, scale: scale))
             // The start and result use the same visible area, including at the
             // bottom or left edge where resizing would otherwise need clamping.
-            guard start.view.fittingSize == result.view.fittingSize else {
-                throw AppError.message("Подсказка диктовки меняет место при переходе к результату.")
+            for feedback in [Dictation.insertionFailureMessage, Dictation.partialInsertionFailureMessage] {
+                let result = NSHostingController(rootView: DictationBadge(
+                    phase: .idle, feedback: feedback, scale: scale, recovery: .init(copy: {}, dismiss: {})))
+                guard start.view.fittingSize == result.view.fittingSize,
+                      result.view.fittingSize.height > DictationBadge.actionAreaHeight else {
+                    throw AppError.message("Подсказка диктовки меняет место или теряет область перетаскивания.")
+                }
             }
         }
         guard floatingPanelCorner(visible: desktop, size: badge) == NSPoint(x: 1344, y: 968),

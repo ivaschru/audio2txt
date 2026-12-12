@@ -1120,19 +1120,51 @@ final class DictationBadgeHostingView: NSHostingView<DictationBadge> {
 }
 
 struct DictationBadge: View {
+    struct RecoveryActions {
+        let copy: () -> Void
+        let dismiss: () -> Void
+    }
+
+    private static let verticalPadding: CGFloat = 10
+    private static let actionRowHeight: CGFloat = 32
+    static var actionAreaHeight: CGFloat { verticalPadding + actionRowHeight }
+
     let phase: Dictation.Phase
     let feedback: String?
     let scale: AudioTextScale
+    var recovery: RecoveryActions? = nil
 
     var body: some View {
         ZStack(alignment: .leading) {
-            // Give the draggable card one visible hit area and reserve enough
-            // height for the multiline instructions before dictation starts.
-            label(Dictation.insertionFailureMessage, icon: "waveform").hidden()
-            label(feedback ?? phase.rawValue, icon: phase == .listening ? "mic.fill" : "waveform")
+            // Reserve the recovery layout from the start. At the bottom edge
+            // an increase in the card's size would otherwise move its top.
+            VStack(alignment: .leading, spacing: 4) {
+                label(Dictation.partialInsertionFailureMessage, icon: "waveform")
+                Color.clear.frame(height: Self.actionRowHeight)
+            }
+            .hidden()
+            .accessibilityHidden(true)
+
+            if let recovery {
+                VStack(alignment: .leading, spacing: 4) {
+                    label(feedback ?? Dictation.insertionFailureMessage, icon: "waveform")
+                    HStack {
+                        Button("Скопировать", systemImage: "doc.on.doc", action: recovery.copy)
+                            .buttonStyle(ActionButtonStyle(.secondary))
+                            .accessibilityLabel("Скопировать невставленный текст")
+                        Spacer()
+                        Button(action: recovery.dismiss) { Image(systemName: "xmark") }
+                            .buttonStyle(ActionButtonStyle(.icon))
+                            .accessibilityLabel("Закрыть уведомление")
+                    }
+                    .frame(height: Self.actionRowHeight)
+                }
+            } else {
+                label(feedback ?? phase.rawValue, icon: phase == .listening ? "mic.fill" : "waveform")
+            }
         }
         .padding(.horizontal, 13)
-        .padding(.vertical, 10)
+        .padding(.vertical, Self.verticalPadding)
         .frame(width: 310, alignment: .leading)
         .environment(\.audioTextScale, scale)
         .foregroundStyle(ink)

@@ -40,13 +40,27 @@ extension NSScreen {
 final class DictationBadgePanel: NSPanel {
     var onDragStarted: (() -> Void)?
     var onDragFinished: ((NSScreen?) -> Void)?
+    var actionAreaHeight: CGFloat = 0
     private var dragOffset: NSPoint?
+    private var forwardingActionClick = false
     private(set) var isDraggingBadge = false
 
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
     override func sendEvent(_ event: NSEvent) {
+        // A gesture that starts on the recovery buttons belongs to the hosting
+        // view through mouse-up, even if the pointer leaves the button. The
+        // rest of the nonactivating panel still moves without stealing focus.
+        if event.type == .leftMouseDown {
+            forwardingActionClick = event.locationInWindow.y < actionAreaHeight
+        }
+        if forwardingActionClick,
+           [.leftMouseDown, .leftMouseDragged, .leftMouseUp].contains(event.type) {
+            if event.type == .leftMouseUp { forwardingActionClick = false }
+            super.sendEvent(event)
+            return
+        }
         let pointer = convertPoint(toScreen: event.locationInWindow)
         // Track the gesture in screen coordinates. SwiftUI can replace the
         // badge's content during the drag, while this window keeps the same

@@ -455,11 +455,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
         // Avoid resizing or dismissing the window under the user's pointer.
         // Finishing the drag refreshes the current state and its timeout.
         guard let panel = dictationPanel, !panel.isDraggingBadge else { return }
+        let recovery: DictationBadge.RecoveryActions?
+        if dictation.phase == .idle, dictation.undelivered != nil {
+            // Leave time to recover every missing word. Close only after the
+            // clipboard accepts the remainder or the user dismisses the card.
+            recovery = .init(copy: { [weak self, weak panel] in
+                if self?.dictation.copyUndeliveredText() == true { panel?.orderOut(nil) }
+            }, dismiss: { [weak panel] in
+                panel?.orderOut(nil)
+            })
+        } else {
+            recovery = nil
+        }
+        panel.actionAreaHeight = recovery == nil ? 0 : DictationBadge.actionAreaHeight
         panel.contentView = DictationBadgeHostingView(rootView: DictationBadge(
-            phase: dictation.phase, feedback: dictation.feedback, scale: model.textScale))
+            phase: dictation.phase, feedback: dictation.feedback, scale: model.textScale, recovery: recovery))
         positionDictationPanel(panel)
         panel.orderFrontRegardless()
-        if dictation.phase == .idle {
+        if dictation.phase == .idle && recovery == nil {
             hideDictationPanel = Task { [weak panel] in
                 do { try await Task.sleep(for: .seconds(5)) } catch { return }
                 panel?.orderOut(nil)
