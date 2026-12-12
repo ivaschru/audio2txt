@@ -22,8 +22,6 @@ struct RecordingAccess {
              systemAudio: CGPreflightScreenCaptureAccess())
     }
 
-    func shouldOfferSetup(alreadyOffered: Bool) -> Bool { !alreadyOffered && !ready }
-
     @MainActor static func openPrivacySettings(_ pane: String) {
         let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)")!
         NSWorkspace.shared.open(url)

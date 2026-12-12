@@ -86,24 +86,72 @@ enum SelfTest {
         try checkMeterCadence()
         try checkMeetingSuggestions()
         try checkRecordingAccess()
+        try checkOnboarding()
         try checkDictation()
         try checkDictationFocusRecovery()
         try checkFloatingPanels()
     }
 
     private static func checkRecordingAccess() throws {
-        // Verify the four launch cases without requesting any permissions on
-        // the build machine or modifying the actual app's saved decisions.
+        // Reading the current status is separate from asking macOS for access.
         for microphone in [AVAuthorizationStatus.authorized, .notDetermined, .denied, .restricted] {
             for systemAudio in [false, true] {
                 let access = RecordingAccess(microphone: microphone, systemAudio: systemAudio)
-                let needsSetup = microphone != .authorized || !systemAudio
-                guard access.ready == !needsSetup,
-                      access.shouldOfferSetup(alreadyOffered: false) == needsSetup,
-                      !access.shouldOfferSetup(alreadyOffered: true) else {
-                    throw AppError.message("Экран разрешений показан при неверном состоянии доступа.")
+                guard access.ready == (microphone == .authorized && systemAudio) else {
+                    throw AppError.message("Неверное состояние разрешений для записи.")
                 }
             }
+        }
+    }
+
+    private static func checkOnboarding() throws {
+        // Use an isolated domain to check persistence across instances without
+        // showing the tour or changing the installed app's preferences.
+        let suite = "ru.audio2txt.macos.self-test." + UUID().uuidString
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            throw AppError.message("Не удалось создать тестовые настройки онбординга.")
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let intro = Onboarding(defaults: defaults)
+        intro.offerOnFirstVisit()
+        guard intro.step == .intro, intro.showsQuickStart else {
+            throw AppError.message("Первый визит не предложил «Быстрый старт».")
+        }
+        for expected in [Onboarding.Step.add, .transcribe, .export, .dictation] {
+            intro.next()
+            guard intro.step == expected else {
+                throw AppError.message("Шаги «Быстрого старта» показаны не по порядку.")
+            }
+        }
+        intro.back()
+        guard intro.step == .export else {
+            throw AppError.message("Не удалось вернуться к предыдущему шагу «Быстрого старта».")
+        }
+        intro.next()
+        intro.next()
+        intro.offerOnFirstVisit()
+        guard intro.step == nil else {
+            throw AppError.message("Завершённый «Быстрый старт» снова предложен автоматически.")
+        }
+
+        intro.open()
+        intro.hideQuickStart()
+        let reopened = Onboarding(defaults: defaults)
+        reopened.offerOnFirstVisit()
+        guard !intro.showsQuickStart, intro.step == nil,
+              !reopened.showsQuickStart, reopened.step == nil else {
+            throw AppError.message("Скрытие «Быстрого старта» не сохранилось для библиотеки.")
+        }
+        var closedCount = 0
+        reopened.open { closedCount += 1 }
+        guard reopened.step == .intro, !reopened.showsQuickStart else {
+            throw AppError.message("Настройки не открыли «Быстрый старт» отдельно от кнопки в библиотеке.")
+        }
+        reopened.dismiss()
+        reopened.dismiss()
+        guard reopened.step == nil, closedCount == 1 else {
+            throw AppError.message("«Быстрый старт» не вернулся к экрану, откуда его открыли.")
         }
     }
 

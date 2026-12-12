@@ -32,10 +32,11 @@ struct Application {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpdaterDelegate {
     private let model = Library()
     private lazy var dictation = Dictation(models: model.models)
+    private let onboarding = Onboarding()
+    private let mainNavigation = MainWindowNavigation()
     private var canQuit: Bool { model.canQuit && !dictation.inProgress }
     private var status: NSStatusItem!
     private var main: NSWindow?
-    private var settings: NSWindow?
     private var capture: NSPanel?
     private var recordingClock: Timer?
     private var recordingStopTime: AnyCancellable?
@@ -57,7 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
     private var deferredInstall: (() -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.mainMenu = ApplicationMenu.make()
+        NSApp.mainMenu = ApplicationMenu.make(settingsTarget: self, settingsAction: #selector(showSettings))
         updates = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self, userDriverDelegate: nil)
         // Request the launch check before Sparkle's first scheduler cycle.
         // Sparkle schedules subsequent checks and owns the user's preference.
@@ -101,7 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
             if recording { self?.showCapture() }
             else {
                 self?.capture?.orderOut(nil)
-                self?.showMain()
+                self?.showLibrary()
             }
         }
         model.onMeeting = { [weak self] name in self?.showMeeting(name) }
@@ -118,16 +119,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
             Task { @MainActor in self?.updateIcon() }
         }
         let defaults = UserDefaults.standard
-        if RecordingAccess.current.shouldOfferSetup(alreadyOffered: defaults.bool(forKey: "offeredRecordingSetup")) {
-            // Skipping the first-launch offer leaves import and playback usable.
-            // A later attempt to start a recording opens the same sheet again.
-            defaults.set(true, forKey: "offeredRecordingSetup")
-            model.showRecordingSetup = true
-        }
-        if !UserDefaults.standard.bool(forKey: "openedLibrary") {
-            UserDefaults.standard.set(true, forKey: "openedLibrary")
-            showMain()
-        }
+        // Existing users can launch into the menu bar as before. Recording
+        // permissions are requested when they choose to record or configure it.
+        if !defaults.bool(forKey: "openedLibrary") { showLibrary() }
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -171,7 +165,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
             updateRecordingClock()
             add(menu, "Показать статус записи", #selector(showCapture), icon: "waveform")
         }
-        add(menu, "Открыть окно программы", #selector(showMain), icon: "macwindow")
+        add(menu, "Открыть окно программы", #selector(showLibrary), icon: "macwindow")
         add(menu, "Открыть папку записей", #selector(openRecordingsFolder), icon: "folder")
         menu.addItem(.separator())
         let preferences = add(menu, "Настройки…", #selector(showSettings), icon: nil)
@@ -318,7 +312,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
     @objc private func quitApp() { NSApp.terminate(nil) }
     @objc private func openRecordingsFolder() { model.openRecordingsFolder() }
 
-    @objc private func showMain() {
+    private func showMain() {
         if main == nil {
             let frame = NSRect(x: 0, y: 0, width: 1100, height: 690)
             let window = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .resizable, .miniaturizable],
@@ -327,40 +321,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
             window.minSize = NSSize(width: 830, height: 570)
             window.isReleasedWhenClosed = false
             window.collectionBehavior.insert(.moveToActiveSpace)
-            window.contentViewController = NSHostingController(rootView: LibraryView(
+            window.contentViewController = NSHostingController(rootView: MainWindowView(
                 model: model,
+                dictation: dictation,
+                onboarding: onboarding,
+                navigation: mainNavigation,
+                updater: updates.updater,
+                updateSchedule: updateSchedule,
                 restart: { [weak self] in self?.restartForRecordingAccess() },
-                openSettings: { [weak self] in self?.showSettings() }
+                openSettings: { [weak self] in self?.showSettings() },
+                backToLibrary: { [weak self] in self?.showLibrary() },
+                checkForUpdates: { [weak self] in self?.checkForUpdates(nil) }
             ))
             window.center()
             window.setFrameAutosaveName("Audio2TXT.Library")
             main = window
         }
-        if let main { bringForward(main) }
+        guard let main else { return }
+        bringForward(main)
+        if !mainNavigation.showsSettings {
+            UserDefaults.standard.set(true, forKey: "openedLibrary")
+            // A background capture error or an explicit permission request
+            // can be what brought the library forward. Let its dialog lead.
+            if !model.showRecordingSetup && model.failure == nil { onboarding.offerOnFirstVisit() }
+        }
     }
 
     @objc private func showSettings() {
-        if settings == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 450),
-                                  styleMask: [.titled, .closable], backing: .buffered, defer: false)
-            window.title = "Настройки Audio2TXT"
-            window.isReleasedWhenClosed = false
-            window.collectionBehavior.insert(.moveToActiveSpace)
-            window.contentViewController = NSHostingController(rootView: SettingsView(
-                model: model,
-                dictation: dictation,
-                updater: updates.updater,
-                updateSchedule: updateSchedule,
-                checkForUpdates: { [weak self] in self?.checkForUpdates(nil) },
-                openRecordingSetup: { [weak self] in
-                    self?.model.showRecordingSetup = true
-                    self?.showMain()
-                }
-            ))
-            window.center()
-            settings = window
+        if !mainNavigation.showsSettings {
+            // A recording title editor can be the first responder when the
+            // app-menu shortcut opens settings. Keep its draft in the library.
+            main?.makeFirstResponder(nil)
+            mainNavigation.showsSettings = true
         }
-        if let settings { bringForward(settings) }
+        showMain()
+    }
+
+    @objc private func showLibrary() {
+        mainNavigation.showsSettings = false
+        showMain()
     }
 
     private func restartForRecordingAccess() {
