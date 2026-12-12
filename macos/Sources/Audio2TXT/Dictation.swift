@@ -224,7 +224,7 @@ final class Dictation: ObservableObject {
                 self.fail("Разрешите Audio2TXT доступ к микрофону в настройках macOS.")
                 return
             }
-            let capture = DictationCapture { [weak self, weak session] chunk in
+            let capture = DictationCapture(streaming: session.mode == .streaming) { [weak self, weak session] chunk in
                 guard let self, let session, self.session === session else { return }
                 self.decode(chunk, session: session)
             }

@@ -167,29 +167,51 @@ enum SelfTest {
             throw AppError.message("Горячая клавиша диктовки неверно обрабатывает удержание или повторное нажатие.")
         }
 
-        // A live phrase is delivered after a pause. Leading silence alone
-        // produces nothing, and releasing the key flushes the remaining speech.
-        var chunker = DictationChunker()
+        // Live insertion can show stable words on a pause. A second silence
+        // packet must stay with the phrase ending until speech resumes.
+        var live = DictationChunker(streaming: true)
         let quiet = Array(repeating: Float.zero, count: 10_000)
         let signal = Array(repeating: Float(0.1), count: 4_000)
-        guard quiet.withUnsafeBufferPointer({ chunker.append($0) }) == nil,
-              chunker.finish() == nil,
-              signal.withUnsafeBufferPointer({ chunker.append($0) }) == nil,
-              quiet.withUnsafeBufferPointer({ chunker.append($0) })?.samples.count == 18_000,
-              signal.withUnsafeBufferPointer({ chunker.append($0) }) == nil,
-              chunker.finish()?.samples.count == 4_000 else {
-            throw AppError.message("Разбиение диктовки потеряло начало фразы или её хвост.")
+        guard quiet.withUnsafeBufferPointer({ live.append($0) }) == nil,
+              live.finish() == nil,
+              signal.withUnsafeBufferPointer({ live.append($0) }) == nil,
+              let preview = quiet.withUnsafeBufferPointer({ live.append($0) }), preview.samples.count == 18_000,
+              quiet.withUnsafeBufferPointer({ live.append($0) }) == nil,
+              signal.withUnsafeBufferPointer({ live.append($0) }) == nil,
+              let resumed = live.finish(), resumed.leadingOverlap == preview.trailingOverlap,
+              resumed.samples == preview.samples + quiet + signal else {
+            throw AppError.message("Разбиение диктовки потеряло начало фразы или её продолжение после паузы.")
         }
-        // A 150 ms pause near the old cap splits the buffer without overlap;
-        // all samples after the cut must still be present on key release.
+        // If key-up follows a preview with no new speech, commit the audio
+        // already recognized by the worker without decoding the silence again.
+        guard signal.withUnsafeBufferPointer({ live.append($0) }) == nil,
+              let paused = quiet.withUnsafeBufferPointer({ live.append($0) }),
+              quiet.withUnsafeBufferPointer({ live.append($0) }) == nil,
+              let finalContext = live.finish(), finalContext.leadingOverlap == paused.trailingOverlap,
+              finalContext.samples.elementsEqual(paused.samples.suffix(paused.trailingOverlap)) else {
+            throw AppError.message("Диктовка не завершила фразу при отпускании клавиши на паузе.")
+        }
+        // Insertion on release keeps hesitation inside one decode so the
+        // recognizer can continue the sentence across a pause.
+        var chunker = DictationChunker(streaming: false)
+        guard signal.withUnsafeBufferPointer({ chunker.append($0) }) == nil,
+              quiet.withUnsafeBufferPointer({ chunker.append($0) }) == nil,
+              signal.withUnsafeBufferPointer({ chunker.append($0) }) == nil,
+              chunker.finish()?.samples == signal + quiet + signal else {
+            throw AppError.message("Пауза не должна завершать фразу при вставке после диктовки.")
+        }
+        // A 150 ms pause near the model limit still chooses a cut in silence.
+        // The next window hears the phrase ending and all samples after it.
         let beforePause = Array(repeating: Float(0.1), count: 19 * DictationChunker.rate)
         let shortPause = Array(repeating: Float.zero, count: 2400)
         let afterPause = Array(repeating: Float(0.2), count: DictationChunker.rate)
         guard beforePause.withUnsafeBufferPointer({ chunker.append($0) }) == nil,
               shortPause.withUnsafeBufferPointer({ chunker.append($0) }) == nil,
               let atPause = afterPause.withUnsafeBufferPointer({ chunker.append($0) }),
-              let tail = chunker.finish(), atPause.trailingOverlap == 0, tail.leadingOverlap == 0,
-              atPause.samples + tail.samples == beforePause + shortPause + afterPause else {
+              let tail = chunker.finish(), atPause.samples.count == beforePause.count + shortPause.count / 2,
+              tail.leadingOverlap == atPause.trailingOverlap,
+              tail.samples.prefix(tail.leadingOverlap).elementsEqual(atPause.samples.suffix(atPause.trailingOverlap)),
+              atPause.samples + tail.samples.dropFirst(tail.leadingOverlap) == beforePause + shortPause + afterPause else {
             throw AppError.message("Граница длинной диктовки потеряла звук на короткой паузе.")
         }
         let continuous = Array(repeating: Float(0.1), count: 344_000)
