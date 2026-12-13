@@ -1,0 +1,104 @@
+"use strict";
+// One isolated WebView per job. It never has the account, library or UI
+// bridge. Only the single local recording and the checked model files exist.
+const assets = "/audio/local-assets/";
+const send = value => AndroidEngine.postMessage(JSON.stringify(value));
+let last = -1;
+function progress(label, part) {
+  const percent = Math.floor(part);
+  if (percent <= last) return;
+  last = percent;
+  send({type:"progress", label, percent});
+}
+const ratio = m => m.total ? Math.min(1, m.loaded / m.total) : 0;
+
+function request(worker, data, report = () => {}, transfer = []) {
+  return new Promise((resolve, reject) => {
+    worker.onerror = event => reject(Error(event.message || "Не удалось запустить локальный модуль."));
+    worker.onmessage = ({data:m}) => {
+      if (m.type === "progress") report(m);
+      if (m.type === "result") resolve(m);
+      if (m.type === "error") reject(Error(m.message));
+    };
+    worker.postMessage(data, transfer);
+  });
+}
+
+async function once(name, data, report, transfer) {
+  const worker = new Worker(assets + name, {type:"module"});
+  try { return await request(worker, data, report, transfer); }
+  finally { worker.terminate(); }
+}
+
+async function recognize(pcm, speakers) {
+  // Avoid overlapping the large WASM initializations on low-memory phones.
+  // Nemotron reads the full PCM and releases its heap before GigaAM starts.
+  let activity;
+  if (speakers) {
+    progress("Разметка говорящих", 9);
+    activity = await once("diarizer/worker-pcm-v3.js", {pcm,turnsOnly:true},
+      m => progress("Разметка говорящих", 9 + (m.label === "Размечаю говорящих" ? 5 + 17 * ratio(m) : 5 * ratio(m))));
+  }
+  const start = speakers ? 31 : 9;
+  const span = speakers ? 49 : 90;
+  progress("Распознавание речи", start);
+  const asr = new Worker(assets + "worker-pcm-v3.js");
+  try {
+    const draft = await request(asr, {pcm,diarize:speakers}, m => {
+      const part = m.label === "Распознаю речь" ? .15 + .85 * ratio(m) : .15 * ratio(m);
+      progress("Распознавание речи", start + span * part);
+    });
+    if (!draft.document.cues.length) throw Error("В записи не обнаружена речь.");
+    if (!speakers) return draft.document;
+
+    // Retain the initialized recognizer. Assembly asks it to decode only
+    // real overlaps, in the order decided by the common contract worker.
+    const {port1,port2} = new MessageChannel();
+    port1.onmessage = async ({data:samples}) => {
+      try {
+        const {words} = await request(asr, {samples,diarize:true,returnSamples:false}, undefined, [samples.buffer]);
+        port1.postMessage({words});
+      } catch (e) {
+        port1.postMessage({error:e.message});
+      }
+    };
+    try {
+      const result = await once("diarizer/worker-pcm-v3.js", {
+        type:"separate-overlaps", pcm, words:draft.words, turns:activity.turns, asrPort:port2
+      }, m => {
+        if (m.label === "Разделяю наложения голосов") progress(m.label, 80 + 19 * ratio(m));
+      }, [port2]);
+      return result.document;
+    } finally { port1.close(); }
+  } finally { asr.terminate(); }
+}
+
+window.runAudio2TXT = async (speakers, dictation) => {
+  let response;
+  try {
+    progress("Подготовка аудио", 1);
+    const {pcm} = await once("prepare.js",{url:new URL("recording",location.href).href},
+      m => progress("Подготовка аудио", 1 + 6 * ratio(m)));
+    if (dictation) {
+      progress("Проверка речи", 8);
+      const {speech} = await once("silero.js", {pcm});
+      if (!speech) throw Error("Речь не обнаружена. Попробуйте продиктовать ещё раз.");
+    }
+    const document = await recognize(pcm, speakers && !dictation);
+    document.duration_ms = Math.round(pcm.size / 32);
+    response = {type:"result", document};
+  } catch (e) {
+    response = {type:"error",message:e.message || String(e)};
+  } finally {
+    await window.clearPCM();
+  }
+  send(response);
+};
+
+// Native cancellation destroys this job's renderer. A later launch also
+// clears these two scratch names, including on an aborted previous attempt.
+window.clearPCM = async () => {
+  const root = await navigator.storage?.getDirectory?.().catch(() => undefined);
+  if (root) await Promise.allSettled(["source","pcm"].map(name => root.removeEntry(name)));
+};
+send({type:"ready"});

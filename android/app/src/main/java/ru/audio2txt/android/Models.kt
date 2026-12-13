@@ -1,0 +1,110 @@
+package ru.audio2txt.android
+
+import java.io.File
+import java.io.IOException
+import java.io.RandomAccessFile
+import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import okhttp3.OkHttpClient
+import okhttp3.Request
+
+fun File.sha256(): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    inputStream().buffered().use { input ->
+        val buffer = ByteArray(256 * 1024)
+        while (true) {
+            val n = input.read(buffer)
+            if (n == -1) break
+            digest.update(buffer,0,n)
+        }
+    }
+    return digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+}
+
+typealias Progress = (String, Int) -> Unit
+
+/** Files are published into a private, versioned directory by atomic rename
+ * only after the actual digest matches. The runtime cannot request a generic
+ * path. A changed model release gets a different directory and checksum. */
+class Models(private val root: File) {
+    private data class Weight(val path: String, val size: Long, val sha: String)
+    private val giga = "gigaam-weight-only-27/"
+    private val nemo = "nemotron-353b6f8/"
+    private val recognition = listOf(
+        Weight(giga+"encoder.int8.onnx",240022933,"64285c1aa63d8d7494e3c823d736e6c669f2bd7cac9368645de8ac48882d727c"),
+        Weight(giga+"decoder.onnx",4600192,"556831dbabe2e889d1ec3cfa7e28a3e246ad675fca43639542bd2816a2e88ad2"),
+        Weight(giga+"joiner.onnx",2712926,"7f827da91e0663858b729100c6ee729ed6ad767d3d5f558cae2a9eafda77bd37"),
+        Weight(giga+"tokens.txt",9982,"4af4f59269ff664ea6a55838b12fa0cb5e07bd5e019202b4d38b3fbc9275e923")
+    )
+    private val voices = listOf(
+        Weight(nemo+"config.json",1623,"a758bf59867e27a7d92cf7a9149cae6dfc212b408b2ba74bfb87994708a803c5"),
+        Weight(nemo+"processor_config.json",623,"91726746788a024a2f0f2f699a6c3667f0d74e6a0e9288fc44fe3018e23af68e"),
+        Weight(nemo+"model_quantized.onnx",364375,"fff7d18c7439c9fdc1c6c4dfec924cb42d3344264ca879780dfaf7ee886e6c1e"),
+        Weight(nemo+"model_quantized.onnx_data",120479872,"002d7483e1c865c35c82220fdb378f185ff213c6d35922b38ae421c8ec72c338"),
+        Weight("convtasnet-da50e0f/convtasnet_16k.onnx",20154131,"22185d8e13bf5251c0eeab09e52099ac76c063cd9a5e5df1f5c242f535f6f151")
+    )
+    private val all = recognition + voices
+    private val http = OkHttpClient.Builder().readTimeout(90,TimeUnit.SECONDS).build()
+    private fun present(w: Weight) = File(root,w.path).length() == w.size
+    fun ready(speakers: Boolean) = (if (speakers) all else recognition).all(::present)
+    fun asset(path: String): File? = all.firstOrNull { it.path == path && present(it) }?.let { File(root,it.path) }
+
+    /** Resume incomplete downloads after cancellation, including when a CDN
+     * ignores Range and returns the full object. Never append a 200 response.
+     * Hashing the complete candidate also validates the prefix from disk. */
+    suspend fun download(speakers: Boolean, report: Progress) {
+        val missing = (if (speakers) all else recognition).filterNot(::present)
+        val total = missing.sumOf { it.size }
+        var done = 0L
+        var last = -1
+        val context = currentCoroutineContext()
+        for (weight in missing) {
+            context.ensureActive()
+            val dest = File(root, weight.path)
+            dest.parentFile!!.mkdirs()
+            val temp = File(dest.parentFile,dest.name+".part")
+            val offset = temp.length()
+            if (offset < weight.size) {
+                val request = Request.Builder().url("https://audio2txt.ru/audio/local-assets/model/" + weight.path)
+                    .header("Accept-Encoding","identity").apply {
+                        if (offset > 0) header("Range","bytes=$offset-")
+                    }.build()
+                http.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) throw IOException("Не удалось скачать модель. Код HTTP " + response.code)
+                    val from = if (response.code == 206) offset else 0L
+                    if (response.code == 206 && response.header("Content-Range")?.startsWith("bytes $from-") != true)
+                        throw IOException("Сайт вернул другую часть модели. Повторите загрузку.")
+                    RandomAccessFile(temp,"rw").use { out ->
+                        out.setLength(from)
+                        out.seek(from)
+                        val stream = checkNotNull(response.body).byteStream()
+                        val buffer = ByteArray(128*1024)
+                        while (true) {
+                            context.ensureActive()
+                            val n = stream.read(buffer)
+                            if (n == -1) break
+                            out.write(buffer,0,n)
+                            val count = done + out.filePointer
+                            val percent = (100*count/total).toInt().coerceAtMost(99)
+                            if (last != percent) {
+                                report("Загрузка моделей · " + count/1000000 + " из " + total/1000000 + " МБ",percent)
+                                last = percent
+                            }
+                        }
+                        out.fd.sync()
+                    }
+                }
+            }
+            if (temp.length() < weight.size) throw IOException("Загрузка прервалась. Продолжите её в настройках.")
+            if (temp.sha256() != weight.sha) {
+                temp.delete()
+                throw IOException("Модель не прошла проверку. Скачайте её снова.")
+            }
+            dest.replaceWith(temp)
+            done += weight.size
+        }
+        report("Модели готовы", 100)
+    }
+}

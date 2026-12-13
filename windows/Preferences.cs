@@ -1,0 +1,362 @@
+using System.Net.Http;
+using System.Text.Json;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Input;
+using Microsoft.Win32;
+
+namespace Audio2TXT;
+
+// Keep navigation inside the existing window. Selection, scroll position,
+// playback and the current transcription survive a trip to Preferences.
+public partial class MainWindow
+{
+    private int step;
+    private bool returnToPreferences;
+    private static readonly string[] Titles = ["Быстрый старт", "Добавь аудио", "Выбери, где расшифровать",
+        "Забери текст", "Назначь клавишу диктовки"];
+    private static readonly string[] Hints = [
+        "За четыре подсказки покажем, где добавить аудио, расшифровать запись, экспортировать текст и настроить диктовку.",
+        "Нажми «+» рядом с «Записи», чтобы добавить файл или начать запись на компьютере.",
+        "После загрузки моделей компьютер распознаёт речь без интернета. В облако запись отправляется только по твоей команде.",
+        "Меню «Экспорт» появится у готовой расшифровки. Выбери, нужны ли имена говорящих и таймкоды.",
+        "Открой настройки шестерёнкой. В разделе «Диктовка» включи функцию и назначь сочетание. Для записи нужен доступ к микрофону."];
+    private static readonly string[] Examples = ["Аудио  →  Расшифровка  →  Экспорт",
+        "＋   Добавить из файла\n●   Начать запись на ПК", "На этом ПК     |     В облаке",
+        "Копировать в буфер обмена\nКопировать путь к TXT-файлу\nСохранить в файл", "Настройки  →  Диктовка  →  Горячая клавиша"];
+
+    private void HideStart(object sender, RoutedEventArgs e)
+    {
+        StartBar.Visibility = Visibility.Collapsed;
+        library.Preferences.HideStart = true;
+        library.SaveSettings();
+    }
+
+    private void OpenStart(object sender, RoutedEventArgs e)
+    {
+        returnToPreferences = SettingsView.IsVisible;
+        BackToLibrary();
+        step = 0;
+        library.Preferences.SeenStart = true;
+        library.SaveSettings();
+        Tour.Visibility = Visibility.Visible;
+        LibraryView.IsHitTestVisible = TopBar.IsHitTestVisible = false;
+        DrawHint();
+        NextHint.Focus();
+    }
+
+    private void DrawHint()
+    {
+        GuideNumber.Text = step == 0 ? "Знакомство с приложением" : $"Шаг {step} из 4";
+        GuideTitle.Text = Titles[step];
+        GuideBody.Text = Hints[step];
+        GuideSample.Text = Examples[step];
+        NextHint.Content = step == 4 ? "Готово" : "Далее";
+        PreviousHint.Content = step == 0 ? "Пропустить" : "Назад";
+        FrameworkElement? target = step switch
+        { 1 => AddButton, 2 => ProcessingCard, 3 => ExportButton, 4 => SettingsButton, _ => null };
+        Highlight.Visibility = Visibility.Collapsed;
+        Guide.HorizontalAlignment = HorizontalAlignment.Center;
+        Guide.Margin = new Thickness(0);
+        if (target?.IsVisible != true) return;
+        var top = target.TranslatePoint(new Point(), Tour);
+        Highlight.Margin = new Thickness(top.X - 4, top.Y - 4, 0, 0);
+        Highlight.Width = target.ActualWidth + 8;
+        Highlight.Height = target.ActualHeight + 8;
+        Highlight.Visibility = Visibility.Visible;
+        Guide.HorizontalAlignment = step == 1 ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+        Guide.Margin = new Thickness(25, 0, 25, 0);
+    }
+
+    private void CloseStart(object sender, RoutedEventArgs e)
+    {
+        Tour.Visibility = Visibility.Collapsed;
+        LibraryView.IsHitTestVisible = TopBar.IsHitTestVisible = true;
+        if (returnToPreferences) ShowSettings();
+        else AddButton.Focus();
+    }
+    private void NextStep(object sender, RoutedEventArgs e)
+    {
+        if (step == 4) CloseStart(sender, e);
+        else { step++; DrawHint(); }
+    }
+    private void BackStep(object sender, RoutedEventArgs e)
+    {
+        if (step == 0) CloseStart(sender, e);
+        else { step--; DrawHint(); }
+    }
+
+    private void WindowKeys(object sender, KeyEventArgs e)
+    {
+        if (assigning != null) { AssignKey(e); return; }
+        if (e.Key == Key.Escape && Tour.IsVisible) CloseStart(sender, e);
+        else if (e.Key == Key.Escape && SettingsView.IsVisible) BackToLibrary();
+        else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.W) Hide();
+        else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.Q) _ = Exit();
+        else if (Tour.IsVisible) return;
+        else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.OemComma) ShowSettings();
+        else if (LibraryView.IsVisible && e.Key == Key.F2) RenameClick(this, e);
+        else return;
+        e.Handled = true;
+    }
+
+    private Button? assigning;
+    private void FinishAssignment()
+    {
+        if (assigning == null) return;
+        assigning.Content = library.Preferences.DictationKey;
+        assigning = null;
+        dictation.Apply();
+    }
+    private void AssignKey(KeyEventArgs e)
+    {
+        e.Handled = true;
+        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (key == Key.Escape) { FinishAssignment(); return; }
+        if (key is Key.LeftCtrl or Key.RightCtrl or Key.LeftAlt or Key.RightAlt or Key.LeftShift or Key.RightShift
+            or Key.LWin or Key.RWin) return;
+        try
+        {
+            var chord = new KeyGestureConverter().ConvertToInvariantString(new KeyGesture(key, Keyboard.Modifiers));
+            var prefs = library.Preferences;
+            string previous = prefs.DictationKey;
+            prefs.DictationKey = chord!;
+            FinishAssignment();
+            // Keep the working shortcut if another application owns this key.
+            if (prefs.Dictation && !dictation.Registered)
+            {
+                prefs.DictationKey = previous;
+                dictation.Apply();
+                ShowSettings(1);
+            }
+            else library.SaveSettings();
+        }
+        catch (NotSupportedException) { Status("Нажмите функциональную клавишу или сочетание с Ctrl или Alt."); }
+    }
+
+    private void BackToLibrary()
+    {
+        FinishAssignment();
+        SettingsView.Visibility = Visibility.Collapsed;
+        SettingsView.Content = null;
+        TopBar.Visibility = LibraryView.Visibility = Visibility.Visible;
+    }
+
+    private const string LoginKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private void ShowSettings(int section = 0)
+    {
+        if (Tour.IsVisible) return;
+        FinishAssignment();
+        var prefs = library.Preferences;
+        SettingsView.Visibility = Visibility.Visible;
+        TopBar.Visibility = LibraryView.Visibility = Visibility.Collapsed;
+        var outer = new DockPanel();
+        var top = new DockPanel { Margin = new Thickness(16, 13, 16, 7) };
+        var back = new Button { Content = "‹   К записям" };
+        back.Click += (_, _) => BackToLibrary();
+        top.Children.Add(back);
+        top.Children.Add(new TextBlock { Text = "Настройки", FontWeight = FontWeights.SemiBold,
+            FontSize = 19, Margin = new Thickness(10, 3, 0, 0) });
+        DockPanel.SetDock(top, Dock.Top);
+        outer.Children.Add(top);
+        var sidebar = new ListBox { ItemsSource = new[] { "Основное", "Диктовка", "Обновления" },
+            Width = 210, Padding = new Thickness(12), SelectedIndex = section };
+        AutomationProperties.SetName(sidebar, "Разделы настроек");
+        sidebar.SelectionChanged += (_, _) => { if (sidebar.SelectedIndex >= 0) ShowSettings(sidebar.SelectedIndex); };
+        outer.Children.Add(sidebar);
+        var body = new StackPanel { Margin = new Thickness(24, 6, 24, 24), MaxWidth = 650, HorizontalAlignment = HorizontalAlignment.Left };
+        outer.Children.Add(new ScrollViewer { Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+        SettingsView.Content = outer;
+        TextBlock Line(string label, bool detail = false)
+        {
+            var line = new TextBlock { Text = label, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, detail ? 1 : 14, 0, 8),
+                FontWeight = detail ? FontWeights.Normal : FontWeights.SemiBold };
+            if (detail)
+            {
+                line.SetResourceReference(TextBlock.ForegroundProperty, "Secondary");
+                line.SetResourceReference(TextBlock.FontSizeProperty, "SmallSize");
+            }
+            body.Children.Add(line);
+            return line;
+        }
+        Button ActionButton(string title, RoutedEventHandler click)
+        {
+            var button = new Button { Content = title, HorizontalAlignment = HorizontalAlignment.Left };
+            button.Click += click;
+            body.Children.Add(button);
+            return button;
+        }
+        CheckBox Toggle(string title, bool value, Action<bool> save)
+        {
+            var box = new CheckBox { Content = title, IsChecked = value, Margin = new Thickness(0, 15, 0, 8) };
+            box.Click += (_, _) =>
+            {
+                try { save(box.IsChecked == true); library.SaveSettings(); }
+                catch (Exception ex) { box.IsChecked = !box.IsChecked; Status(ex.Message); }
+            };
+            body.Children.Add(box);
+            return box;
+        }
+        void Options(string label, string[] choices, int current, Action<int> save)
+        {
+            Line(label);
+            var row = new WrapPanel();
+            body.Children.Add(row);
+            foreach (var (index, option) in choices.Index())
+            {
+                var button = new Button { Content = option };
+                AutomationProperties.SetName(button, label + ", " + option);
+                if (index == current) button.SetResourceReference(BackgroundProperty, "Selection");
+                button.Click += (_, _) =>
+                {
+                    save(index);
+                    library.SaveSettings();
+                    foreach (Button b in row.Children) b.SetResourceReference(BackgroundProperty, b == button ? "Selection" : "Panel");
+                };
+                row.Children.Add(button);
+            }
+        }
+
+        if (section == 0)
+        {
+            Options("Тема", ["Как в системе", "Светлая", "Тёмная"], prefs.Theme switch { "Светлая" => 1, "Тёмная" => 2, _ => 0 },
+                i => { prefs.Theme = new[] { "Системная", "Светлая", "Тёмная" }[i]; App.Theme(prefs); });
+            Options("Размер текста", ["Мелкий", "Стандартный", "Крупный"], prefs.TextSize <= 13 ? 0 : prefs.TextSize >= 17 ? 2 : 1,
+                i => { prefs.TextSize = new[] { 13, 15, 18 }[i]; App.Theme(prefs); });
+            using var run = Registry.CurrentUser.OpenSubKey(LoginKey);
+            Toggle("Запускать при входе в Windows", run?.GetValue("Audio2TXT") != null, enabled =>
+            {
+                using var start = Registry.CurrentUser.CreateSubKey(LoginKey);
+                if (enabled) start.SetValue("Audio2TXT", "\"" + Environment.ProcessPath + "\" --tray");
+                else start.DeleteValue("Audio2TXT", false);
+            });
+            Toggle("Автодетект встреч", prefs.MeetingDetection, enabled => detection.Checked = enabled);
+            var owner = account?.AccountId;
+            Toggle("Синхронизировать автоматически", owner != null && prefs.AutoSyncAccounts.Contains(owner), enabled =>
+            {
+                if (owner == null || owner != account?.AccountId) return;
+                if (enabled) prefs.AutoSyncAccounts.Add(owner);
+                else prefs.AutoSyncAccounts.Remove(owner);
+                previousSync = default;
+            }).IsEnabled = owner != null;
+            Line(owner == null ? "Войдите в Audio2TXT, чтобы включить синхронизацию." :
+                "Раз в две минуты приложение получает и отправляет тексты текущего аккаунта. Аудио остаётся на компьютере.", true);
+            int[] days = [0, 1, 7, 30, 365];
+            Options("Хранить аудио после расшифровки", ["Бессрочно", "1 день", "7 дней", "30 дней", "365 дней"],
+                Array.IndexOf(days, prefs.Retention), i => { prefs.Retention = days[i]; Maintenance(); Refresh(true); });
+            Line("Удаляются только копии аудио в папке приложения. Расшифровка сохраняется.", true);
+            ActionButton("Разрешения для записи…", (_, _) => SetupRecording());
+            ActionButton("Быстрый старт", OpenStart);
+            Line("Локальная расшифровка");
+            Line(engine.IsReady ? "Модели готовы к работе без интернета." : "Для первой загрузки моделей нужен интернет.", true);
+            ActionButton(engine.IsReady ? "Проверить модели" : "Загрузить модели", async (_, _) => await Prepare(false));
+        }
+        else if (section == 1)
+        {
+            Toggle("Включить офлайн-диктовку", prefs.Dictation, enabled => { prefs.Dictation = enabled; dictation.Apply(); });
+            Line("Горячая клавиша");
+            ActionButton(prefs.DictationKey, (sender, _) =>
+            {
+                dictation.SuspendShortcut();
+                assigning = (Button)sender;
+                assigning.Content = "Нажмите сочетание…";
+            });
+            Line("Нажмите кнопку и введите сочетание. Esc отменяет назначение.", true);
+            Options("Способ запуска", ["Удерживать", "По нажатию"], prefs.HoldToDictate ? 0 : 1, i => prefs.HoldToDictate = i == 0);
+            Options("Вставка текста", ["После окончания", "По ходу распознавания"], prefs.InsertAsYouGo ? 1 : 0, i => prefs.InsertAsYouGo = i == 1);
+            int[] minutes = [0, 1, 5, 30, -1];
+            Options("Выгружать модель из памяти", ["Сразу", "Через минуту", "Через 5 минут", "Через 30 минут", "Всегда держать"],
+                Array.IndexOf(minutes, prefs.DictationUnloadMinutes), i => { prefs.DictationUnloadMinutes = minutes[i]; dictation.Apply(); });
+            Line("Диктовка вставляет текст в активное поле. Последний результат можно скопировать из меню Audio2TXT.", true);
+            ActionButton("Скопировать последнюю диктовку", (_, _) => dictation.Copy()).IsEnabled = dictation.CanCopy;
+            if (!engine.DictationReady) ActionButton("Подготовить диктовку", async (_, _) => await Prepare(true));
+            ActionButton("Разрешения для записи…", (_, _) => SetupRecording());
+        }
+        else
+        {
+            Line("Audio2TXT для Windows  ·  " + VersionNumber);
+            Toggle("Проверять обновления автоматически", prefs.CheckUpdates, enabled => prefs.CheckUpdates = enabled);
+            Line("Проверяется отдельный канал Windows на GitHub. Загрузка и установка выполняются по вашему выбору.", true);
+            ActionButton("Проверить обновления", async (_, _) => await CheckVersion(true));
+            ActionButton("Открыть выпуски на GitHub", (_, _) => Cloud.Open(new Uri(ReleasePage)));
+        }
+    }
+
+    private bool preparing;
+    private async Task Prepare(bool voice)
+    {
+        if (preparing) return;
+        preparing = true;
+        try
+        {
+            if (voice) await engine.EnsureDictationAsync();
+            else await engine.EnsureReadyAsync(true);
+            Status(voice ? "Диктовка готова." : "Модели проверены.");
+        }
+        catch (Exception ex) { Status(ex.Message); }
+        finally { preparing = false; JobProgress.Visibility = Visibility.Collapsed; }
+    }
+
+    private void SetupRecording()
+    {
+        var dialog = Dialog("Настроить запись", out var panel);
+        var state = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 14) };
+        panel.Children.Add(state);
+        dialog.Activated += (_, _) =>
+        {
+            using var devices = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+            bool mic = devices.HasDefaultAudioEndpoint(NAudio.CoreAudioApi.DataFlow.Capture, NAudio.CoreAudioApi.Role.Multimedia);
+            bool audio = devices.HasDefaultAudioEndpoint(NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.Role.Multimedia);
+            state.Text = (mic ? "Микрофон подключён." : "Подключите микрофон.") + " " +
+                (audio ? "Устройство вывода подключено." : "Подключите наушники или динамики.") +
+                "\n\nРазрешите классическим приложениям доступ к микрофону. Запись включает все приложения на выбранном выходе Windows.";
+        };
+        var privacy = new Button { Content = "Доступ к микрофону" };
+        privacy.Click += (_, _) => Cloud.Open(new Uri("ms-settings:privacy-microphone"));
+        var sound = new Button { Content = "Устройства звука" };
+        sound.Click += (_, _) => Cloud.Open(new Uri("ms-settings:sound"));
+        panel.Children.Add(privacy);
+        panel.Children.Add(sound);
+        panel.Children.Add(new Button { Content = "Закрыть", IsCancel = true });
+        dialog.ShowDialog();
+    }
+
+    private const string ReleasePage = "https://github.com/ivaschru/audio2txt/releases";
+    private static Version VersionNumber => new(typeof(App).Assembly.GetName().Version!.ToString(3));
+    private bool checking;
+    private async Task CheckVersion(bool manual)
+    {
+        var prefs = library.Preferences;
+        if (checking || (!manual && (!prefs.CheckUpdates || prefs.LastUpdateCheck?.AddDays(1) > DateTimeOffset.UtcNow))) return;
+        checking = true;
+        try
+        {
+            if (manual) Status("Проверяем обновления…");
+            using var client = new HttpClient();
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("Audio2TXT-Windows/" + VersionNumber);
+            // Never install a Mac release, draft or prerelease on Windows.
+            // Open a fixed publisher page; no executable runs on a timer.
+            using var json = JsonDocument.Parse(await client.GetStringAsync("https://api.github.com/repos/ivaschru/audio2txt/releases?per_page=100"));
+            Version? latest = null;
+            const string prefix = "windows-v";
+            foreach (var release in json.RootElement.EnumerateArray())
+            {
+                var tag = release.GetProperty("tag_name").GetString()!;
+                if (release.GetProperty("draft").GetBoolean() || release.GetProperty("prerelease").GetBoolean() ||
+                    !tag.StartsWith(prefix, StringComparison.Ordinal) || !Version.TryParse(tag[prefix.Length..], out var version)) continue;
+                if (version > latest) latest = version;
+            }
+            prefs.LastUpdateCheck = DateTimeOffset.UtcNow;
+            library.SaveSettings();
+            if (latest > VersionNumber)
+            {
+                Status("Доступна версия " + latest + " для Windows. Откройте настройки обновлений.");
+                if (manual) Cloud.Open(new Uri(ReleasePage + "/tag/" + prefix + latest));
+            }
+            else if (manual) Status(latest == null ? "Публичных выпусков для Windows пока нет." : "Установлена актуальная версия.");
+        }
+        catch (Exception ex) { if (manual) Status("Не удалось проверить обновления. " + ex.Message); }
+        finally { checking = false; }
+    }
+}

@@ -1,0 +1,911 @@
+import SwiftUI
+import CoreText
+import UniformTypeIdentifiers
+
+@main
+struct Audio2TXTApp: App {
+    @State private var library: Library
+    @State private var recordingLink: UUID?
+    @AppStorage("appearance") private var appearance = "system"
+
+    init() {
+        let library = Library()
+        library.bindRecordingActivity()
+        LocalEngine.clearScratch()
+        _library = State(initialValue: library)
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            Home(library: library, recordingLink: $recordingLink)
+                .environment(\.locale, Locale(identifier: "ru"))
+                .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
+                .onOpenURL { url in
+                    Task {
+                        if url.isFileURL { await library.importAudio(url) }
+                        else if url.scheme == "ru.audio2txt.ios", url.host == "recording",
+                                let id = UUID(uuidString: url.lastPathComponent) { recordingLink = id }
+                        else if url.scheme == "ru.audio2txt.ios" { await library.handleCallback(url) }
+                    }
+                }
+        }
+    }
+}
+
+private enum Palette {
+    static let paper = color(0xfcfaf7, 0x1c1c1e)
+    static let card = color(0xf2eee8, 0x272629)
+    static let foreground = color(0x202623, 0xf2efeb)
+    static let secondary = color(0x605e59, 0xc2bbb5)
+    static let accent = color(0xa43d1d, 0xff9876)
+    static let action = UIColor(rgb: 0xa43d1d)
+    static let stroke = color(0xd9d3ca, 0x555052)
+    static let recording = color(0xb72d31, 0xff8a8b)
+    static let mark = Color(uiColor: UIColor(rgb: 0xe86438))
+    static func color(_ light: Int, _ dark: Int) -> Color {
+        Color(uiColor: UIColor { UIColor(rgb: $0.userInterfaceStyle == .dark ? dark : light) })
+    }
+}
+private extension UIColor {
+    convenience init(rgb: Int) {
+        self.init(red: CGFloat(rgb >> 16) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
+                  blue: CGFloat(rgb & 255) / 255, alpha: 1)
+    }
+}
+
+private struct BrandMark: View {
+    var body: some View {
+        Canvas { context, size in
+            let unit = min(size.width / 26, size.height / 24)
+            let baseline = size.height - unit
+            for index in 0..<3 {
+                let height = [21.0, 15, 9][index] * unit
+                let x = (1 + Double(index) * 7) * unit
+                let slant = height * 0.404
+                var path = Path()
+                path.move(to: .init(x: x, y: baseline))
+                path.addLine(to: .init(x: x + 4 * unit, y: baseline))
+                path.addLine(to: .init(x: x + 4 * unit + slant, y: baseline - height))
+                path.addLine(to: .init(x: x + slant, y: baseline - height))
+                path.closeSubpath()
+                context.fill(path, with: .color(index == 0 ? Palette.foreground : Palette.mark))
+            }
+        }
+        .aspectRatio(26 / 24, contentMode: .fit)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct IconControl: View {
+    let image: String
+    let label: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: image).font(.system(size: 19, weight: .semibold))
+                .frame(minWidth: 44, minHeight: 44)
+                .background(Palette.card, in: Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+}
+
+struct Home: View {
+    @Bindable var library: Library
+    @Binding var recordingLink: UUID?
+    @Environment(\.scenePhase) private var phase
+    @Environment(\.openURL) private var openURL
+    @AppStorage("retentionDays") private var retentionDays = AudioRetention.defaultDays
+
+    @State private var path: [UUID] = []
+    @State private var search = ""
+    @State private var settings = false
+    @State private var showTrash = false
+    @State private var importing = false
+    @State private var renameItem: Recording?
+    @State private var renameText = ""
+    @State private var eraseItem: Recording?
+
+    var shown: [Recording] {
+        let term = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return term.isEmpty ? library.visible : library.visible.filter { $0.title.localizedCaseInsensitiveContains(term) }
+    }
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 22) {
+                    HStack(spacing: 10) {
+                        BrandMark().frame(width: 26, height: 24)
+                        Text("audio2txt").font(.title3.weight(.heavy))
+                        Spacer()
+                        IconControl(image: "gearshape", label: "Настройки") { settings = true }
+                    }
+                    VStack(alignment: .leading, spacing: 13) {
+                        Text("Мои записи").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+                        if !library.visible.isEmpty {
+                            HStack(spacing: 10) {
+                                Image(systemName: "magnifyingglass").accessibilityHidden(true)
+                                TextField("Поиск по названию", text: $search)
+                                    .accessibilityLabel("Поиск по названию")
+                                if !search.isEmpty {
+                                    Button { search = "" } label: {
+                                        Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44)
+                                    }.accessibilityLabel("Очистить поиск")
+                                }
+                            }
+                            .padding(.leading, 14)
+                            .frame(minHeight: 46)
+                            .background(Palette.card, in: RoundedRectangle(cornerRadius: 14))
+                            .foregroundStyle(Palette.secondary)
+                        }
+                    }
+                    if shown.isEmpty { empty } else { recordings }
+                    if !library.trash.isEmpty {
+                        Button { showTrash = true } label: {
+                            Label("Недавно удалённые", systemImage: "trash")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(minHeight: 44)
+                        }
+                    }
+                }
+                .frame(maxWidth: 640)
+                .padding(.horizontal, 22)
+                .padding(.top, 16)
+                .padding(.bottom, 25)
+                .frame(maxWidth: .infinity)
+            }
+            .background(Palette.paper)
+            .toolbar(.hidden, for: .navigationBar)
+            .safeAreaInset(edge: .bottom, spacing: 0) { controls }
+            .navigationDestination(for: UUID.self) { id in
+                if let item = library.item(id) {
+                    RecordingDetail(library: library, item: item) {
+                        renameText = item.title
+                        renameItem = item
+                    }
+                }
+            }
+        }
+        .onChange(of: recordingLink, initial: true) { _, id in
+            guard let id else { return }
+            recordingLink = nil
+            if library.capture?.id == id {
+                path = []
+            } else if let item = library.item(id), item.deletedAt == nil {
+                path = [id]
+            }
+            settings = false
+            showTrash = false
+        }
+        .foregroundStyle(Palette.foreground)
+        .tint(Palette.accent)
+        .sheet(isPresented: $settings) { Settings(library: library) }
+        .sheet(isPresented: $showTrash) { trash }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.audio, .movie], allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let files):
+                Task {
+                    for file in files { await library.importAudio(file) }
+                }
+            case .failure(let failure): library.error = failure.localizedDescription
+            }
+        }
+        .alert("Переименовать", isPresented: Binding(get: { renameItem != nil }, set: { if !$0 { renameItem = nil } })) {
+            TextField("Название записи", text: $renameText)
+            Button("Сохранить") { if let item = renameItem { library.rename(item, to: renameText) }; renameItem = nil }
+            Button("Отмена", role: .cancel) { renameItem = nil }
+        }
+        .alert("Не удалось выполнить действие", isPresented: Binding(get: { library.error != nil }, set: { if !$0 { library.error = nil } })) {
+            Button("ОК") { library.error = nil }
+        } message: { Text(library.error ?? "") }
+        .alert("Audio2TXT", isPresented: Binding(get: { library.notice != nil }, set: { if !$0 { library.notice = nil } })) {
+            Button("ОК") { library.notice = nil }
+        } message: { Text(library.notice ?? "") }
+        .alert("Удалить навсегда?", isPresented: Binding(get: { eraseItem != nil }, set: { if !$0 { eraseItem = nil } })) {
+            Button("Удалить", role: .destructive) { if let item = eraseItem { library.erase(item) }; eraseItem = nil }
+            Button("Отмена", role: .cancel) { eraseItem = nil }
+        } message: { Text(eraseItem?.title ?? "") }
+        .alert("Запустить облачную расшифровку?", isPresented: Binding(get: { library.confirmation != nil }, set: { if !$0 { library.confirmation = nil } })) {
+            Button("Расшифровать") {
+                guard let quote = library.confirmation, let item = library.item(quote.id) else { return }
+                library.confirmation = nil
+                Task { await library.cloudTranscribe(item, for: quote.accountID, confirmed: quote) }
+            }
+            Button("Отмена", role: .cancel) { library.confirmation = nil }
+        } message: {
+            if let quote = library.confirmation {
+                Text("Стоимость \(Double(quote.price) / 100, format: .currency(code: "RUB")).")
+            }
+        }
+        .sheet(isPresented: Binding(get: { library.dictation != nil }, set: { if !$0 { library.dictation = nil } })) {
+            NavigationStack {
+                ScrollView {
+                    Text(library.dictation ?? "").textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(24)
+                }
+                .navigationTitle("Диктовка")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("Готово") { library.dictation = nil } }
+                    ToolbarItem(placement: .primaryAction) {
+                        Button("Скопировать") { UIPasteboard.general.string = library.dictation; library.dictation = nil }
+                    }
+                }
+            }
+        }
+        .task {
+            #if DEBUG && targetEnvironment(simulator)
+            // Use the ordinary library and detail views with disposable data,
+            // bypassing real inbox imports and retention while taking screenshots.
+            if let scene = StorePreview.scene {
+                if let id = StorePreview.run(library: library), scene == .transcript || scene == .export {
+                    path = [id]
+                }
+                return
+            }
+            #endif
+            #if DEBUG
+            if isEngineTest {
+                await launchLocalSmokeIfRequested()
+                return
+            }
+            #endif
+            library.maintenance(retentionDays: retentionDays)
+            await library.openShareInbox()
+            await launchLocalSmokeIfRequested()
+        }
+        .onChange(of: phase) { _, value in
+            #if DEBUG && targetEnvironment(simulator)
+            if StorePreview.scene != nil { return }
+            #endif
+            #if DEBUG
+            if isEngineTest { return }
+            #endif
+            if value == .active {
+                library.maintenance(retentionDays: retentionDays)
+                Task { await library.openShareInbox() }
+            }
+        }
+        .onChange(of: retentionDays) { _, _ in library.maintenance(retentionDays: retentionDays) }
+    }
+
+    private var empty: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            SampleWave(level: 0, active: false).frame(height: 40).accessibilityHidden(true)
+            Text(search.isEmpty ? "Здесь будут ваши записи" : "Записи не найдены")
+                .font(.title3.weight(.semibold))
+            if search.isEmpty {
+                Text("Запишите разговор или добавьте аудиофайл. Расшифровку можно сделать на iPhone.")
+                    .font(.subheadline).foregroundStyle(Palette.secondary)
+            }
+        }
+        .padding(22)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Palette.card, in: RoundedRectangle(cornerRadius: 22))
+        .overlay { RoundedRectangle(cornerRadius: 22).strokeBorder(Palette.stroke) }
+    }
+
+    private var recordings: some View {
+        LazyVStack(spacing: 9) {
+            ForEach(shown) { item in
+                Button { path.append(item.id) } label: {
+                    HStack(spacing: 13) {
+                        Image(systemName: library.text(for: item) != nil ? "waveform.badge.checkmark" : "waveform")
+                            .font(.system(size: 20, weight: .medium)).foregroundStyle(Palette.accent)
+                            .frame(width: 42, height: 42)
+                            .background(Palette.card, in: RoundedRectangle(cornerRadius: 12))
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(item.title).font(.headline).foregroundStyle(Palette.foreground).multilineTextAlignment(.leading)
+                            HStack(spacing: 6) {
+                                Text(clock(item.duration))
+                                Text("·").accessibilityHidden(true)
+                                Text(library.running[item.id] ?? item.created.formatted(date: .abbreviated, time: .shortened))
+                            }.font(.caption).foregroundStyle(Palette.secondary)
+                        }
+                        Spacer(minLength: 4)
+                        if library.cabinetCopy(item) != nil { Image(systemName: "icloud").accessibilityLabel("Есть в кабинете") }
+                        Image(systemName: "chevron.right").font(.caption.weight(.semibold)).accessibilityHidden(true)
+                    }
+                    .padding(11)
+                    .frame(minHeight: 65)
+                    .background(Palette.paper, in: RoundedRectangle(cornerRadius: 15))
+                    .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(Palette.stroke) }
+                }
+                .buttonStyle(.plain)
+                .contextMenu {
+                    Button("Переименовать", systemImage: "pencil") { renameText = item.title; renameItem = item }
+                    Button("Удалить с iPhone", systemImage: "trash", role: .destructive) { library.removeFromPhone(item) }
+                }
+            }
+        }
+    }
+
+    private var controls: some View {
+        VStack(spacing: 0) {
+            Divider()
+            if let capture = library.capture {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 10) {
+                        Circle().fill(Palette.recording).frame(width: 8, height: 8).accessibilityHidden(true)
+                        Text(capture.paused ? "На паузе" : capture.editingText ? "Диктовка" : "Идёт запись")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Text(clock(capture.elapsed)).monospacedDigit().font(.title2.weight(.semibold))
+                    }
+                    SampleWave(level: capture.level, active: !capture.paused).frame(height: 32).accessibilityHidden(true)
+                    HStack(spacing: 12) {
+                        Button { library.pauseOrResume() } label: {
+                            Label(capture.paused ? "Продолжить" : "Пауза", systemImage: capture.paused ? "play.fill" : "pause.fill")
+                                .frame(maxWidth: .infinity, minHeight: 45)
+                        }.buttonStyle(.bordered)
+                        Button { library.stopCapture() } label: {
+                            Label("Стоп", systemImage: "stop.fill").frame(maxWidth: .infinity, minHeight: 45)
+                        }.buttonStyle(.borderedProminent).tint(Color(uiColor: Palette.action)).foregroundStyle(.white)
+                    }.font(.subheadline.weight(.semibold))
+                }.padding(.horizontal, 20).padding(.vertical, 15).frame(maxWidth: 640)
+            } else {
+                HStack(spacing: 12) {
+                    Button { Task { await library.startCapture() } } label: {
+                        Label("Начать запись на iPhone", systemImage: "mic.fill")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                    }.buttonStyle(.borderedProminent).tint(Color(uiColor: Palette.action)).foregroundStyle(.white)
+                    Menu {
+                        Button("Импорт из файлов", systemImage: "folder") { importing = true }
+                        Button("Диктовка", systemImage: "text.bubble") { Task { await library.startCapture(dictation: true) } }
+                    } label: {
+                        Image(systemName: "plus").font(.system(size: 20, weight: .semibold))
+                            .frame(width: 54, height: 54)
+                            .background(Palette.card, in: RoundedRectangle(cornerRadius: 14))
+                    }.accessibilityLabel("Импорт или диктовка")
+                }.padding(.horizontal, 20).padding(.top, 11).padding(.bottom, 9).frame(maxWidth: 640)
+            }
+        }.frame(maxWidth: .infinity).background(Palette.paper)
+    }
+
+    private var trash: some View {
+        NavigationStack {
+            List(library.trash) { item in
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(item.title).font(.headline)
+                    HStack {
+                        Button("Восстановить") { library.restore(item) }.buttonStyle(.bordered)
+                        Button("Удалить", role: .destructive) { eraseItem = item }.buttonStyle(.bordered)
+                    }.font(.subheadline)
+                }.padding(.vertical, 5)
+            }
+            .navigationTitle("Недавно удалённые")
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Готово") { showTrash = false } } }
+        }
+    }
+
+    #if DEBUG
+    private var isEngineTest: Bool {
+        let arguments = ProcessInfo.processInfo.arguments
+        return arguments.contains("--audio2txt-vad-smoke") || arguments.contains("--audio2txt-overlap-smoke")
+    }
+    #endif
+
+    private func launchLocalSmokeIfRequested() async {
+        #if DEBUG
+        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("--audio2txt-overlap-smoke") { await OverlapSmoke.run() }
+        if arguments.contains("--audio2txt-vad-smoke") { await DictationSmoke.run() }
+        #if targetEnvironment(simulator)
+        if arguments.contains("--audio2txt-account-smoke") { IntegrationSmoke.runAccountDeletion() }
+        if arguments.contains("--audio2txt-smoke") { await IntegrationSmoke.run(library: library) }
+        if arguments.contains("--audio2txt-recording-smoke") { await IntegrationSmoke.runRecordingActivity(library: library) }
+        #endif
+        #endif
+    }
+}
+
+private struct SampleWave: View {
+    var level: Double
+    var active: Bool
+    var body: some View {
+        GeometryReader { proxy in
+            let values = [0.26, 0.48, 0.32, 0.76, 0.57, 0.93, 0.61, 0.38, 0.70, 0.48, 0.26, 0.38, 0.22, 0.48, 0.34, 0.70, 0.95, 0.56, 0.74, 0.45, 0.31, 0.50, 0.26, 0.38, 0.20]
+            HStack(spacing: 4) {
+                ForEach(values.indices, id: \.self) { i in
+                    Capsule()
+                        .fill(active ? Palette.recording.opacity(i.isMultiple(of: 3) ? 0.5 : 0.88) : Palette.accent.opacity(0.35))
+                        .frame(maxWidth: 4)
+                        .frame(height: max(4, proxy.size.height * values[i] * (active ? max(0.16, level) : 1)))
+                }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        }
+    }
+}
+
+func clock(_ seconds: Double) -> String {
+    let value = Int(max(0, seconds.isFinite ? seconds : 0))
+    return value >= 3_600 ? String(format: "%d:%02d:%02d", value / 3600, value / 60 % 60, value % 60)
+        : String(format: "%02d:%02d", value / 60, value % 60)
+}
+
+private struct RecordingDetail: View {
+    @Bindable var library: Library
+    let item: Recording
+    let rename: () -> Void
+    @Environment(\.openURL) private var openURL
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("distinguishSpeakers") private var speakers = true
+    @State private var preferCabinet = false
+    @State private var includeTimes = false
+    @State private var includeSpeakers = true
+    @State private var search = ""
+    @State private var removal: String?
+    @State private var showExport = false
+    @State private var audioExport: RecordingAudioExport?
+    @State private var preparingAudioExport = false
+
+    // Keep only the selected destination and settings while the user decides.
+    // The full credential stays inside Library, even if a new session opens.
+    private struct UploadRequest {
+        let accountID: String
+        let email: String
+        let speakers: Bool
+    }
+    @State private var uploadRequest: UploadRequest?
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 21) {
+                Text(item.title).font(.title.bold()).accessibilityAddTraits(.isHeader)
+                if item.audioFile != nil {
+                    audio
+                    audioFileActions
+                }
+                if let busy = library.running[item.id] {
+                    HStack(spacing: 10) { ProgressView(); Text(busy).font(.subheadline) }.frame(minHeight: 44)
+                } else if item.audioFile != nil { recognition }
+                if let transcript = library.text(for: item, preferCabinet: preferCabinet) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text("Расшифровка").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                            Spacer()
+                            Button("Экспорт", systemImage: "square.and.arrow.up") { showExport = true }
+                                .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44).accessibilityLabel("Экспорт")
+                        }
+                        if let remote = library.cabinetCopy(item), let local = item.localText, remote.text != local {
+                            Picker("Версия", selection: $preferCabinet) {
+                                Text("На iPhone").tag(false); Text("Из кабинета").tag(true)
+                            }.pickerStyle(.segmented)
+                        }
+                        TextField("Найти в расшифровке", text: $search)
+                            .padding(.horizontal, 12).frame(minHeight: 44)
+                            .background(Palette.card, in: RoundedRectangle(cornerRadius: 12))
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(transcript.cues.indices, id: \.self) { index in
+                                let cue = transcript.cues[index]
+                                if search.isEmpty || cue.text.localizedCaseInsensitiveContains(search) {
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        HStack(spacing: 9) {
+                                            if item.audioFile != nil {
+                                                Button(clock(Double(cue.start) / 1000)) {
+                                                    library.play(item, from: Double(cue.start) / 1000)
+                                                }.font(.caption.monospacedDigit().weight(.semibold)).frame(minHeight: 44)
+                                            } else {
+                                                Text(clock(Double(cue.start) / 1000)).font(.caption.monospacedDigit())
+                                            }
+                                            if let speaker = cue.speaker, let label = transcript.speakers[speaker] {
+                                                Text(label).font(.caption.weight(.semibold)).foregroundStyle(Palette.secondary)
+                                            }
+                                        }
+                                        Text(cue.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                                    }.padding(.vertical, 7)
+                                    Divider().overlay(Palette.stroke)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: 660, alignment: .leading)
+            .padding(.horizontal, 22)
+            .padding(.vertical, 14)
+            .frame(maxWidth: .infinity)
+        }
+        .background(Palette.paper)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    Button("Переименовать", systemImage: "pencil", action: rename)
+                    if let copy = library.cabinetCopy(item) {
+                        Button("Открыть в кабинете", systemImage: "arrow.up.right.square") { openURL(library.editorURL(copy.id)) }
+                        if copy.audio && item.audioFile == nil {
+                            Button("Скачать аудио", systemImage: "arrow.down.circle") { Task { await library.downloadAudio(item) } }
+                        }
+                        Button("Удалить из кабинета…", systemImage: "icloud.slash", role: .destructive) { removal = "cabinet" }
+                        Button("Удалить с iPhone и из кабинета…", systemImage: "trash", role: .destructive) { removal = "both" }
+                    }
+                    if let id = library.account?.accountId, item.localText != nil {
+                        Button("Отправить текст в кабинет", systemImage: "icloud.and.arrow.up") {
+                            Task { await library.sendText(item, for: id) }
+                        }
+                    }
+                    Button("Удалить с iPhone", systemImage: "trash", role: .destructive) {
+                        // Pop only after the index has committed the move to Trash.
+                        if library.removeFromPhone(item) { dismiss() }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle").frame(minWidth: 44, minHeight: 44).accessibilityLabel("Действия с записью")
+                }
+            }
+        }
+        .alert("Удалить запись?", isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } })) {
+            Button("Удалить", role: .destructive) {
+                let both = removal == "both"; removal = nil
+                Task {
+                    if await library.removeFromCabinet(item, alsoPhone: both), both { dismiss() }
+                }
+            }
+            Button("Отмена", role: .cancel) { removal = nil }
+        } message: {
+            Text(removal == "both" ? "Из кабинета запись удалится. На iPhone она попадёт в «Недавно удалённые»." : "Расшифровка и аудио будут удалены из кабинета.")
+        }
+        .alert("Отправить файл в облако?", isPresented: Binding(
+            get: { uploadRequest != nil }, set: { if !$0 { uploadRequest = nil } }
+        ), presenting: uploadRequest) { request in
+            Button("Отправить файл") {
+                Task {
+                    await library.cloudTranscribe(item, for: request.accountID, uploadWithSpeakers: request.speakers)
+                }
+            }
+            Button("Отмена", role: .cancel) {}
+        } message: { request in
+            Text("Для расчёта стоимости Audio2TXT загрузит в ваш кабинет весь файл, включая видео, если оно есть (\(request.email)). Затем вы увидите цену и решите, запускать ли расшифровку.")
+        }
+        .onChange(of: library.account?.accountId) { _, _ in uploadRequest = nil }
+        .sheet(isPresented: $showExport) {
+            if let transcript = library.text(for: item, preferCabinet: preferCabinet) {
+                ExportSheet(exporter: TranscriptExport(transcript, title: item.title,
+                                                      includeSpeakers: includeSpeakers, includeTimes: includeTimes),
+                            transcript: transcript, title: item.title, includeTimes: $includeTimes, includeSpeakers: $includeSpeakers)
+            }
+        }
+        .sheet(item: $audioExport) { export in
+            RecordingAudioExportSheet(export: export) { error in
+                audioExport = nil
+                if let error { library.error = error.localizedDescription }
+            }
+        }
+        #if DEBUG && targetEnvironment(simulator)
+        .onAppear {
+            if StorePreview.scene == .export {
+                includeTimes = true
+                showExport = true
+            }
+        }
+        #endif
+    }
+
+    private var audio: some View {
+        HStack(spacing: 12) {
+            Button { library.play(item) } label: {
+                Image(systemName: library.playing == item.id ? "pause.fill" : "play.fill")
+                    .font(.system(size: 17, weight: .semibold))
+                    .frame(width: 48, height: 48)
+                    .background(Palette.card, in: Circle())
+            }.buttonStyle(.plain).accessibilityLabel(library.playing == item.id ? "Пауза" : "Воспроизвести")
+            VStack(alignment: .leading, spacing: 2) {
+                Slider(value: Binding(get: { library.playbackID == item.id ? library.playbackClock : 0 },
+                    set: { value in
+                        if library.playbackID == item.id { library.seek(value) }
+                        else { library.play(item, from: value) }
+                    }), in: 0...max(1, item.duration))
+                    .accessibilityLabel("Позиция в записи")
+                HStack {
+                    Text(clock(library.playbackID == item.id ? library.playbackClock : 0))
+                    Spacer()
+                    Text(clock(item.duration))
+                }.font(.caption.monospacedDigit()).foregroundStyle(Palette.secondary)
+            }
+        }
+    }
+
+    private var audioFileActions: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 9) {
+                saveAudioButton
+                shareAudioButton
+            }
+            VStack(spacing: 9) {
+                saveAudioButton
+                shareAudioButton
+            }
+        }
+        .buttonStyle(.bordered)
+        .disabled(preparingAudioExport)
+    }
+
+    private var saveAudioButton: some View {
+        Button {
+            exportAudio(.save)
+        } label: {
+            Label("Сохранить аудио", systemImage: "square.and.arrow.down")
+                .frame(maxWidth: .infinity, minHeight: 44)
+        }
+    }
+
+    private var shareAudioButton: some View {
+        Button {
+            exportAudio(.share)
+        } label: {
+            Label("Поделиться аудио", systemImage: "square.and.arrow.up")
+                .frame(maxWidth: .infinity, minHeight: 44)
+        }
+    }
+
+    private func exportAudio(_ action: RecordingAudioExport.Action) {
+        preparingAudioExport = true
+        Task {
+            defer { preparingAudioExport = false }
+            do {
+                let file = try await library.prepareAudioExport(item.id)
+                audioExport = RecordingAudioExport(file: file, action: action)
+            } catch {
+                library.error = error.localizedDescription
+            }
+        }
+    }
+
+    private var recognition: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(item.hasText ? "Расшифровать заново" : "Расшифровать").font(.headline)
+            Toggle("Разделять по говорящим", isOn: $speakers).font(.subheadline)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 9) { localButton; cloudButton }
+                VStack(spacing: 9) { localButton; cloudButton }
+            }
+        }.padding(15)
+            .background(Palette.card, in: RoundedRectangle(cornerRadius: 18))
+    }
+
+    private var localButton: some View {
+        Button {
+            Task {
+                if !library.modelsReady || (speakers && !library.speakerModelReady) { await library.downloadModels(includeSpeakers: speakers) }
+                await library.transcribe(item, speakers: speakers)
+            }
+        } label: {
+            Label(library.modelsReady ? "На iPhone" : "Скачать модели", systemImage: "iphone")
+                .frame(maxWidth: .infinity, minHeight: 44)
+        }.buttonStyle(.borderedProminent).tint(Color(uiColor: Palette.action)).foregroundStyle(.white)
+            .disabled(library.modelActivity != nil)
+    }
+
+    private var cloudButton: some View {
+        Button {
+            guard let account = library.account else {
+                library.signIn()
+                return
+            }
+            // Poll an existing upload directly. The price confirmation is a
+            // separate decision, shown after the server inspects the file.
+            if item.jobs[account.accountId] != nil {
+                Task { await library.cloudTranscribe(item, for: account.accountId) }
+            } else {
+                uploadRequest = UploadRequest(accountID: account.accountId, email: account.email, speakers: speakers)
+            }
+        } label: {
+            Label("В облаке", systemImage: "icloud").frame(maxWidth: .infinity, minHeight: 44)
+        }.buttonStyle(.bordered)
+    }
+}
+
+private struct RecordingAudioExport: Identifiable {
+    enum Action { case save, share }
+
+    var id: URL { file }
+    let file: URL
+    let action: Action
+}
+
+private struct RecordingAudioExportSheet: UIViewControllerRepresentable {
+    let export: RecordingAudioExport
+    let finished: (Error?) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(finished: finished) }
+
+    func makeUIViewController(context: Context) -> UIViewController {
+        switch export.action {
+        case .save:
+            // The chosen file is a copy. The recording remains in the library.
+            let picker = UIDocumentPickerViewController(forExporting: [export.file], asCopy: true)
+            picker.delegate = context.coordinator
+            return picker
+        case .share:
+            let activity = UIActivityViewController(activityItems: [export.file], applicationActivities: nil)
+            activity.completionWithItemsHandler = { _, _, _, error in finished(error) }
+            return activity
+        }
+    }
+
+    func updateUIViewController(_ controller: UIViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let finished: (Error?) -> Void
+
+        init(finished: @escaping (Error?) -> Void) { self.finished = finished }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) { finished(nil) }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { finished(nil) }
+    }
+}
+
+private struct DeleteAccount: View {
+    let library: Library
+    let accountID: String
+    let email: String
+    @Binding var result: String?
+    @Environment(\.dismiss) private var dismiss
+    @State private var password = ""
+    @State private var busy = false
+    @State private var failure: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Text(email).font(.headline)
+                    Text("Аккаунт, записи и тексты в облаке будут удалены без возможности восстановления. Ссылки и сеансы на всех устройствах перестанут работать.")
+                    Text("На iPhone останутся локальные записи и расшифровки. Сервис сохранит документы о платежах.")
+                }
+                Section {
+                    SecureField("Пароль от Audio2TXT", text: $password)
+                        .textContentType(.password)
+                    if let failure { Text(failure).foregroundStyle(.red) }
+                    if busy { ProgressView("Удаление…") }
+                    else {
+                        Button("Удалить аккаунт навсегда", role: .destructive) {
+                            busy = true
+                            failure = nil
+                            Task {
+                                defer { password = ""; busy = false }
+                                do {
+                                    result = try await library.deleteAccount(for: accountID, password: password)
+                                    dismiss()
+                                } catch is URLError {
+                                    failure = "Нет подтверждения от сервера. Проверьте подключение и повторите запрос."
+                                } catch { failure = error.localizedDescription }
+                            }
+                        }.disabled(password.isEmpty)
+                    }
+                }.disabled(busy)
+            }
+            .navigationTitle("Удалить аккаунт?")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) {
+                Button("Отмена") { dismiss() }.disabled(busy)
+            } }
+        }
+        .interactiveDismissDisabled(busy)
+    }
+}
+
+private struct Settings: View {
+    // Capture only the identity displayed in the confirmation, never a token.
+    private struct Target: Identifiable { let id: String; let email: String }
+    @State private var target: Target?
+    @State private var deletionResult: String?
+    @Bindable var library: Library
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    @AppStorage("appearance") private var appearance = "system"
+    @AppStorage("retentionDays") private var retentionDays = AudioRetention.defaultDays
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Распознавание на iPhone") {
+                    if let state = library.modelActivity { HStack { ProgressView(); Text(state) } }
+                    else if library.modelsReady && library.speakerModelReady { Label("Модели готовы", systemImage: "checkmark.circle") }
+                    else { Button("Скачать локальные модели") { Task { await library.downloadModels() } } }
+                    if library.modelsReady && !library.speakerModelReady {
+                        Text("Для разделения по говорящим нужна модель Nemotron.").font(.footnote)
+                    }
+                }
+                Section("Кабинет Audio2TXT") {
+                    if let account = library.account {
+                        Text(account.email)
+                        Button("Открыть кабинет") { openURL(library.cabinetURL()) }
+                        Button("Синхронизировать тексты") {
+                            Task { await library.sync(for: account.accountId) }
+                        }.disabled(library.syncState != nil)
+                        Toggle("Автосинхронизация текстов", isOn: Binding(
+                            get: { library.automaticSyncEnabled },
+                            set: { library.setAutomaticSync($0, for: account.accountId) }
+                        ))
+                        Text("Каждые две минуты Audio2TXT получает тексты из кабинета и отправляет расшифровки записей этого аккаунта с именами говорящих и таймкодами. Аудио остаётся на iPhone.")
+                            .font(.footnote).foregroundStyle(Palette.secondary)
+                        Button("Выйти") { Task { await library.signOut() } }
+                        Button("Удалить аккаунт", role: .destructive) {
+                            target = Target(id: account.accountId, email: account.email)
+                        }
+                    } else { Button("Войти в Audio2TXT") { library.signIn() } }
+                    if let deletionResult { Text(deletionResult) }
+                }
+                Section("Приложение") {
+                    NavigationLink("Конфиденциальность") {
+                        List {
+                            Section("На iPhone") {
+                                Text("Записи и тексты остаются на устройстве, пока вы не отправите их в кабинет или не поделитесь ими. Для локального распознавания нужен доступ к сети только при загрузке моделей.")
+                                Text("По умолчанию аудио хранится семь дней после расшифровки. Срок можно изменить в настройках. Запись из «Недавно удалённых» можно восстановить в течение семи дней.")
+                            }
+                            Section("В облаке") {
+                                Text("При облачной расшифровке Audio2TXT сначала отправляет весь файл на audio2txt.ru для расчёта стоимости. Обработка начинается после подтверждения цены. Отмена запуска не отзывает уже отправленный файл.")
+                                Text("Синхронизация передаёт названия, текст, метки говорящих и таймкоды. Её можно отключить в настройках. Для удаления из кабинета выберите удаление облачной копии в меню записи.")
+                            }
+                            Section {
+                                Link("Обработка данных на audio2txt.ru", destination: URL(string: "https://audio2txt.ru/audio/conditions#service-privacy")!)
+                            }
+                        }.navigationTitle("Конфиденциальность").navigationBarTitleDisplayMode(.inline)
+                    }
+                    Picker("Тема", selection: $appearance) {
+                        Text("Системная").tag("system"); Text("Светлая").tag("light"); Text("Тёмная").tag("dark")
+                    }
+                    Picker("Хранить аудио после расшифровки", selection: $retentionDays) {
+                        Text("1 день").tag(1)
+                        Text("7 дней").tag(7)
+                        Text("30 дней").tag(30)
+                        Text("365 дней").tag(365)
+                        Text("Никогда не удалять").tag(0)
+                    }
+                }
+            }
+            .sheet(item: $target) { selected in
+                DeleteAccount(library: library, accountID: selected.id, email: selected.email, result: $deletionResult)
+            }
+            .navigationTitle("Настройки")
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
+        }
+    }
+}
+
+private struct ExportSheet: View {
+    let exporter: TranscriptExport
+    let transcript: Transcript
+    let title: String
+    @Binding var includeTimes: Bool
+    @Binding var includeSpeakers: Bool
+    @Environment(\.dismiss) private var dismiss
+    @State private var file: URL?
+    @State private var error: String?
+
+    private var current: TranscriptExport {
+        .init(transcript, title: title, includeSpeakers: includeSpeakers, includeTimes: includeTimes)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Toggle("Имена говорящих", isOn: $includeSpeakers)
+                    Toggle("Таймкоды в тексте", isOn: $includeTimes)
+                }
+                Section("Формат файла") {
+                    ForEach(ExportFormat.allCases, id: \.self) { format in
+                        Button(format.rawValue.uppercased()) {
+                            do {
+                                let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+                                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                                let target = folder.appending(path: current.fileName).appendingPathExtension(format.rawValue)
+                                try current.data(for: format).write(to: target, options: .atomic)
+                                file = target
+                            } catch { self.error = error.localizedDescription }
+                        }
+                    }
+                    if let file { ShareLink(item: file) { Label("Поделиться \(file.pathExtension.uppercased())", systemImage: "square.and.arrow.up") } }
+                }
+                Section { Button("Скопировать текст") { UIPasteboard.general.string = current.plainText; dismiss() } }
+                if let error { Section { Text(error).foregroundStyle(Palette.recording) } }
+            }
+            .navigationTitle("Экспорт")
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
+        }
+    }
+}

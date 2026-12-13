@@ -1,0 +1,954 @@
+import AVFoundation
+import AuthenticationServices
+import ActivityKit
+import Foundation
+import SwiftUI
+import UniformTypeIdentifiers
+import UIKit
+
+enum AppError: LocalizedError {
+    case message(String)
+    var errorDescription: String? {
+        switch self { case .message(let text): text }
+    }
+}
+
+enum AudioRetention {
+    // Use this fallback only for fresh installs and users who have yet to
+    // pick a duration. The same preference key preserves explicit choices.
+    static let defaultDays = 7
+}
+
+/// The legacy preference had no account identifier. Carry it forward once
+/// only for the session restored at launch. When signed out, a later OAuth
+/// callback must never inherit an unidentified user's consent.
+struct TextSyncPreferences {
+    private static let key = "automaticSyncOwners"
+    private let defaults: UserDefaults
+    private var owners: Set<String>
+
+    init(restoredAccountID: String?, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        owners = Set(defaults.stringArray(forKey: Self.key) ?? [])
+        if defaults.object(forKey: Self.key) == nil, defaults.bool(forKey: "autoSync"),
+           let restoredAccountID {
+            set(true, for: restoredAccountID)
+        }
+        defaults.removeObject(forKey: "autoSync")
+    }
+
+    func enabled(for accountID: String) -> Bool { owners.contains(accountID) }
+
+    mutating func set(_ enabled: Bool, for accountID: String) {
+        if enabled { owners.insert(accountID) }
+        else { owners.remove(accountID) }
+        defaults.set(owners.sorted(), forKey: Self.key)
+    }
+}
+
+struct Recording: Codable, Identifiable {
+    let id: UUID
+    var title: String
+    var created: Date
+    var duration: Double
+    var audioFile: String?
+    var localText: Transcript?
+    var textSavedAt: Date?
+    var audioCleanup: String?
+    var deletedAt: Date?
+    // Capture the source account before any asynchronous work. A different
+    // account's opt-in never covers this file. Legacy and signed-out entries
+    // decode as nil and are still available for an explicit manual transfer.
+    var automaticSyncAccountID: String?
+    // Server identifiers and cabinet copies are isolated by account. A sign-in
+    // change must not expose another account's transcript or send it again.
+    var cabinet: [String: CabinetCopy] = [:]
+    var jobs: [String: String] = [:]
+    var suppressedCabinet: Set<String> = []
+
+    struct CabinetCopy: Codable {
+        let id: String
+        let version: Int
+        let audio: Bool
+        let text: Transcript
+    }
+
+    // A cabinet copy is a cache, even in the trash. Keep locally recorded
+    // sound, on-device transcripts and any other account's independent copies.
+    static func clearCabinet(_ id: String, from items: inout [Recording]) {
+        items = items.compactMap { original in
+            var row = original
+            let copy = row.cabinet.removeValue(forKey: id)
+            let job = row.jobs.removeValue(forKey: id)
+            row.suppressedCabinet.remove(id)
+            if row.automaticSyncAccountID == id {
+                // nil would allow a later bulk transfer. Empty cannot match
+                // a server ID, but still permits individual manual export.
+                row.automaticSyncAccountID = ""
+            }
+            if copy != nil || job != nil {
+                if row.audioFile == nil && row.localText == nil && row.cabinet.isEmpty && row.jobs.isEmpty {
+                    return nil
+                }
+            }
+            return row
+        }
+    }
+
+    var hasText: Bool { localText != nil || !cabinet.isEmpty }
+
+    // Bulk sync should not silently copy another account's records. An
+    // individual "Отправить текст в кабинет" remains an explicit choice.
+    func includedInSync(for accountID: String, automatic: Bool) -> Bool {
+        if let source = automaticSyncAccountID { return source == accountID }
+        return !automatic
+    }
+}
+
+@MainActor
+@Observable
+final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
+    private(set) var items: [Recording] = []
+    private(set) var capture: Capture?
+    private(set) var playing: UUID?
+    private(set) var playbackClock = 0.0
+    private(set) var running: [UUID: String] = [:]
+    private(set) var account: CloudAccount?
+    private(set) var syncState: String?
+    private var textSync: TextSyncPreferences?
+    private(set) var modelActivity: String?
+    private(set) var modelsReady = false
+    private(set) var speakerModelReady = false
+    var confirmation: Quote?
+    var error: String?
+    var notice: String?
+    var dictation: String?
+
+    private let root: URL
+    private let cloud = Cloud()
+    private let manager = FileManager.default
+    private let models = ModelStore()
+    @ObservationIgnored private var recorder: AVAudioRecorder?
+    @ObservationIgnored private var player: AVAudioPlayer?
+    @ObservationIgnored private var loadedAudio: UUID?
+    @ObservationIgnored private var captureTask: Task<Void, Never>?
+    @ObservationIgnored private var playerTask: Task<Void, Never>?
+    @ObservationIgnored private var syncTask: Task<Void, Never>?
+    @ObservationIgnored private var interruption: NSObjectProtocol?
+    @ObservationIgnored private var captureStarting = false
+    @ObservationIgnored private var recordingActivity: Activity<RecordingActivity>?
+    @ObservationIgnored private var activityUpdate: Task<Void, Never>?
+
+    struct Capture {
+        let id: UUID
+        let date: Date
+        let editingText: Bool
+        var elapsed = 0.0
+        var level = 0.0
+        var paused = false
+    }
+    struct Quote: Identifiable {
+        let id: UUID
+        let accountID: String
+        let job: String
+        let price: Int
+    }
+
+    override init() {
+        #if DEBUG && targetEnvironment(simulator)
+        // The disposable simulator must never open the user's index, restore
+        // their session, start synchronization or register a microphone tap.
+        if let scene = StorePreview.scene {
+            root = StorePreview.root
+            super.init()
+            do {
+                items = try StorePreview.recordings()
+                if scene == .recording { capture = StorePreview.capture }
+            } catch { self.error = error.localizedDescription }
+            return
+        }
+        #endif
+        root = URL.applicationSupportDirectory.appending(path: "Audio2TXT", directoryHint: .isDirectory)
+        super.init()
+        do {
+            try manager.createDirectory(at: root, withIntermediateDirectories: true)
+            let url = root.appending(path: "library.json")
+            if manager.fileExists(atPath: url.path) {
+                items = try JSONDecoder().decode([Recording].self, from: Data(contentsOf: url))
+            }
+            recoverCaptures()
+        } catch { self.error = error.localizedDescription }
+        account = cloud.restore()
+        textSync = TextSyncPreferences(restoredAccountID: account?.accountId)
+        // Retry only local cleanup after an interrupted disk or Keychain
+        // write. Never replay a destructive network request on launch.
+        if self.error == nil {
+            for id in UserDefaults.standard.stringArray(forKey: Self.cleanupKey) ?? [] {
+                do { try finishDeletion(id) }
+                catch { self.error = "Не удалось очистить данные удалённого аккаунта на iPhone." }
+            }
+        }
+        restartAutomaticSync()
+        refreshModels()
+        // An interruption ends the current take so the app always keeps what it
+        // has already recorded. The next take can start as soon as the OS permits.
+        interruption = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            let type = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            guard type == AVAudioSession.InterruptionType.began.rawValue else { return }
+            Task { @MainActor in
+                guard let self, self.capture != nil else { return }
+                self.stopCapture()
+                self.notice = "Запись сохранена после прерывания."
+            }
+        }
+    }
+
+    var visible: [Recording] { items.filter { $0.deletedAt == nil }.sorted { $0.created > $1.created } }
+    var trash: [Recording] { items.filter { $0.deletedAt != nil }.sorted { $0.created > $1.created } }
+    func item(_ id: UUID) -> Recording? { items.first { $0.id == id } }
+    func text(for item: Recording, preferCabinet: Bool = false) -> Transcript? {
+        let remote = account.flatMap { item.cabinet[$0.accountId]?.text }
+        return preferCabinet ? remote ?? item.localText : item.localText ?? remote
+    }
+    func cabinetCopy(_ item: Recording) -> Recording.CabinetCopy? {
+        account.flatMap { item.cabinet[$0.accountId] }
+    }
+    func cabinetURL() -> URL { cloud.cabinet() }
+    func editorURL(_ id: String) -> URL { cloud.editor(id) }
+
+    private func audioFolder(_ id: UUID) -> URL { root.appending(path: id.uuidString, directoryHint: .isDirectory) }
+    func audioURL(_ item: Recording) -> URL? { item.audioFile.map { audioFolder(item.id).appending(path: $0) } }
+
+    func prepareAudioExport(_ id: UUID) async throws -> URL {
+        guard let item = item(id), item.deletedAt == nil, let source = audioURL(item) else {
+            throw AppError.message("Аудиофайл этой записи больше недоступен.")
+        }
+        let title = item.title
+        // The system can read the staged copy after the library has expired the
+        // source. Copy on a worker because a long recording can be large.
+        return try await Task.detached {
+            try Self.stageAudioExport(source, title: title)
+        }.value
+    }
+
+    nonisolated private static func stageAudioExport(_ source: URL, title: String) throws -> URL {
+        let manager = FileManager.default
+        let root = URL.temporaryDirectory.appending(path: "Audio2TXT-AudioExports", directoryHint: .isDirectory)
+        let folder = root.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        let separators = CharacterSet(charactersIn: "/\\:").union(.controlCharacters)
+        let normalized = title.components(separatedBy: separators).joined(separator: " ")
+        let stem = String(normalized.unicodeScalars.prefix(48)).trimmingCharacters(in: .whitespaces.union(.init(charactersIn: ".")))
+        let name = folder.appending(path: stem.isEmpty ? "Аудиозапись" : stem)
+        let target = source.pathExtension.isEmpty ? name : name.appendingPathExtension(source.pathExtension)
+
+        // Share extensions can consume the URL after the sheet is dismissed.
+        // Keep recent copies in temporary storage and discard old copies on use.
+        let cutoff = Date().addingTimeInterval(-86_400)
+        for old in (try? manager.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] {
+            if let modified = try? old.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+               modified < cutoff {
+                try? manager.removeItem(at: old)
+            }
+        }
+        do {
+            try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+            try manager.copyItem(at: source, to: target)
+            return target
+        } catch {
+            try? manager.removeItem(at: folder)
+            throw error
+        }
+    }
+
+    private func save(_ changes: (inout [Recording]) -> Void) throws {
+        var next = items
+        changes(&next)
+        // Write the complete new index atomically, then publish it to the UI.
+        // On disk-full errors the previously persisted library is still valid.
+        let data = try JSONEncoder().encode(next)
+        try data.write(to: root.appending(path: "library.json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        items = next
+    }
+
+    private func change(_ id: UUID, _ edit: (inout Recording) -> Void) throws {
+        try save { entries in
+            guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+            edit(&entries[index])
+        }
+    }
+
+    private func report(_ operation: () throws -> Void) {
+        do { try operation() } catch { self.error = error.localizedDescription }
+    }
+
+    func rename(_ item: Recording, to title: String) {
+        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return }
+        report { try change(item.id) { $0.title = title } }
+    }
+
+    @discardableResult
+    func removeFromPhone(_ item: Recording) -> Bool {
+        do {
+            try change(item.id) { $0.deletedAt = .now }
+            if loadedAudio == item.id { closePlayer() }
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            return false
+        }
+    }
+
+    func restore(_ item: Recording) {
+        report { try change(item.id) { $0.deletedAt = nil } }
+    }
+
+    func erase(_ item: Recording) {
+        report {
+            // Remove audio first. If index persistence fails, the trash entry
+            // remains visible and the operation can complete on a second tap.
+            let folder = audioFolder(item.id)
+            if manager.fileExists(atPath: folder.path) { try manager.removeItem(at: folder) }
+            try save { $0.removeAll { $0.id == item.id } }
+        }
+    }
+
+    func applyAudioRetention(days: Int, now: Date = .now) {
+        for item in items where item.audioCleanup != nil { report { try finishAudioCleanup(item.id) } }
+        guard days > 0 else { return }
+        for item in visible {
+            guard let name = item.audioFile, !name.hasPrefix("cabinet-"),
+                  let saved = item.textSavedAt, item.hasText, running[item.id] == nil,
+                  item.jobs.isEmpty, playing != item.id,
+                  let expires = Calendar.current.date(byAdding: .day, value: days, to: saved), expires <= now else { continue }
+            report {
+                if loadedAudio == item.id { closePlayer() }
+                // Persist the text and the deletion marker before touching the
+                // audio. If iOS interrupts cleanup, the next foreground visit retries it.
+                try change(item.id) {
+                    $0.audioCleanup = name
+                    $0.audioFile = nil
+                }
+                try finishAudioCleanup(item.id)
+            }
+        }
+    }
+
+    private func finishAudioCleanup(_ id: UUID) throws {
+        guard let name = item(id)?.audioCleanup else { return }
+        let file = audioFolder(id).appending(path: name)
+        do { try manager.removeItem(at: file) }
+        catch let error as CocoaError where error.code == .fileNoSuchFile { /* Already removed. */ }
+        try change(id) { $0.audioCleanup = nil }
+    }
+
+    func maintenance(retentionDays: Int) {
+        let now = Date()
+        for item in trash where item.deletedAt.map({ now.timeIntervalSince($0) >= 7 * 86400 }) == true {
+            erase(item)
+        }
+        applyAudioRetention(days: retentionDays, now: now)
+    }
+
+    var automaticSyncEnabled: Bool {
+        guard let id = account?.accountId else { return false }
+        return textSync?.enabled(for: id) == true
+    }
+
+    func setAutomaticSync(_ enabled: Bool, for accountID: String) {
+        guard account?.accountId == accountID else { return }
+        textSync?.set(enabled, for: accountID)
+        restartAutomaticSync()
+    }
+
+    private func restartAutomaticSync() {
+        syncTask?.cancel()
+        syncTask = nil
+        guard let id = account?.accountId, automaticSyncEnabled else { return }
+        // A sleeping task belongs to the account that started it. Never let a
+        // resumed task use a newly signed-in account as its upload destination.
+        syncTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(120)) } catch { return }
+                guard let self, self.account?.accountId == id, self.automaticSyncEnabled else { return }
+                await self.sync(for: id, automatic: true)
+            }
+        }
+    }
+
+    func bindRecordingActivity() {
+        RecordingActivityActions.setPaused = { [weak self] id, paused in
+            // An action can arrive after this take was saved. Match its ID and
+            // apply the requested state, including on repeated button taps.
+            guard let self, self.capture?.id == id else { return }
+            self.setCapturePaused(paused)
+        }
+        RecordingActivityActions.stop = { [weak self] id in
+            guard let self, self.capture?.id == id else { return }
+            self.stopCapture()
+        }
+        // The app may have been killed while the system still held its card.
+        // Library.init already recovered the partial audio from disk.
+        let previous = Activity<RecordingActivity>.activities
+        Task {
+            for activity in previous { await activity.end(nil, dismissalPolicy: .immediate) }
+        }
+    }
+
+    func startCapture(dictation: Bool = false) async {
+        guard capture == nil, !captureStarting else { return }
+        captureStarting = true
+        defer { captureStarting = false }
+        let sourceAccountID = account?.accountId
+        let allowed = await AVAudioApplication.requestRecordPermission()
+        guard allowed else {
+            error = "Разрешите микрофон для Audio2TXT в настройках iPhone."
+            return
+        }
+        closePlayer()
+        let id = UUID()
+        let now = Date()
+        let folder = audioFolder(id)
+        do {
+            try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+            let entry = Recording(id: id, title: dictation ? "Диктовка" : "Запись на iPhone · \(now.formatted(date: .abbreviated, time: .shortened))",
+                                  created: now, duration: 0, audioFile: "voice.m4a", automaticSyncAccountID: sourceAccountID)
+            // A sidecar survives if iOS kills the process after the file opens
+            // and before the library index can be updated.
+            try JSONEncoder().encode(entry).write(to: folder.appending(path: "capture.json"), options: .atomic)
+            let audio = AVAudioSession.sharedInstance()
+            try audio.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP])
+            try audio.setActive(true)
+            let recorder = try AVAudioRecorder(url: folder.appending(path: "voice.m4a"), settings: [
+                AVFormatIDKey: Int(kAudioFormatMPEG4AAC), AVSampleRateKey: 48_000,
+                AVNumberOfChannelsKey: 1, AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
+            ])
+            recorder.delegate = self
+            recorder.isMeteringEnabled = true
+            guard recorder.record() else { throw AppError.message("Не удалось начать запись.") }
+            self.recorder = recorder
+            capture = Capture(id: id, date: now, editingText: dictation)
+            if ActivityAuthorizationInfo().areActivitiesEnabled {
+                recordingActivity = try? Activity.request(
+                    attributes: RecordingActivity(recordingID: id),
+                    content: ActivityContent(state: .init(startedAt: .now, pausedSeconds: nil), staleDate: nil),
+                    pushType: nil)
+            }
+            captureTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    guard let self, let recorder = self.recorder, self.capture != nil else { return }
+                    if self.capture?.paused == false {
+                        recorder.updateMeters()
+                        self.capture?.elapsed = recorder.currentTime
+                        self.capture?.level = max(0, min(1, (Double(recorder.averagePower(forChannel: 0)) + 55) / 55))
+                    }
+                    try? await Task.sleep(for: .milliseconds(90))
+                }
+            }
+        } catch {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            self.error = error.localizedDescription
+        }
+    }
+
+    func pauseOrResume() {
+        guard let capture else { return }
+        setCapturePaused(!capture.paused)
+    }
+
+    private func setCapturePaused(_ paused: Bool) {
+        guard let recorder, let capture, capture.paused != paused else { return }
+        if paused {
+            let elapsed = recorder.currentTime
+            recorder.pause()
+            self.capture?.elapsed = elapsed
+            self.capture?.level = 0
+        } else {
+            guard recorder.record() else {
+                stopCapture()
+                error = "Продолжить запись не удалось. Записанная часть сохранена."
+                return
+            }
+        }
+        self.capture?.paused = paused
+        let elapsed = self.capture?.elapsed ?? 0
+        let state = RecordingActivity.ContentState(
+            startedAt: .now.addingTimeInterval(-elapsed), pausedSeconds: paused ? Int(elapsed) : nil)
+        if let activity = recordingActivity {
+            let previous = activityUpdate
+            // Preserve tap order even if ActivityKit suspends an update.
+            activityUpdate = Task {
+                await previous?.value
+                await activity.update(.init(state: state, staleDate: nil))
+            }
+        }
+    }
+
+    func stopCapture() {
+        guard let capture, let recorder else { return }
+        let pendingURL = audioFolder(capture.id).appending(path: "capture.json")
+        let path = recorder.url
+        recorder.stop()
+        captureTask?.cancel()
+        self.recorder = nil
+        self.capture = nil
+        if let activity = recordingActivity {
+            recordingActivity = nil
+            let previous = activityUpdate
+            activityUpdate = Task {
+                await previous?.value
+                await activity.end(nil, dismissalPolicy: .immediate)
+            }
+        }
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        do {
+            var entry = try JSONDecoder().decode(Recording.self, from: Data(contentsOf: pendingURL))
+            entry.duration = try AVAudioPlayer(contentsOf: path).duration
+            guard entry.duration > 0 else { throw AppError.message("Запись не содержит звука.") }
+            try save { $0.append(entry) }
+            try? manager.removeItem(at: pendingURL)
+            if capture.editingText { Task { await transcribe(entry, speakers: false, dictionaryOnly: true) } }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    nonisolated func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: (any Error)?) {
+        let message = error?.localizedDescription ?? "Не удалось записать звук."
+        Task { @MainActor [weak self] in self?.stopCapture(); self?.error = message }
+    }
+
+    private func recoverCaptures() {
+        guard let folders = try? manager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return }
+        for folder in folders {
+            let sidecar = folder.appending(path: "capture.json")
+            guard let data = try? Data(contentsOf: sidecar), var item = try? JSONDecoder().decode(Recording.self, from: data),
+                  let audio = audioURL(item), let player = try? AVAudioPlayer(contentsOf: audio), player.duration > 0 else { continue }
+            do {
+                if self.item(item.id) == nil {
+                    item.duration = player.duration
+                    try save { $0.append(item) }
+                }
+                try? manager.removeItem(at: sidecar)
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    @discardableResult
+    func importAudio(_ source: URL, title: String? = nil, id: UUID = UUID()) async -> Bool {
+        if item(id) != nil { return true }
+        let sourceAccountID = account?.accountId
+        let granted = source.startAccessingSecurityScopedResource()
+        defer { if granted { source.stopAccessingSecurityScopedResource() } }
+        let folder = audioFolder(id)
+        do {
+            let asset = AVURLAsset(url: source)
+            let duration = try await asset.load(.duration).seconds
+            guard duration.isFinite, duration > 0, try await !asset.loadTracks(withMediaType: .audio).isEmpty else {
+                throw AppError.message("Файл не содержит доступной аудиодорожки.")
+            }
+            // Foreground callbacks can overlap during external import. Once the
+            // metadata read returns, finish the disk write in one main-actor turn.
+            if item(id) != nil { return true }
+            let ext = source.pathExtension.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
+            let name = "source." + (ext.isEmpty ? "m4a" : ext)
+            try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+            let destination = folder.appending(path: name)
+            if manager.fileExists(atPath: destination.path) { try manager.removeItem(at: destination) }
+            try manager.copyItem(at: source, to: destination)
+            let item = Recording(id: id, title: title ?? source.deletingPathExtension().lastPathComponent,
+                                 created: .now, duration: duration, audioFile: name, automaticSyncAccountID: sourceAccountID)
+            try save { $0.append(item) }
+            return true
+        } catch {
+            if item(id) == nil { try? manager.removeItem(at: folder) }
+            self.error = error.localizedDescription
+            return false
+        }
+    }
+
+    func openShareInbox() async {
+        guard let group = manager.containerURL(forSecurityApplicationGroupIdentifier: "group.ru.audio2txt.ios") else { return }
+        let inbox = group.appending(path: "Incoming", directoryHint: .isDirectory)
+        let packages = (try? manager.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil)) ?? []
+        for package in packages where !package.lastPathComponent.hasPrefix(".") {
+            guard let id = UUID(uuidString: package.lastPathComponent),
+                  let file = (try? manager.contentsOfDirectory(at: package, includingPropertiesForKeys: nil))?.first else { continue }
+            // Keep the extension's UUID in the local index so a relaunch
+            // after saving and before purging the inbox cannot duplicate a recording.
+            if await importAudio(file, id: id) { try? manager.removeItem(at: package) }
+        }
+    }
+
+    func play(_ item: Recording, from seconds: Double? = nil) {
+        guard capture == nil else { return }
+        do {
+            if loadedAudio != item.id {
+                closePlayer()
+                guard let url = audioURL(item) else { return }
+                try AVAudioSession.sharedInstance().setCategory(.playback)
+                player = try AVAudioPlayer(contentsOf: url)
+                player?.prepareToPlay()
+                player?.delegate = self
+                loadedAudio = item.id
+            }
+            guard let player else { return }
+            if let seconds { player.currentTime = min(player.duration, max(0, seconds)) }
+            else if player.isPlaying {
+                player.pause()
+                playing = nil
+                return
+            }
+            guard player.play() else { throw AppError.message("Не удалось воспроизвести запись.") }
+            playing = item.id
+            playerTask?.cancel()
+            playerTask = Task { [weak self] in
+                while !Task.isCancelled, let self, self.playing == item.id {
+                    self.playbackClock = self.player?.currentTime ?? 0
+                    try? await Task.sleep(for: .milliseconds(150))
+                }
+            }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    var playbackID: UUID? { loadedAudio }
+    func seek(_ seconds: Double) {
+        player?.currentTime = seconds
+        playbackClock = seconds
+    }
+    func closePlayer() {
+        playerTask?.cancel()
+        player?.stop()
+        player = nil
+        loadedAudio = nil
+        playing = nil
+        playbackClock = 0
+    }
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor [weak self] in self?.playing = nil; self?.playbackClock = 0 }
+    }
+
+    func refreshModels() {
+        modelsReady = models.hasRecognition
+        speakerModelReady = models.hasSpeakers
+    }
+
+    func downloadModels(includeSpeakers: Bool = true) async {
+        guard modelActivity == nil else { return }
+        modelActivity = "Подготовка моделей"
+        defer { modelActivity = nil; refreshModels() }
+        do {
+            try await models.download(includeSpeakers: includeSpeakers) { @MainActor [weak self] status in self?.modelActivity = status }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func transcribe(_ item: Recording, speakers: Bool, dictionaryOnly: Bool = false) async {
+        guard running[item.id] == nil, let file = audioURL(item) else { return }
+        guard models.hasRecognition, !speakers || models.hasSpeakers else {
+            error = "Сначала скачайте локальные модели в настройках Audio2TXT."
+            return
+        }
+        running[item.id] = "Подготовка аудио"
+        defer { running[item.id] = nil }
+        if #available(iOS 26, *), !dictionaryOnly {
+            await BackgroundTranscription.shared.run { task in
+                await self.saveLocalTranscript(item, file: file, speakers: speakers, dictionaryOnly: false) { status, percent in
+                    task?.updateTitle("Расшифровка Audio2TXT", subtitle: status)
+                    task?.progress.completedUnitCount = Int64(percent)
+                }
+            }
+        } else {
+            _ = await saveLocalTranscript(item, file: file, speakers: speakers, dictionaryOnly: dictionaryOnly) { _, _ in }
+        }
+    }
+
+    private func saveLocalTranscript(_ item: Recording, file: URL, speakers: Bool, dictionaryOnly: Bool,
+                                     report: @escaping @MainActor (String, Int) -> Void) async -> Bool {
+        do {
+            var displayedPercent = 0
+            var displayedStatus = ""
+            let result = try await LocalEngine.transcribe(file, models: models, speakers: speakers,
+                                                          dictation: dictionaryOnly) { status, percent in
+                // A worker can emit a final model-loading event without a
+                // fraction. Never move a job or the system indicator backwards.
+                let percent = max(percent, displayedPercent)
+                guard percent != displayedPercent || status != displayedStatus else { return }
+                displayedPercent = percent
+                displayedStatus = status
+                self.running[item.id] = "\(status) \(percent)%"
+                report(status, percent)
+            }
+            try Task.checkCancellation()
+            // Без речи оставляем исходное аудио в библиотеке. Пустой текст
+            // не должен открывать лист копирования или запускать отсчёт
+            // срока хранения аудио после успешной расшифровки.
+            if dictionaryOnly && result.cues.isEmpty {
+                notice = "Речь не распознана. Попробуйте продиктовать ещё раз."
+                return false
+            }
+            try change(item.id) {
+                $0.localText = result
+                $0.textSavedAt = .now
+            }
+            if dictionaryOnly { dictation = result.cues.map(\.text).joined(separator: " ") }
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            self.error = error.localizedDescription
+            return false
+        }
+    }
+
+    // Системный лист берёт куки только с разрешения iOS. Пароль остаётся
+    // на сайте, а приложение получает один код и проверяет его вместе с PKCE.
+    // Держим сессию до callback, чтобы при закрытии настроек вход не оборвался.
+    private var loginSession: ASWebAuthenticationSession?
+    func signIn() {
+        report {
+            let url = try cloud.beginSignIn()
+            let session = ASWebAuthenticationSession(url: url, callbackURLScheme: "ru.audio2txt.ios") { [weak self] url, error in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.loginSession = nil
+                    if let url {
+                        await self.handleCallback(url)
+                    } else {
+                        self.cloud.cancelSignIn()
+                        if let error, (error as? ASWebAuthenticationSessionError)?.code != .canceledLogin {
+                            self.error = error.localizedDescription
+                        }
+                    }
+                }
+            }
+            session.presentationContextProvider = self
+            loginSession = session
+            if !session.start() {
+                loginSession = nil
+                cloud.cancelSignIn()
+                throw AppError.message("Не удалось открыть окно входа в Audio2TXT.")
+            }
+        }
+    }
+    func handleCallback(_ url: URL) async {
+        do {
+            if let result = try await cloud.finishSignIn(url) {
+                account = result
+                confirmation = nil
+                restartAutomaticSync()
+            }
+        } catch { self.error = error.localizedDescription }
+    }
+    private static let cleanupKey = "deletedCabinetsPendingCleanup"
+
+    private func finishDeletion(_ id: String) throws {
+        textSync?.set(false, for: id)
+        // The user may already be signed in to a different account by the
+        // time the server replies. Never erase that session or its key.
+        if account?.accountId == id {
+            account = nil
+            confirmation = nil
+            restartAutomaticSync()
+            try cloud.forget()
+        }
+        try save { Recording.clearCabinet(id, from: &$0) }
+        let ids = UserDefaults.standard.stringArray(forKey: Self.cleanupKey) ?? []
+        UserDefaults.standard.set(ids.filter { $0 != id }, forKey: Self.cleanupKey)
+    }
+
+    func deleteAccount(for expected: String, password: String) async throws -> String {
+        guard let target = account, target.accountId == expected else {
+            throw AppError.message("Аккаунт изменился. Откройте настройки заново.")
+        }
+        let pending = try await cloud.deleteAccount(target, password: password)
+        let ids = UserDefaults.standard.stringArray(forKey: Self.cleanupKey) ?? []
+        UserDefaults.standard.set(ids + [expected], forKey: Self.cleanupKey)
+        do { try finishDeletion(expected) }
+        catch {
+            return "Аккаунт удалён. Для очистки кэша освободите место и перезапустите приложение."
+        }
+        return pending ? "Аккаунт удалён. Сервер завершает удаление файлов." : "Аккаунт удалён."
+    }
+
+    func signOut() async {
+        guard let previous = account else { return }
+        // Stop local transfers before awaiting the server. A slow revoke must
+        // neither keep the old timer alive nor clear a subsequent sign-in.
+        do { try cloud.forget() }
+        catch { self.error = error.localizedDescription; return }
+        account = nil
+        confirmation = nil
+        restartAutomaticSync()
+        try? await cloud.revoke(previous)
+    }
+
+    func sendText(_ item: Recording, for accountID: String) async {
+        guard !Task.isCancelled, let account, account.accountId == accountID,
+              let item = self.item(item.id), item.deletedAt == nil,
+              let text = item.localText, running[item.id] == nil else { return }
+        running[item.id] = "Сохранение в кабинете"
+        defer { running[item.id] = nil }
+        do {
+            let saved = try await cloud.saveText(id: item.id, title: item.title,
+                                                 duration: Int((item.duration * 1000).rounded()), document: text, account: account)
+            guard !Task.isCancelled, self.account?.accountId == accountID else { return }
+            let result = try await cloud.document(saved.id, account: account)
+            try accept(result, account: account, match: item.id)
+        } catch {
+            if !Task.isCancelled, self.account?.accountId == accountID { self.error = error.localizedDescription }
+        }
+    }
+
+    func sync(for accountID: String, automatic: Bool = false) async {
+        guard let account, account.accountId == accountID, syncState == nil else { return }
+        syncState = "Синхронизация"
+        defer { syncState = nil }
+        for item in visible where item.localText != nil && item.cabinet[accountID] == nil &&
+            !item.suppressedCabinet.contains(accountID) {
+            guard !Task.isCancelled, self.account?.accountId == accountID else { return }
+            if automatic && !automaticSyncEnabled { return }
+            guard item.includedInSync(for: accountID, automatic: automatic) else { continue }
+            await sendText(item, for: accountID)
+        }
+        do {
+            var cursor: String?
+            while true {
+                guard !Task.isCancelled, self.account?.accountId == accountID else { return }
+                let entries = try await cloud.entries(account: account, after: cursor)
+                guard !entries.isEmpty else { break }
+                for entry in entries {
+                    guard !Task.isCancelled, self.account?.accountId == accountID else { return }
+                    let matched = items.first { $0.cabinet[account.accountId]?.id == entry.id || $0.id == entry.localId }
+                    if matched?.deletedAt != nil || matched?.cabinet[account.accountId]?.version == entry.version { continue }
+                    let result = try await cloud.document(entry.id, account: account)
+                    try accept(result, account: account, match: matched?.id)
+                }
+                let next = entries.last?.id
+                guard next != cursor else { break }
+                cursor = next
+            }
+            if !automatic, self.account?.accountId == accountID { notice = "Синхронизация завершена." }
+        } catch {
+            if !automatic, self.account?.accountId == accountID { self.error = error.localizedDescription }
+        }
+    }
+
+    private func accept(_ result: CloudDocument, account: CloudAccount, match: UUID?) throws {
+        guard self.account?.accountId == account.accountId else { return }
+        let copy = Recording.CabinetCopy(id: result.entry.id, version: result.entry.version,
+                                        audio: result.entry.audio, text: result.document)
+        if let id = match {
+            try change(id) {
+                $0.cabinet[account.accountId] = copy
+                if $0.textSavedAt == nil, !result.document.cues.isEmpty { $0.textSavedAt = .now }
+                $0.suppressedCabinet.remove(account.accountId)
+            }
+        } else {
+            var row = Recording(id: result.entry.localId ?? UUID(), title: result.entry.title,
+                                created: Date(timeIntervalSince1970: result.entry.created),
+                                duration: Double(result.entry.duration) / 1000, automaticSyncAccountID: account.accountId)
+            row.cabinet[account.accountId] = copy
+            try save { $0.append(row) }
+        }
+    }
+
+    func downloadAudio(_ item: Recording) async {
+        guard let account, let copy = item.cabinet[account.accountId], copy.audio else { return }
+        do {
+            let temp = try await cloud.download(copy.id, account: account)
+            defer { try? manager.removeItem(at: temp) }
+            guard self.account?.accessToken == account.accessToken else { return }
+            let folder = audioFolder(item.id)
+            let file = "cabinet-\(UUID().uuidString).mp3"
+            try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+            try manager.moveItem(at: temp, to: folder.appending(path: file))
+            try change(item.id) { $0.audioFile = file }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    @discardableResult
+    func removeFromCabinet(_ item: Recording, alsoPhone: Bool) async -> Bool {
+        guard let account, let copy = item.cabinet[account.accountId] else { return false }
+        do {
+            try await cloud.remove(copy.id, account: account)
+            guard self.account?.accessToken == account.accessToken else { return false }
+            try change(item.id) {
+                $0.cabinet.removeValue(forKey: account.accountId)
+                $0.suppressedCabinet.insert(account.accountId)
+                if alsoPhone { $0.deletedAt = .now }
+            }
+            if alsoPhone, loadedAudio == item.id { closePlayer() }
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            return false
+        }
+    }
+
+    // Only the explicit upload button supplies uploadWithSpeakers. Checking a
+    // job or confirming a quote cannot silently upload a second file if the
+    // stored job vanishes, or if the account changed while the alert was open.
+    func cloudTranscribe(_ item: Recording, for accountID: String,
+                         uploadWithSpeakers: Bool? = nil, confirmed: Quote? = nil) async {
+        guard let account, account.accountId == accountID, running[item.id] == nil,
+              let item = self.item(item.id), item.deletedAt == nil else { return }
+        running[item.id] = "Проверка задания"
+        defer { running[item.id] = nil }
+        do {
+            let id: String
+            if let existing = item.jobs[accountID] { id = existing }
+            else {
+                guard let speakers = uploadWithSpeakers, let file = audioURL(item) else { return }
+                id = try await cloud.upload(file, title: item.title, distinguishSpeakers: speakers, account: account) { [weak self] progress in
+                    self?.running[item.id] = "Отправка \(Int(progress * 100))%"
+                }
+                guard self.account?.accessToken == account.accessToken else { return }
+                try change(item.id) { $0.jobs[account.accountId] = id }
+            }
+            if let confirmed, confirmed.accountID == account.accountId, confirmed.job == id {
+                try await cloud.start(id, account: account)
+            }
+            // Save the job before the first status request. A reconnect
+            // continues polling the same job and preserves its quote.
+            for _ in 0..<90 {
+                guard self.account?.accountId == account.accountId else { return }
+                let job = try await cloud.job(id, account: account)
+                guard self.account?.accountId == accountID else { return }
+                switch job.state {
+                case "done":
+                    let result = try await cloud.document(id, account: account)
+                    try accept(result, account: account, match: item.id)
+                    try change(item.id) { $0.jobs.removeValue(forKey: account.accountId) }
+                    return
+                case "priced":
+                    confirmation = Quote(id: item.id, accountID: account.accountId, job: id, price: job.priceKopecks ?? 0)
+                    return
+                case "failed", "cancelled":
+                    try change(item.id) { $0.jobs.removeValue(forKey: account.accountId) }
+                    throw AppError.message(job.message)
+                default:
+                    running[item.id] = job.message
+                    try await Task.sleep(for: .seconds(4))
+                }
+            }
+            notice = "Сервер ещё обрабатывает запись. Статус можно проверить в карточке."
+        } catch {
+            if let failure = error as? HTTPFailure, failure.status == 404,
+               confirmed == nil, item.jobs[account.accountId] != nil {
+                // A stale local job is cleared after the server disowns it.
+                // A confirmation failure never causes a second upload.
+                report { try change(item.id) { $0.jobs.removeValue(forKey: account.accountId) } }
+            }
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+extension Library: ASWebAuthenticationPresentationContextProviding {
+    // Кнопка входа расположена и в настройках, и в карточке записи. Используем
+    // текущее окно приложения, в том числе когда настройки показаны модально.
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first(where: { $0.activationState == .foregroundActive })?.keyWindow ?? ASPresentationAnchor()
+    }
+}

@@ -1,0 +1,255 @@
+package ru.audio2txt.android
+
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.UUID
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** All time values used by the transcript are integer milliseconds. No
+ * rounding to seconds, resorting overlaps or guessing unnamed speakers. */
+data class Cue(val start: Long, val end: Long, val speaker: String?, val text: String) {
+    fun json() = obj("start" to start, "end" to end, "speaker" to speaker, "text" to text)
+}
+
+fun obj(vararg values: Pair<String, Any?>) = JSONObject().apply {
+    for ((key, value) in values) put(key, value ?: JSONObject.NULL)
+}
+fun JSONObject.stringOrNull(key: String) = if (isNull(key)) null else getString(key)
+fun JSONObject.longOrNull(key: String) = if (isNull(key)) null else getLong(key)
+private fun <T> JSONObject.mapValues(read: (JSONObject, String) -> T): Map<String,T> =
+    keys().asSequence().associateWith { key -> read(this, key) }
+private fun <T> JSONArray.list(read: (Int) -> T): List<T> = List(length(), read)
+
+data class Transcript(val speakers: Map<String, String>, val cues: List<Cue>) {
+    fun json() = obj("speakers" to JSONObject(speakers), "cues" to JSONArray(cues.map { it.json() }))
+    companion object {
+        fun read(value: JSONObject): Transcript {
+            val names = value.optJSONObject("speakers")?.mapValues { o, k -> o.getString(k) }.orEmpty()
+            val rows = value.getJSONArray("cues")
+            return Transcript(names, rows.list { i ->
+                val row = rows.getJSONObject(i)
+                Cue(row.getLong("start"), row.getLong("end"), row.stringOrNull("speaker"), row.getString("text"))
+            })
+        }
+    }
+}
+
+data class CabinetCopy(val id: String, val version: Long, val audio: Boolean, val text: Transcript) {
+    fun json() = obj("id" to id, "version" to version, "audio" to audio, "text" to text.json())
+    companion object {
+        fun read(value: JSONObject) = CabinetCopy(value.getString("id"), value.getLong("version"),
+            value.getBoolean("audio"), Transcript.read(value.getJSONObject("text")))
+    }
+}
+
+data class Recording(
+    val title: String,
+    val id: String = UUID.randomUUID().toString(),
+    val created: Long = System.currentTimeMillis(),
+    val duration: Long = 0,
+    val file: String? = null,
+    val local: Transcript? = null,
+    val saved: Long? = null,
+    val deleted: Long? = null,
+    // A row discovered in a remote library belongs to just that account.
+    // User-made files remain visible after logout, but their cloud copies
+    // and pending server jobs are selected strictly by the signed-in user.
+    val owner: String? = null,
+    val cabinet: Map<String,CabinetCopy> = emptyMap(),
+    val jobs: Map<String,String> = emptyMap(),
+    val suppressed: Set<String> = emptySet()
+) {
+    fun visible(account: String?) = owner == null || owner == account
+    fun cloud(account: String?) = account?.let { cabinet[it] }
+    fun text(account: String?, preferCloud: Boolean = false): Transcript? {
+        val remote = cloud(account)?.text
+        return if (preferCloud) remote ?: local else local ?: remote
+    }
+
+    /** This projection is also the boundary for the UI. Never send another
+     * account's documents, job identifiers or cached text to the renderer. */
+    fun view(account: String?, detail: Boolean): JSONObject {
+        val remote = cloud(account)
+        val result = obj("id" to id, "title" to title, "created" to created, "duration" to duration,
+            "audio" to (file != null), "text" to (text(account) != null), "deleted" to deleted,
+            "cloud" to (remote != null), "hasLocal" to (local != null),
+            "cloudAudio" to (remote?.audio == true), "job" to (account != null && account in jobs))
+        if (detail) {
+            result.put("document", text(account)?.json())
+            if (remote != null && local != null && remote.text != local) result.put("alternative", remote.text.json())
+        }
+        return result
+    }
+
+    fun json() = obj("id" to id, "title" to title, "created" to created, "duration" to duration,
+        "file" to file, "local" to local?.json(), "saved" to saved, "deleted" to deleted,
+        "owner" to owner, "cabinet" to JSONObject(cabinet.mapValues { it.value.json() }),
+        "jobs" to JSONObject(jobs), "suppressed" to JSONArray(suppressed))
+
+    companion object {
+        fun read(o: JSONObject): Recording {
+            val skipped = o.optJSONArray("suppressed") ?: JSONArray()
+            return Recording(o.getString("title"), o.getString("id"), o.getLong("created"),
+                o.getLong("duration"), o.stringOrNull("file"), o.optJSONObject("local")?.let(Transcript::read),
+                o.longOrNull("saved"), o.longOrNull("deleted"), o.stringOrNull("owner"),
+                o.optJSONObject("cabinet")?.mapValues { v,k -> CabinetCopy.read(v.getJSONObject(k)) }.orEmpty(),
+                o.optJSONObject("jobs")?.mapValues { v,k -> v.getString(k) }.orEmpty(),
+                skipped.list { skipped.getString(it) }.toSet())
+        }
+    }
+}
+
+/** Publish a file only after all of its bytes are durable. Temporary and
+ * final paths share a directory, so rename is atomic on Android storage. */
+fun File.replaceWith(temp: File) {
+    if (!temp.renameTo(this)) throw IOException("Не удалось сохранить файл. Проверьте свободное место.")
+}
+
+fun File.atomicBytes(bytes: ByteArray) {
+    parentFile?.mkdirs()
+    val staged = File(parentFile, "$name.new")
+    FileOutputStream(staged).use { out -> out.write(bytes); out.fd.sync() }
+    replaceWith(staged)
+}
+
+/** A recoverable stream is preferable to a container which only writes its
+ * index at stop. The same 16 kHz mono stream can feed GigaAM and playback.
+ * Recovery derives length from disk, even after process death mid-buffer. */
+object Wave {
+    const val RATE = 16000
+    const val HEADER = 44
+    fun finalize(file: File): Long {
+        val length = (file.length() - HEADER) / 2 * 2
+        if (length <= 0) return 0
+        val header = ByteBuffer.allocate(HEADER).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray()); putInt((36 + length).toInt()); put("WAVEfmt ".toByteArray())
+            putInt(16); putShort(1); putShort(1); putInt(RATE); putInt(RATE * 2)
+            putShort(2); putShort(16); put("data".toByteArray()); putInt(length.toInt())
+        }
+        RandomAccessFile(file, "rw").use { out ->
+            out.setLength(HEADER + length)
+            out.write(header.array())
+            out.fd.sync()
+        }
+        return length * 1000 / (RATE * 2)
+    }
+}
+
+/** Transactions are serialized on the IO dispatcher. Each receives the
+ * latest state, so a sync reply cannot roll back a concurrent rename. UI
+ * reads immutable snapshots. A write failure keeps the old list visible. */
+class Library(private val root: File) {
+    private val index = File(root, "library.json")
+    @Volatile var items: List<Recording> = emptyList()
+        private set
+    private var loaded = false
+    private var purges: List<String> = emptyList()
+    fun folder(id: String) = File(root,id)
+    fun audio(row: Recording) = row.file?.let { File(folder(row.id), it) }
+    fun get(id: String) = items.firstOrNull { it.id == id }
+    fun require(id: String) = get(id) ?: error("Запись больше недоступна.")
+
+    @Synchronized fun load() {
+        if (loaded) return
+        root.mkdirs()
+        if (index.isFile) {
+            val state = JSONObject(index.readText())
+            val rows = state.getJSONArray("items")
+            items = rows.list { Recording.read(rows.getJSONObject(it)) }
+            val pending = state.optJSONArray("purges") ?: JSONArray()
+            purges = pending.list { pending.getString(it) }
+        }
+        loaded = true
+        finishPurges()
+        // The sidecar is removed last. A kill between index commit and that
+        // removal must not create another copy of a completed recording.
+        root.listFiles()?.filter { it.isDirectory }?.forEach { dir ->
+            val pending = File(dir,"capture.json")
+            if (!pending.exists()) return@forEach
+            val row = Recording.read(JSONObject(pending.readText()))
+            if (get(row.id) != null) pending.delete()
+            else {
+                val duration = finishCapture(row)
+                if (duration == 0L) dir.deleteRecursively()
+            }
+        }
+    }
+
+    private fun commit(rows: List<Recording>, queue: List<String> = purges) {
+        check(loaded) { "Не удалось открыть библиотеку. Данные не перезаписаны." }
+        val state = obj("items" to JSONArray(rows.map { it.json() }), "purges" to JSONArray(queue))
+        index.atomicBytes(state.toString().toByteArray())
+        items = rows
+        purges = queue
+    }
+
+    @Synchronized fun add(row: Recording) = commit(listOf(row) + items)
+    @Synchronized fun change(id: String, edit: (Recording) -> Recording): Recording {
+        val updated = edit(require(id))
+        commit(items.map { if (it.id == id) updated else it })
+        return updated
+    }
+
+    fun beginCapture(row: Recording): File {
+        val sidecar = File(folder(row.id), "capture.json")
+        sidecar.atomicBytes(row.json().toString().toByteArray())
+        return checkNotNull(audio(row))
+    }
+
+    @Synchronized fun finishCapture(row: Recording): Long {
+        val file = checkNotNull(audio(row))
+        val ms = Wave.finalize(file)
+        if (ms > 0) add(row.copy(duration=ms))
+        File(folder(row.id), "capture.json").delete()
+        return ms
+    }
+
+    @Synchronized fun erase(id: String) {
+        val row = require(id)
+        check(row.deleted != null) { "Сначала переместите запись в «Недавно удалённые»." }
+        commit(items - row, purges + id)
+        finishPurges()
+    }
+
+    @Synchronized fun maintenance(days: Int, busy: Set<String>, now: Long = System.currentTimeMillis()) {
+        val retiring = mutableListOf<String>()
+        val keep = items.mapNotNull { row ->
+            when {
+                row.id in busy -> row
+                row.deleted != null -> if (now - row.deleted >= 7 * DAY) {
+                    retiring += row.id
+                    null
+                } else row
+                // A failed job or an unsaved transcript must never cost the
+                // user their only original. No clock starts at capture time.
+                days > 0 && row.file != null && !row.file.startsWith("cabinet-") && row.saved != null && row.jobs.isEmpty() &&
+                    (row.local != null || row.cabinet.isNotEmpty()) && now - row.saved >= days * DAY -> {
+                    retiring += row.id + "/" + row.file
+                    row.copy(file=null)
+                }
+                else -> row
+            }
+        }
+        if (retiring.isNotEmpty()) commit(keep, purges + retiring)
+        finishPurges()
+    }
+
+    private fun finishPurges() {
+        // Queue before unlinking: if storage fails or the process dies after
+        // an index write, a later launch finishes just the app-owned copies.
+        if (purges.isEmpty()) return
+        val pending = purges.filter { name ->
+            val old = File(root,name)
+            old.exists() && !old.deleteRecursively()
+        }
+        if (pending.size != purges.size) commit(items,pending)
+        if (pending.isNotEmpty()) throw IOException("Не удалось удалить локальный файл. Повторим при следующем запуске.")
+    }
+
+    companion object { const val DAY = 86400000L }
+}

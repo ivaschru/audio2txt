@@ -1,0 +1,46 @@
+apply plugin: 'com.android.application'
+apply plugin: 'org.jetbrains.kotlin.android'
+
+android {
+    namespace 'ru.audio2txt.android'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'ru.audio2txt.android'
+        minSdk 26
+        targetSdk 36
+        versionCode 2
+        versionName '0.1.1'
+        testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+    }
+
+    // Only the engine's verified, redistributable runtime goes into assets.
+    // The ~389 MB user download stays under noBackupFilesDir at run time.
+    sourceSets.main.assets.srcDir layout.buildDirectory.dir('generated/portable')
+    // AssetManager.open reads compressed entries as streams. Store the WASM
+    // and the bundled VAD model compressed to keep the pilot APK small.
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+}
+
+def prepareEngine = tasks.register('prepareEngine', Exec) {
+    workingDir rootDir
+    commandLine 'python3', 'scripts/prepare_engine.py'
+    inputs.files rootProject.file('scripts/prepare_engine.py'), rootProject.file('scripts/engine.sha256')
+    outputs.dir layout.buildDirectory.dir('generated/portable')
+}
+tasks.named('preBuild').configure { dependsOn prepareEngine }
+
+dependencies {
+    implementation 'androidx.core:core:1.13.1'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
+    // Test the production HTTP client on loopback without JDK-specific modules.
+    testImplementation 'com.squareup.okhttp3:mockwebserver:4.12.0'
+    androidTestImplementation 'androidx.test:runner:1.6.2'
+    androidTestImplementation 'androidx.test.ext:junit:1.2.1'
+}

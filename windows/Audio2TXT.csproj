@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <AssemblyName>Audio2TXT</AssemblyName>
+    <RootNamespace>Audio2TXT</RootNamespace>
+    <Version>1.2.1</Version>
+    <ApplicationIcon Condition="Exists('Resources/Audio2TXT.ico')">Resources/Audio2TXT.ico</ApplicationIcon>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
+    <PackageReference Include="NAudio" Version="2.2.1" />
+    <PackageReference Include="PDFsharp-WPF" Version="6.2.4" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.0" />
+    <Compile Remove="Tests/**/*.cs" />
+    <None Remove="Tests/**/*" />
+    <None Update="Resources/**/*" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Sherpa bundles the matching ONNX Runtime. Use the managed bindings
+         and just this RID's binaries, avoiding two different ONNX runtimes. -->
+    <PackageDownload Include="org.k2fsa.sherpa.onnx" Version="[1.12.40]" />
+    <Reference Include="sherpa-onnx">
+      <HintPath>$(NuGetPackageRoot)org.k2fsa.sherpa.onnx/1.12.40/lib/net10.0/sherpa-onnx.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <PackageReference Include="org.k2fsa.sherpa.onnx.runtime.win-x64" Version="1.12.40" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime.Managed" Version="1.24.4" />
+
+  </ItemGroup>
+</Project>
