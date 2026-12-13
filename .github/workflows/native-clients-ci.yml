@@ -1,0 +1,102 @@
+name: Native client CI
+
+on:
+  pull_request:
+    paths:
+      - ios/**
+      - android/**
+      - windows/**
+      - shared/transcription/**
+      - .github/workflows/native-clients-ci.yml
+  push:
+    branches: [main]
+    paths:
+      - ios/**
+      - android/**
+      - windows/**
+      - shared/transcription/**
+      - .github/workflows/native-clients-ci.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-clients-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ios:
+    name: iPhone
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          # Bootstrap reads the shared inputs from a pinned Git revision.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare the shared engine
+        run: ./ios/Scripts/bootstrap.sh
+      - name: Build for the iOS simulator
+        run: |
+          xcodebuild -quiet -project ios/Audio2TXT.xcodeproj -scheme Audio2TXT \
+            -configuration Debug -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/ios" ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
+      - name: Build for an ARM64 iPhone
+        run: |
+          xcodebuild -quiet -project ios/Audio2TXT.xcodeproj -scheme Audio2TXT \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/ios" ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
+
+  android:
+    name: Android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build the APK and run JVM tests
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          ./gradlew --no-daemon testDebugUnitTest assembleDebug
+      - name: Verify the recording and export UI
+        run: |
+          npm install --prefix "$RUNNER_TEMP/audio2txt-ui" --no-audit --no-fund playwright-core@1.66.0
+          export NODE_PATH="$RUNNER_TEMP/audio2txt-ui/node_modules"
+          export CHROME="$(command -v google-chrome)"
+          node scripts/check-ui.cjs
+
+  windows:
+    name: Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+      - name: Run library, audio mixing, and export tests
+        run: dotnet run --project windows/Tests/Portable.csproj --configuration Release
+      - name: Build WPF and verify all export formats
+        run: |
+          dotnet restore windows/Audio2TXT.csproj --runtime win-x64 --locked-mode
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $app = Join-Path $env:RUNNER_TEMP "audio2txt-win"
+          dotnet publish windows/Audio2TXT.csproj --configuration Release --runtime win-x64 --no-restore --self-contained false --output $app
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # The GUI executable reports success in a file and exits without opening the library window.
+          $report = Join-Path $env:RUNNER_TEMP "audio2txt-windows-self-test.txt"
+          $process = Start-Process -FilePath (Join-Path $app "Audio2TXT.exe") -ArgumentList @("--self-test", "`"$report`"") -PassThru -Wait
+          if (!(Test-Path -LiteralPath $report)) { throw "Windows self-test did not produce its report." }
+          Get-Content -LiteralPath $report
+          if ($process.ExitCode -ne 0) { exit $process.ExitCode }
