@@ -1,0 +1,105 @@
+#!/bin/bash
+# Исходники клиента находятся в папке проекта. Общий движок и два описания
+# графов берём из того же коммита, что и у Mac. Локальные веса пользователя
+# и его библиотека сюда не попадают, повторная сборка не требует их наличия.
+set -euo pipefail
+project=$(cd "$(dirname "$0")/.." && pwd)
+# Из соседней папки Mac используем только кэш загрузок. Исходники движка
+# берём из закреплённого коммита, чтобы новый выпуск Mac не сломал сборку iOS.
+repo=$(cd "${1:-"$project/.."}" && pwd)
+mac="$repo/macos"
+deps="$project/.deps"
+bridge="$project/NativeInference"
+mkdir -p "$deps"
+work=$(mktemp -d "$deps/.ios-engine.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+engine="$work/PortableEngine"
+native="$work/Native"
+source="$repo"
+if [[ $# -eq 0 ]]; then
+    revision=d108eb30b4c53b55e1241037942fb04d7e16ec3d
+    source="$work/source"
+    mkdir -p "$source"
+    git -C "$repo" archive "$revision" shared/transcription/portable-engine \
+        shared/transcription/MODELS.md macos/NativeInference/graphs macos/Resources/silero-LICENSE |
+        tar -xf - -C "$source"
+fi
+mkdir -p "$native/include"
+cp "$bridge/"{Inference.h,module.modulemap} "$native/include/"
+
+# Кэш Mac – только источник архивов. Не используем ранее распакованные
+# библиотеки: там может быть лишь срез для устройства или только заголовки.
+# Фиксируем контрольные суммы и для загрузки, и для локального кэша.
+take_file() {
+    local cached="$1" url="$2" file="$3" sha="$4"
+    if [[ -f "$cached" ]]; then
+        cp "$cached" "$file"
+    else
+        curl --fail --location --silent --show-error --retry 2 "$url" -o "$file"
+    fi
+    printf '%s  %s\n' "$sha" "$file" | shasum -a 256 -c -
+}
+ditto "$source/shared/transcription/portable-engine" "$engine"
+cd "$work"
+while read -r sha name; do
+    take_file "$mac/dist/portable-engine/$name" "https://audio2txt.ru/audio/local-assets/portable-v1/$name" "$engine/$name" "$sha"
+done < "$engine/wasm.sha256"
+(cd "$engine" && shasum -a 256 -c "$project/Scripts/engine.sha256")
+# У программы свой интерфейс к WKWebView. Если сюда попадёт копия от Mac
+# или старая .deps, сообщение диктовки не дойдёт до нативного обработчика.
+cp "$project/EngineHost/"{host.js,prepare.js,index.html} "$engine/"
+for wasm in "$engine"/*/*.wasm; do
+    gzip -9 -n -c "$wasm" > "$wasm.gz"
+    gzip -dc "$wasm.gz" | cmp - "$wasm"
+    rm "$wasm"
+done
+cp "$source/macos/NativeInference/graphs/"{gigaam-weight-only,nemotron-apple}.onnx "$engine/"
+cp "$source/macos/Resources/silero-LICENSE" "$engine/"
+# Оставляем сведения об авторах, лицензиях и изменениях графов в самом
+# приложении. Общий документ ссылается на лицензию в дереве исходников Mac.
+sed -e 's/на Mac используется/на iPhone используется/g' \
+    -e 's|../../macos/Resources/silero-LICENSE|silero-LICENSE|g' \
+    "$source/shared/transcription/MODELS.md" > "$engine/MODELS.md"
+take_file "$mac/.build/silero_vad.onnx" \
+    https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx \
+    "$engine/silero_vad.onnx" 9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6
+(cd "$engine" && shasum -a 256 -c - <<'HASHES'
+27f7d3d392ff5d6ec56e1489313fd39ce5b8cdfdd36c6deb0670270bcf0243e6  gigaam-weight-only.onnx
+d070d3575fc14f018be4351dca5ecfe3e0d2ca5defbfccbc162d707b20e5b37b  nemotron-apple.onnx
+2e63e9a38b6e8fc0c7bc37ce174caca1862870856c6daf5697cfb785e925520b  silero-LICENSE
+HASHES
+)
+cache="$mac/.build/audio2txt-native-deps"
+take_file "$cache/ios.tar.bz2" \
+    https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.40/sherpa-onnx-v1.12.40-ios-no-tts.tar.bz2 \
+    ios.tar.bz2 5d2c874e74cae83d0730857c30699307036c3df0c49af371fdf2ad2aad3a214c
+take_file "$cache/ort.zip" \
+    https://github.com/csukuangfj/onnxruntime-libs/releases/download/v1.24.4/onnxruntime-ios-static-xcframework-1.24.4.zip \
+    ort.zip e26253544e5977ee82821dc201a71ee802f9eec78483005bf5e81352146527c6
+tar -xjf ios.tar.bz2 ./build-ios-no-tts/sherpa-onnx.xcframework
+unzip -oq ort.zip -d ort
+sherpa="$work/build-ios-no-tts/sherpa-onnx.xcframework"
+# В комплекте Sherpa старый ONNX Runtime. Для opset 21 Nemotron линкуем
+# только 1.24.4, вместе с ним собираются операторы Accelerate сборки 27.
+ort="$work/ort/onnxruntime-ios-static-xcframework-1.24.4/onnxruntime.xcframework"
+build_slice() {
+    local platform="$1" target="$2" slice="$3" dst="$native/$1"
+    mkdir -p "$dst"
+    xcrun --sdk "$platform" clang++ -DA2_WEIGHT_ONLY=1 -DA2_APPLE_LINEAR=1 -DA2_APPLE_NEMOTRON=1 \
+        -target "$target" -std=c++17 -O3 -fobjc-arc -I"$sherpa/Headers" \
+        -I"$ort/ios-arm64/onnxruntime.framework/Headers" -c "$bridge/Inference.mm" -o bridge.o
+    # В session.cc.o есть и другие нужные функции. Скрываем в копии
+    # архива только заменённую фабрику сессий, чтобы линкер взял нашу.
+    xcrun nm -arch arm64 -gU bridge.o | awk '$NF ~ /^__ZN11sherpa_onnx21GetSessionOptionsImplE/ {print $NF}' > factory.txt
+    xcrun nmedit -arch arm64 -R factory.txt -o sherpa.a "$sherpa/$slice/libsherpa-onnx.a"
+    xcrun libtool -static -arch_only arm64 -o "$dst/libAudio2TXT.a" bridge.o sherpa.a "$ort/$slice/onnxruntime.framework/onnxruntime"
+    rm bridge.o sherpa.a
+}
+build_slice iphoneos arm64-apple-ios17.0 ios-arm64
+build_slice iphonesimulator arm64-apple-ios17.0-simulator ios-arm64_x86_64-simulator
+# Меняем только генерируемые ресурсы уже после сборки и проверки обоих
+# срезов. Весам и скачанным файлам на iPhone эта операция не нужна.
+for folder in PortableEngine Native; do
+    if [[ -d "$deps/$folder" ]]; then mv "$deps/$folder" "$work/$folder.previous"; fi
+    mv "$work/$folder" "$deps/"
+done

@@ -1,0 +1,525 @@
+package ru.audio2txt.android
+
+import android.app.Application
+import android.content.Context
+import android.content.Intent
+import android.content.res.Configuration
+import android.media.AudioAttributes
+import android.media.MediaMetadataRetriever
+import android.media.MediaPlayer
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.core.content.ContextCompat
+import java.io.File
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+
+data class Ticket(val work: Work, val inference: Boolean, val quiet: Boolean,
+    val run: suspend (Progress) -> Unit, val id: String = UUID.randomUUID().toString())
+
+/** All UI state is confined to the main looper. One foreground job mutates
+ * the library at a time, while the repository serializes its disk commits.
+ * The application owns the player and jobs across Activity recreation. */
+class AudioApp : Application() {
+    val scope = CoroutineScope(SupervisorJob()+Dispatchers.Main.immediate)
+    val library by lazy { Library(File(noBackupFilesDir,"recordings")) }
+    private val models by lazy { Models(File(noBackupFilesDir,"models")) }
+    private val engine by lazy { LocalEngine(this,models) }
+    private val api = Api()
+    private val sync by lazy { Sync(library,api) }
+    private val vault by lazy { Vault(this) }
+    private val prefs by lazy { getSharedPreferences("audio2txt",MODE_PRIVATE) }
+    private var ready = false
+    private var attaching = false
+    private var inlineJob = false
+    private var auto: Job? = null
+    private var account: Account? = null
+    private var quote: Price? = null
+    private var dictation: String? = null
+    private var pendingDictation: String? = null
+    private var alert: String? = null
+    private var nowPlaying: String? = null
+    private var player: MediaPlayer? = null
+    private var playerReady = false
+    private var playerTick: Job? = null
+    var capture: Take? = null
+        private set
+    var ticket: Ticket? = null
+        private set
+    private var working: Work? = null
+    var changed: (() -> Unit)? = null
+    var metered: (() -> Unit)? = null
+    var selected: String? = null
+        private set
+
+    fun dateTitle(): String = SimpleDateFormat("d MMM, HH:mm",Locale.forLanguageTag("ru"))
+        .format(Date())
+    fun update() = changed?.invoke()
+    fun message(text: String) { alert = text; update() }
+    fun clearMessage() { alert = null; update() }
+    fun clearDictation() { dictation = null; update() }
+    fun clearQuote() { quote = null; update() }
+    fun setTake(state: Take?) {
+        val previous = capture
+        capture = state
+        if (previous?.id != state?.id || previous?.paused != state?.paused) update()
+        else metered?.invoke()
+    }
+    fun progress(state: Work?) { working = state; update() }
+    fun open(id: String?) { selected = id; update() }
+
+    suspend fun initialize() {
+        if (ready || attaching) return
+        attaching = true
+        try {
+            val user = withContext(Dispatchers.IO) {
+                library.load()
+                // If Keystore invalidates an old key, the local library
+                // still opens. The browser sign-in starts a fresh session.
+                runCatching { vault.read("account")?.let(Account::read) }.getOrNull()
+            }
+            account = user?.takeIf { it.expires > System.currentTimeMillis() }
+            ready = true
+        } catch (e: Exception) {
+            message(e.localizedMessage ?: "Не удалось открыть библиотеку.")
+        } finally { attaching = false; update() }
+    }
+
+    private val retention get() = prefs.getInt("retention",7)
+    private fun autoKey() = account?.let { "auto."+it.id }
+    private fun autoEnabled() = autoKey()?.let { prefs.getBoolean(it,false) } == true
+    val isDark get() = when (prefs.getString("theme","system")) {
+        "dark" -> true
+        "light" -> false
+        else -> resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+    }
+    fun setting(name: String, data: JSONObject) {
+        when (name) {
+            "theme" -> prefs.edit().putString("theme",data.getString("value")).apply()
+            "speakerExport","timeExport" -> prefs.edit().putBoolean(name,data.getBoolean("value")).apply()
+            "retention" -> {
+                prefs.edit().putInt(name,data.getInt("value")).apply()
+                maintenance()
+            }
+            "auto" -> autoKey()?.let { prefs.edit().putBoolean(it,data.getBoolean("value")).apply(); foreground() }
+        }
+        update()
+    }
+
+    private fun maintenance() = scope.launch {
+        if (!ready) return@launch
+        try {
+            val busy = setOfNotNull(nowPlaying,working?.row)
+            // While syncing a whole account, defer cleanup to its next
+            // foreground visit so it cannot remove an audio file in use.
+            if (working?.row == null && ticket != null) return@launch
+            withContext(Dispatchers.IO) { library.maintenance(retention,busy) }
+            update()
+        } catch (e: Exception) { if (e !is CancellationException) message(e.localizedMessage ?: "Не удалось очистить старые записи.") }
+    }
+
+    fun foreground() {
+        maintenance()
+        pendingDictation?.let { id ->
+            if (ticket == null) {
+                pendingDictation = null
+                transcribe(id,false,true)
+            }
+        }
+        auto?.cancel()
+        if (autoEnabled()) auto = scope.launch {
+            while (true) {
+                delay(120000)
+                if (ticket == null && !inlineJob) synchronize(quiet=true)
+            }
+        }
+    }
+
+    fun background() { auto?.cancel(); auto = null }
+    fun complete(finished: Ticket) {
+        if (ticket?.id != finished.id) return
+        ticket = null
+        progress(null)
+    }
+
+    private fun work(state: Work, inference: Boolean = false, quiet: Boolean = false, run: suspend (Progress) -> Unit) {
+        if (ticket != null || inlineJob) {
+            if (!quiet) message("Дождитесь окончания текущей операции.")
+            return
+        }
+        val next = Ticket(state,inference,quiet,run)
+        ticket = next
+        progress(state)
+        try {
+            ContextCompat.startForegroundService(this,Intent(this,ProcessingService::class.java).putExtra("row",next.id))
+        } catch (e: RuntimeException) {
+            complete(next)
+            if (!quiet) message("Откройте Audio2TXT и повторите операцию.")
+        }
+    }
+    fun cancelWork() {
+        val id = ticket?.id ?: return
+        startService(Intent(this,ProcessingService::class.java).setAction("cancel").putExtra("row",id))
+    }
+
+    fun row(id: String): Recording {
+        check(ready) { "Библиотека ещё открывается." }
+        return library.require(id).also { check(it.visible(account?.id)) { "Запись принадлежит другому аккаунту." } }
+    }
+    private fun active(id: String) = row(id).also { check(it.deleted == null) { "Запись в корзине." } }
+    private fun requireIdle(id: String) {
+        check(working?.row != id && !(working?.row == null && ticket != null)) { "Дождитесь окончания обработки записи." }
+    }
+
+    private fun change(block: suspend () -> Unit) = scope.launch {
+        try {
+            withContext(Dispatchers.IO) { block() }
+            update()
+        } catch (e: Exception) { if (e !is CancellationException) message(e.localizedMessage ?: "Не удалось сохранить изменение.") }
+    }
+
+    fun rename(id: String, title: String) {
+        active(id)
+        val clean = title.trim()
+        if (clean.isNotEmpty()) change { library.change(id) { it.copy(title=clean) } }
+    }
+    fun trash(id: String) {
+        active(id)
+        requireIdle(id)
+        if (nowPlaying == id) stopPlayer()
+        change { library.change(id) { it.copy(deleted=System.currentTimeMillis()) } }
+        if (selected == id) open(null)
+    }
+    fun restore(id: String) {
+        row(id)
+        change { library.change(id) { it.copy(deleted=null) } }
+    }
+    fun erase(id: String) {
+        row(id)
+        requireIdle(id)
+        change { library.erase(id) }
+    }
+
+    fun record(dictate: Boolean) {
+        check(ready) { "Библиотека ещё открывается." }
+        if (dictate && !models.ready(false)) {
+            message("Сначала скачайте локальные модели в настройках Audio2TXT.")
+            return
+        }
+        if (capture != null) return
+        stopPlayer()
+        ContextCompat.startForegroundService(this,Intent(this,RecorderService::class.java)
+            .setAction("start").putExtra("dictation",dictate))
+    }
+    fun captureAction(action: String) {
+        val current = capture ?: return
+        startService(Intent(this,RecorderService::class.java).setAction(action).putExtra("row",current.id))
+    }
+    fun captured(id: String, dictated: Boolean) {
+        update()
+        if (!dictated) return
+        // Android may disallow a second foreground service when the
+        // recording was stopped from the lock screen. Defer that case to
+        // the next visible visit. The WAV itself was already committed.
+        if (changed != null && ticket == null) transcribe(id,false,true)
+        else pendingDictation = id
+    }
+
+    suspend fun importFiles(sources: List<Uri>) {
+        if (sources.isEmpty()) return
+        if (inlineJob || ticket != null) { message("Дождитесь окончания текущей операции и повторите импорт."); return }
+        inlineJob = true
+        progress(Work("Импорт файлов"))
+        var imported = 0
+        var issue: String? = null
+        try {
+            for (source in sources) {
+                // URI grants are scoped to this import. A shared file is
+                // copied into private storage while the grant is current.
+                try {
+                    val entry = withContext(Dispatchers.IO) { importFile(source) }
+                    imported++
+                    selected = entry.id
+                    update()
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    issue = e.localizedMessage ?: "Не удалось прочитать аудиофайл."
+                }
+            }
+        } finally {
+            inlineJob = false
+            progress(null)
+            if (issue != null) message(if (imported == 0) issue else "Добавлено файлов: $imported. $issue")
+        }
+    }
+
+    private fun importFile(source: Uri): Recording {
+        check(source.scheme == "content") { "Выберите файл через системное меню Android." }
+        val name = contentResolver.query(source,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)
+            ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "Аудиозапись"
+        val extension = name.substringAfterLast('.',"").lowercase().takeIf { it.matches(Regex("[a-z0-9]{1,8}")) }
+            ?: when (contentResolver.getType(source)) {
+                "audio/mpeg" -> "mp3"
+                "audio/ogg","application/ogg" -> "ogg"
+                "audio/wav","audio/x-wav" -> "wav"
+                "audio/aac" -> "aac"
+                "video/webm","audio/webm" -> "webm"
+                else -> "m4a"
+            }
+        val row = Recording(name.substringBeforeLast('.',name).ifBlank { "Аудиозапись" },file="original.$extension")
+        val dir = library.folder(row.id).apply { mkdirs() }
+        val output = checkNotNull(library.audio(row))
+        try {
+            val stream = contentResolver.openInputStream(source) ?: throw IOException("Файл больше недоступен.")
+            stream.use { input -> output.outputStream().use { out -> input.copyTo(out); out.fd.sync() } }
+            if (output.length() == 0L) throw IOException("Файл пуст.")
+            // FFmpeg can decode media codecs Android's player does not know.
+            // Import the original even when metadata or seeking is unavailable.
+            val media = MediaMetadataRetriever()
+            val duration = try {
+                media.setDataSource(output.absolutePath)
+                media.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            } catch (_: RuntimeException) { 0L }
+            finally { media.release() }
+            return row.copy(duration=duration).also(library::add)
+        } catch (e: Exception) { dir.deleteRecursively(); throw e }
+    }
+
+    fun play(id: String, at: Int? = null) {
+        val file = library.audio(active(id)) ?: return
+        if (nowPlaying == id && playerReady) {
+            player?.let {
+                if (at != null) { it.seekTo(at.coerceIn(0,it.duration)); it.start() }
+                else if (it.isPlaying) it.pause() else it.start()
+            }
+            update()
+            return
+        }
+        stopPlayer()
+        val instance = MediaPlayer()
+        player = instance
+        nowPlaying = id
+        try {
+            instance.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            instance.setDataSource(file.absolutePath)
+            instance.setOnPreparedListener {
+                if (player !== it) return@setOnPreparedListener
+                playerReady = true
+                at?.let { ms -> it.seekTo(ms.coerceIn(0,it.duration)) }
+                it.start()
+                update()
+            }
+            instance.setOnCompletionListener { update() }
+            instance.setOnErrorListener { _,_,_ ->
+                stopPlayer()
+                message("Не удалось воспроизвести файл. Попробуйте локальную расшифровку.")
+                true
+            }
+            instance.prepareAsync()
+            playerTick = scope.launch {
+                while (true) {
+                    delay(250)
+                    if (playerReady && player?.isPlaying == true) metered?.invoke()
+                }
+            }
+        } catch (e: Exception) { stopPlayer(); throw e }
+        update()
+    }
+    fun seek(id: String, position: Int) {
+        if (nowPlaying == id && playerReady) player?.let { it.seekTo(position.coerceIn(0,it.duration)) }
+        else play(id,position)
+        update()
+    }
+    private fun stopPlayer() {
+        playerTick?.cancel()
+        player?.release()
+        player = null
+        playerReady = false
+        nowPlaying = null
+        update()
+    }
+
+    fun getModels() = work(Work("Загрузка моделей")) { report ->
+        withContext(Dispatchers.IO) { models.download(true,report) }
+    }
+    fun transcribe(id: String, speakers: Boolean, dictated: Boolean = false) {
+        val item = active(id)
+        val file = library.audio(item) ?: throw IOException("Аудиозапись недоступна на телефоне.")
+        if (!models.ready(speakers)) {
+            message("Сначала скачайте локальные модели в настройках Audio2TXT.")
+            return
+        }
+        work(Work("Подготовка аудио",id,0),inference=true) { report ->
+            val result = engine.run(file,speakers,dictated,report)
+            withContext(Dispatchers.IO) {
+                library.change(id) { it.copy(local=result.document,duration=result.duration,saved=System.currentTimeMillis()) }
+            }
+            if (dictated) dictation = result.document.cues.joinToString(" ") { it.text }
+            open(id)
+        }
+    }
+
+    suspend fun beginLogin(): String {
+        val pending = Login.pending()
+        withContext(Dispatchers.IO) { vault.save("pending",pending) }
+        return Login.browser(pending)
+    }
+    fun loginCallback(uri: Uri) {
+        val reply = uri.buildUpon().clearQuery().fragment(null).build().toString()
+        val state = uri.getQueryParameter("state")
+        scope.launch {
+            try {
+                val user = withContext(Dispatchers.IO) {
+                    val pending = vault.read("pending")
+                    if (uri.fragment != null || !Login.matches(pending,reply,state)) return@withContext null
+                    vault.save("pending",null)
+                    if (uri.getQueryParameter("error") == "access_denied") return@withContext null
+                    val code = uri.getQueryParameter("code") ?: throw IOException("Сайт не вернул код входа.")
+                    api.exchange(checkNotNull(pending).getString("verifier"),code).also { vault.save("account",it.json()) }
+                }
+                if (user != null) {
+                    if (account?.id != user.id) { stopPlayer(); selected = null; quote = null }
+                    account = user
+                    foreground()
+                    update()
+                }
+            } catch (e: Exception) { if (e !is CancellationException) message(e.localizedMessage ?: "Не удалось войти в Audio2TXT.") }
+        }
+    }
+    fun logout() {
+        val user = user()
+        work(Work("Выход из кабинета")) {
+            try { withContext(Dispatchers.IO) { api.revoke(user) } }
+            finally {
+                withContext(Dispatchers.IO) { vault.save("account",null); vault.save("pending",null) }
+                stopPlayer()
+                account = null
+                quote = null
+                selected = null
+                background()
+                update()
+            }
+        }
+    }
+    private fun user() = account ?: throw IOException("Войдите в Audio2TXT для работы с кабинетом.")
+    fun editor(id: String): String {
+        val remote = active(id).cloud(user().id) ?: throw IOException("Запись не сохранена в кабинете.")
+        return "$ORIGIN/audio/editor/" + Uri.encode(remote.id)
+    }
+    fun synchronize(quiet: Boolean = false) {
+        val user = user()
+        work(Work("Синхронизация текстов"),quiet=quiet) { report ->
+            withContext(Dispatchers.IO) { sync.synchronize(user,report) }
+            if (!quiet) message("Синхронизация завершена.")
+        }
+    }
+    fun send(id: String) {
+        val user = user()
+        val row = active(id)
+        work(Work("Сохранение текста в кабинете",id)) { withContext(Dispatchers.IO) { sync.send(user,row) } }
+    }
+    fun downloadAudio(id: String) {
+        val user = user()
+        val row = active(id)
+        if (row.file != null || row.cloud(user.id)?.audio != true) return
+        work(Work("Загрузка аудио",id)) { withContext(Dispatchers.IO) { sync.download(user,row) } }
+    }
+    fun deleteCloud(id: String,both: Boolean) {
+        val user = user()
+        val row = active(id)
+        work(Work("Удаление из кабинета",id)) {
+            withContext(Dispatchers.IO) { sync.remove(user,row,both) }
+            if (both) { if (nowPlaying == id) stopPlayer(); open(null) }
+        }
+    }
+    fun cloud(id: String, speakers: Boolean, approve: Boolean = false) {
+        val user = user()
+        val row = active(id)
+        val permission = if (approve) quote?.takeIf { it.row == id && it.account == user.id }
+            ?: throw IOException("Сначала проверьте стоимость.") else null
+        quote = null
+        work(Work("Проверка задания",id)) { report ->
+            quote = withContext(Dispatchers.IO) { sync.transcribe(user,row,speakers,permission,report) }
+            update()
+        }
+    }
+
+    fun exporter(id: String, preferCloud: Boolean): TranscriptExport {
+        val row = active(id)
+        val doc = row.text(account?.id,preferCloud) ?: throw IOException("Расшифровки пока нет.")
+        return TranscriptExport(row.title,doc,prefs.getBoolean("speakerExport",true),prefs.getBoolean("timeExport",false))
+    }
+
+    suspend fun prepareAudioExport(id: String): File {
+        val row = active(id)
+        val source = library.audio(row) ?: throw IOException("Аудиофайл этой записи больше недоступен.")
+        val staged = withContext(Dispatchers.IO) {
+            val root = File(cacheDir, "exports/audio")
+            val cutoff = System.currentTimeMillis() - 24 * 60 * 60 * 1000L
+            // Some recipients read the granted URI after the chooser closes.
+            // Purge only old staged audio, never the library or transcript exports.
+            root.listFiles()?.filter { it.lastModified() < cutoff }?.forEach { it.deleteRecursively() }
+            val dir = File(root, UUID.randomUUID().toString())
+            val stem = exportFileStem(row.title, "Аудиозапись")
+            val name = if (source.extension.isEmpty()) stem else "$stem.${source.extension}"
+            try {
+                // copyTo streams even a long WAV. The staged file is independent
+                // of library retention while a picker or recipient still uses it.
+                source.copyTo(File(dir, name))
+            } catch (error: IOException) {
+                dir.deleteRecursively()
+                throw error
+            }
+        }
+        // The user can sign out while the copy is running. An account-owned
+        // download must still be visible before opening a system picker.
+        if (!row.visible(account?.id)) {
+            withContext(Dispatchers.IO) { staged.parentFile?.deleteRecursively() }
+            throw IOException("Запись принадлежит другому аккаунту.")
+        }
+        return staged
+    }
+
+    /** Meter and position updates run several times a second. Only the
+     * meter payload crosses the bridge on those ticks, even for long text. */
+    fun meters(): JSONObject {
+        val p = player?.takeIf { playerReady }
+        return obj("take" to capture?.let {
+            obj("id" to it.id,"dictation" to it.dictated,"paused" to it.paused,"seconds" to it.seconds,"level" to it.level)
+        }, "player" to nowPlaying?.let {
+            obj("id" to it,"position" to (p?.currentPosition ?: 0),"duration" to (p?.duration ?: 0),"playing" to (p?.isPlaying == true))
+        })
+    }
+
+    fun snapshot(): JSONObject {
+        val me = account
+        val rows = library.items.filter { it.visible(me?.id) }
+        val w = working
+        val metrics = meters()
+        return obj("ready" to ready,"rows" to JSONArray(rows.map { it.view(me?.id,false) }),
+            "selected" to rows.firstOrNull { it.id==selected && it.deleted==null }?.view(me?.id,true),
+            "take" to metrics.opt("take"),
+            "work" to w?.let { obj("label" to it.label,"percent" to it.percent,"row" to it.row,"cancel" to (ticket!=null)) },
+            "player" to metrics.opt("player"),
+            "alert" to alert, "dictation" to dictation,
+            "quote" to quote?.let { obj("row" to it.row,"kopecks" to it.kopecks) },
+            "account" to me?.email,"auto" to autoEnabled(),"retention" to retention,
+            "giga" to models.ready(false),"models" to models.ready(true),
+            "theme" to prefs.getString("theme","system"),"dark" to isDark,
+            "speakerExport" to prefs.getBoolean("speakerExport",true),"timeExport" to prefs.getBoolean("timeExport",false))
+    }
+}

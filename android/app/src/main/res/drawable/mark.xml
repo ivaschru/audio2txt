@@ -1,0 +1,6 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="44" android:viewportHeight="44">
+    <!-- The three strokes use the 21/15/9 heights and 0.404 slope of the iPhone icon. -->
+    <path android:fillColor="#202623" android:pathData="M11.182,32.5h4l8.484,-21h-4z"/>
+    <path android:fillColor="#E86438" android:pathData="M18.182,32.5h4l6.06,-15h-4zM25.182,32.5h4l3.636,-9h-4z"/>
+</vector>

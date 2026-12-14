@@ -1,0 +1,122 @@
+using System.Net;
+using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+namespace Audio2TXT;
+
+internal sealed record ModelFile(string File, string Asset, string Digest, string Primary, string Mirror);
+internal sealed record EngineProgress(string Label, int Percent);
+
+/// <summary>
+/// Only setup can contact a model publisher. A transcription only receives
+/// local paths. File integrity uses the exact digest format in macOS 1.2.1,
+/// including Hugging Face's Git object ID for tokens.txt.
+/// </summary>
+internal sealed class ModelStore(string resources, string root)
+{
+    internal static ModelFile[] Manifest(string resources) =>
+        JsonSerializer.Deserialize<ModelFile[]>(File.ReadAllText(Path.Combine(resources, "models.json")),
+            Library.Json) ?? throw new InvalidDataException("Нет списка моделей Audio2TXT.");
+
+    private readonly ModelFile[] models = Manifest(resources);
+    private string Marker => Path.Combine(root, "ready-portable-overlap-v2.windows");
+    private readonly SemaphoreSlim setup = new(1, 1);
+    private static readonly HttpClient http = new(new SocketsHttpHandler
+    {
+        ConnectTimeout = TimeSpan.FromSeconds(15)
+    }) { Timeout = Timeout.InfiniteTimeSpan };
+
+    // The marker is written only after checking all files. A missing file
+    // invalidates it. A user can also re-verify the cache in Settings.
+    public bool IsReady => File.Exists(Marker) && models.All(m => File.Exists(Path.Combine(root, m.File)));
+
+    internal static async Task<bool> MatchesAsync(string path, string digest)
+    {
+        if (!File.Exists(path)) return false;
+        await using var stream = File.OpenRead(path);
+        if (digest.Length == 40)
+        {
+            // SHA-1 is the upstream Git blob address for the small vocabulary.
+            // Large model weights and all executables are pinned with SHA-256.
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
+            hash.AppendData(Encoding.ASCII.GetBytes($"blob {stream.Length}\0"));
+            var data = new byte[8192];
+            int n;
+            while ((n = await stream.ReadAsync(data).ConfigureAwait(false)) > 0) hash.AppendData(data, 0, n);
+            return Convert.ToHexStringLower(hash.GetHashAndReset()) == digest;
+        }
+        var actual = await SHA256.HashDataAsync(stream).ConfigureAwait(false);
+        return Convert.ToHexStringLower(actual) == digest;
+    }
+
+    public async Task EnsureAsync(IProgress<EngineProgress>? progress, bool recheck = false)
+    {
+        await setup.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (!recheck && IsReady) return;
+            Directory.CreateDirectory(root);
+            for (int i = 0; i < models.Length; i++)
+            {
+                var model = models[i];
+                var path = Path.Combine(root, model.File);
+                var name = Path.GetFileName(path);
+                int percent = i * 100 / models.Length;
+                void Report(string detail) => progress?.Report(new(
+                    $"Модели · {i + 1} из {models.Length} · {name} · {detail}", percent));
+
+                Report("Проверка");
+                if (await MatchesAsync(path, model.Digest).ConfigureAwait(false)) continue;
+                File.Delete(Marker);
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                // Replace a cache entry only after a complete, verified
+                // download. A retry reuses every previously verified file.
+                var partial = path + "." + Guid.NewGuid().ToString("N") + ".part";
+                try
+                {
+                    try { await Fetch(model.Primary, partial, model.Digest, Report).ConfigureAwait(false); }
+                    catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException
+                        or InvalidDataException or HttpIOException)
+                    {
+                        Report("Повтор с audio2txt.ru");
+                        await Fetch(model.Mirror, partial, model.Digest, Report).ConfigureAwait(false);
+                    }
+                    File.Move(partial, path, overwrite: true);
+                }
+                finally { File.Delete(partial); }
+            }
+            File.WriteAllText(Marker, "");
+            progress?.Report(new("Модели загружены", 100));
+        }
+        finally { setup.Release(); }
+    }
+
+    private static async Task Fetch(string url, string path, string digest, Action<string> report)
+    {
+        // Timeout inactivity, not total download time. A slow connection can
+        // still finish a large encoder, and a stalled primary yields to its mirror.
+        using var idle = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, idle.Token).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        await using var input = await response.Content.ReadAsStreamAsync(idle.Token).ConfigureAwait(false);
+        await using (var output = File.Create(path))
+        {
+            var buffer = new byte[128 * 1024];
+            long previous = 0;
+            while (true)
+            {
+                idle.CancelAfter(TimeSpan.FromSeconds(30));
+                int n = await input.ReadAsync(buffer, idle.Token).ConfigureAwait(false);
+                if (n == 0) break;
+                await output.WriteAsync(buffer.AsMemory(0, n)).ConfigureAwait(false);
+                if (Environment.TickCount64 - previous < 250) continue;
+                report($"{output.Position / 1e6:0.0} МБ");
+                previous = Environment.TickCount64;
+            }
+        }
+        if (!await MatchesAsync(path, digest).ConfigureAwait(false))
+            throw new InvalidDataException($"Не совпала контрольная сумма модели {Path.GetFileName(new Uri(url).LocalPath)}.");
+    }
+}

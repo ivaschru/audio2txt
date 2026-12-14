@@ -1,0 +1,156 @@
+<Window x:Class="Audio2TXT.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Style="{StaticResource {x:Type Window}}" Title="Audio2TXT" Width="1060" Height="720" MinWidth="780" MinHeight="530"
+        WindowStartupLocation="CenterScreen" PreviewKeyDown="WindowKeys">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <DockPanel x:Name="TopBar" Margin="18,15,10,8">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                <Button x:Name="AccountButton" Click="AccountClick">Войти в Audio2TXT</Button>
+                <Button x:Name="SettingsButton" Click="SettingsClick" ToolTip="Настройки" AutomationProperties.Name="Настройки"
+                        FontFamily="Segoe MDL2 Assets" FontSize="17" Padding="9,5">&#xE713;</Button>
+            </StackPanel>
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <!-- Same 26×24 grid and three slanted bars as logoPath on Mac. -->
+                <Canvas Width="26" Height="24" Margin="0,0,10,0">
+                    <Path Fill="{DynamicResource Ink}" Data="M1,23 L5,23 13.484,2 9.484,2 Z"/>
+                    <Path Fill="#E86438" Data="M8,23 L12,23 18.06,8 14.06,8 Z M15,23 L19,23 22.636,14 18.636,14 Z"/>
+                </Canvas>
+                <TextBlock Text="audio2txt" FontSize="21.12" FontWeight="Bold"/>
+            </StackPanel>
+        </DockPanel>
+        <Grid Grid.Row="1" x:Name="LibraryView">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="282" MinWidth="217"/>
+                <ColumnDefinition Width="5"/>
+                <ColumnDefinition Width="*" MinWidth="460"/>
+            </Grid.ColumnDefinitions>
+            <DockPanel Background="{DynamicResource Panel}" LastChildFill="True">
+                <DockPanel DockPanel.Dock="Top" Margin="12,12,4,0">
+                    <Button DockPanel.Dock="Right" x:Name="AddButton" Style="{StaticResource Primary}" FontWeight="Bold" AutomationProperties.Name="Добавить запись" Click="AddClick">+</Button>
+                    <TextBlock Text="Записи" FontWeight="SemiBold" Margin="0,5,0,0"/>
+                </DockPanel>
+                <Button DockPanel.Dock="Bottom" Margin="12,6,12,10" Click="RemovedClick">Недавно удалённые</Button>
+                <DockPanel DockPanel.Dock="Bottom" Margin="12,0,4,0" x:Name="StartBar">
+                    <Button DockPanel.Dock="Right" ToolTip="Скрыть быстрый старт" Click="HideStart" Padding="8,4">×</Button>
+                    <Button Click="OpenStart">Быстрый старт</Button>
+                </DockPanel>
+                <ListBox x:Name="Recordings" ScrollViewer.HorizontalScrollBarVisibility="Disabled" Margin="4,4,4,0" SelectionChanged="Selected"
+                         MouseRightButtonUp="RecordingMenu" AutomationProperties.Name="Список записей">
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <StackPanel Margin="1,3">
+                                <DockPanel>
+                                    <TextBlock DockPanel.Dock="Right" Text="{Binding CloudMark}" Foreground="{DynamicResource Accent}"/>
+                                    <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                                </DockPanel>
+                                <TextBlock Text="{Binding Subtitle}" Foreground="{DynamicResource Secondary}" FontSize="{DynamicResource SmallSize}" TextTrimming="CharacterEllipsis"/>
+                                <TextBlock Text="{Binding State}" Foreground="{DynamicResource Secondary}" FontSize="{DynamicResource SmallSize}" TextTrimming="CharacterEllipsis"/>
+                            </StackPanel>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+            </DockPanel>
+            <GridSplitter Grid.Column="1" Width="5" HorizontalAlignment="Stretch"
+                          Background="{DynamicResource Edge}" AutomationProperties.Name="Ширина списка записей"/>
+            <Grid Grid.Column="2" Margin="18,12,18,8">
+                <StackPanel x:Name="Empty" HorizontalAlignment="Center" VerticalAlignment="Center">
+                    <TextBlock Text="&#xE9D9;" FontFamily="Segoe MDL2 Assets" FontSize="43" HorizontalAlignment="Center" Foreground="{DynamicResource Accent}"/>
+                    <TextBlock Text="Пока нет записей" FontSize="{DynamicResource HeadingSize}" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,14,0,6"/>
+                    <TextBlock Text="Запишите звук компьютера и микрофона или добавьте аудиофайл." MaxWidth="340" TextAlignment="Center" TextWrapping="Wrap" Foreground="{DynamicResource Secondary}"/>
+                    <Button x:Name="EmptyRecord" Content="Старт записи" HorizontalAlignment="Center" Margin="0,17,0,0" Click="EmptyRecordClick" Style="{StaticResource Primary}"/>
+                </StackPanel>
+                <DockPanel x:Name="Detail" Visibility="Collapsed">
+                    <StackPanel DockPanel.Dock="Top">
+                        <DockPanel>
+                            <Button DockPanel.Dock="Right" AutomationProperties.Name="Действия с записью" Click="DetailMenu">…</Button>
+                            <Button DockPanel.Dock="Right" AutomationProperties.Name="Переименовать" ToolTip="Переименовать" FontFamily="Segoe MDL2 Assets" Click="RenameClick">&#xE70F;</Button>
+                            <TextBlock x:Name="TitleText" FontSize="{DynamicResource HeadingSize}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                        </DockPanel>
+                        <DockPanel x:Name="Player" Margin="0,8,0,4">
+                            <Button x:Name="PlayButton" Click="PlayClick">Воспроизвести</Button>
+                            <TextBlock x:Name="PlayTime" DockPanel.Dock="Right" MinWidth="109" FontSize="{DynamicResource SmallSize}" TextAlignment="Right" VerticalAlignment="Center"/>
+                            <Slider x:Name="Seek" Margin="4,3" Minimum="0" ValueChanged="SeekChanged"
+                                    AutomationProperties.Name="Позиция воспроизведения"/>
+                        </DockPanel>
+                        <Border x:Name="ProcessingCard" BorderBrush="{DynamicResource Edge}" BorderThickness="1" CornerRadius="12" Margin="0,7,0,12" Padding="10">
+                        <Expander x:Name="RecognizePanel" Header="Расшифровать" IsExpanded="True">
+                            <StackPanel Margin="4,8,0,4">
+                                <CheckBox x:Name="SpeakersBox" IsChecked="True" Foreground="{DynamicResource Ink}"
+                                          Content="Разделять по говорящим" Margin="0,0,0,8"/>
+                                <WrapPanel>
+                                    <Button x:Name="LocalButton" Style="{StaticResource Primary}" Click="LocalClick">На этом ПК</Button>
+                                    <Button x:Name="CloudButton" Click="CloudClick">В облаке</Button>
+                                    <Button x:Name="QuoteButton" Visibility="Collapsed" Click="ConfirmQuoteClick">Подтвердить обработку</Button>
+                                </WrapPanel>
+                            </StackPanel>
+                        </Expander>
+                        </Border>
+                        <WrapPanel x:Name="TextControls" Margin="0,0,0,4" Visibility="Collapsed">
+                            <ComboBox x:Name="TextMode" Width="143" Margin="0,0,8,6" SelectionChanged="TextModeChanged"
+                                      AutomationProperties.Name="Версия расшифровки">
+                                <ComboBoxItem>Локальная</ComboBoxItem><ComboBoxItem>Из кабинета</ComboBoxItem>
+                            </ComboBox>
+                            <Button x:Name="ExportButton" Click="ExportClick">Экспорт</Button>
+
+                            <Button x:Name="UploadText" Click="UploadTextClick">В кабинет</Button>
+                        </WrapPanel>
+                    </StackPanel>
+                    <ListBox x:Name="TranscriptRows" Background="{DynamicResource Paper}" MouseDoubleClick="CueClick"
+                             KeyDown="CueKey" AutomationProperties.Name="Реплики расшифровки"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <Grid Margin="0,4,0,6">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                    <Button Content="{Binding Time}" VerticalAlignment="Top" Padding="6,3" Click="TimeClick"
+                                        FontSize="{DynamicResource SmallSize}" Foreground="{DynamicResource Accent}" ToolTip="Воспроизвести с этой реплики"/>
+                                    <StackPanel Grid.Column="1">
+                                        <TextBlock Text="{Binding Speaker}" FontWeight="SemiBold" Opacity="0.8"/>
+                                        <TextBlock Text="{Binding Text}" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </Grid>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </DockPanel>
+            </Grid>
+        </Grid>
+        <ContentControl Grid.RowSpan="2" x:Name="SettingsView" Visibility="Collapsed"
+                        HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"/>
+        <DockPanel Grid.Row="2" Margin="16,6,16,9">
+            <ProgressBar x:Name="JobProgress" Visibility="Collapsed" Width="110" Height="6" Maximum="100"
+                         Foreground="{DynamicResource Accent}" Margin="0,0,10,0"/>
+            <TextBlock x:Name="StatusText" MinHeight="19" Foreground="{DynamicResource Secondary}" FontSize="{DynamicResource SmallSize}"
+                       AutomationProperties.LiveSetting="Polite" TextWrapping="Wrap"/>
+        </DockPanel>
+        <!-- The guide is a transient layer. Its examples never create fake library entries. -->
+        <Grid x:Name="Tour" Grid.RowSpan="3" Background="#55000000" Visibility="Collapsed" KeyboardNavigation.TabNavigation="Cycle">
+            <Border x:Name="Highlight" IsHitTestVisible="False" BorderBrush="#FF976D" BorderThickness="3"
+                    CornerRadius="11" HorizontalAlignment="Left" VerticalAlignment="Top"/>
+            <Border x:Name="Guide" Background="{DynamicResource Paper}" BorderBrush="{DynamicResource Edge}"
+                    BorderThickness="1" Width="392" CornerRadius="18" VerticalAlignment="Center" Padding="24">
+                <StackPanel>
+                    <DockPanel>
+                        <Button DockPanel.Dock="Right" Click="CloseStart" AutomationProperties.Name="Закрыть подсказки" Margin="0" Padding="9,2">×</Button>
+                        <TextBlock x:Name="GuideNumber" Foreground="{DynamicResource Accent}" VerticalAlignment="Center"/>
+                    </DockPanel>
+                    <TextBlock x:Name="GuideTitle" FontSize="{DynamicResource HeadingSize}" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,9"/>
+                    <TextBlock x:Name="GuideBody" TextWrapping="Wrap"/>
+                    <Border Background="{DynamicResource Panel}" Margin="0,17" CornerRadius="10" Padding="12">
+                        <TextBlock x:Name="GuideSample" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                    </Border>
+                    <DockPanel LastChildFill="False">
+                        <Button DockPanel.Dock="Right" x:Name="NextHint" Click="NextStep" Style="{StaticResource Primary}"/>
+                        <Button x:Name="PreviousHint" Click="BackStep"/>
+                    </DockPanel>
+                </StackPanel>
+            </Border>
+        </Grid>
+    </Grid>
+</Window>

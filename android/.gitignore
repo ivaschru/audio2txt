@@ -1,0 +1,15 @@
+# Generated engine, build trees and local test devices.
+.gradle/
+.kotlin/
+.idea/
+.local/
+build/
+local.properties
+*.iml
+*.jks
+*.keystore
+*.apk
+*.aab
+*.hprof
+*.log
+.DS_Store

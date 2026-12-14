@@ -1,0 +1,8 @@
+Audio2TXT for Windows 1.2.1
+GigaAM-v4 RNN-T (ai-sage / Altushkins, MIT), Nemotron 3 Diarization
+(NVIDIA / ONNX Community, OpenMDW 1.1) and Conv-TasNet Libri2Mix
+(Joris Cosentino et al. / welcomyou, CC BY-SA 4.0) are downloaded
+unchanged during setup. Sources and versions are listed in MODELS.md
+and models.json. The included Silero VAD is unmodified. Its MIT license
+is in Dictation/silero-LICENSE. See portable-engine for decoder,
+Sherpa-ONNX, ONNX Runtime and related third-party notices.

@@ -1,0 +1,5 @@
+<paths>
+    <!-- A read grant names one staged export, including an audio copy.
+         The original library and OAuth data live outside this tree. -->
+    <cache-path name="share" path="exports/" />
+</paths>

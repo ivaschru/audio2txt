@@ -1,0 +1,493 @@
+"use strict";
+const $ = id => document.getElementById(id);
+const header = $("top"), main = $("main"), bottom = $("bottom"), dialog = $("dialog"), alertBox = $("alert");
+const assets = {
+    settings:'<circle cx="12" cy="12" r="3"/><path d="M10 3h4l.6 2.7 2 .9 2.4-1.3 2 3.4-2 1.8v3l2 1.8-2 3.4-2.4-1.3-2 .9L14 21h-4l-.6-2.7-2-.9L5 18.7l-2-3.4 2-1.8v-3L3 8.7l2-3.4 2.4 1.3 2-.9Z"/>',
+    mic:'<rect x="9" y="2.5" width="6" height="13" rx="3" fill="currentColor"/><path d="M5 10.5v1a7 7 0 0 0 14 0v-1M12 19v3m-3 0h6"/>',
+    plus:'<path d="M12 5v14M5 12h14"/>',
+    wave:'<path d="M2 12h2l2-5 2 10 3-14 3 18 2-13 2 8 2-4h2"/>',
+    more:'<circle cx="5" cy="12" r="1" fill="currentColor"/><circle cx="12" cy="12" r="1" fill="currentColor"/><circle cx="19" cy="12" r="1" fill="currentColor"/>',
+    search:'<circle cx="10.5" cy="10.5" r="6"/><path d="m15.1 15.1 5 5"/>',
+    close:'<path d="m6 6 12 12M18 6 6 18"/>',
+    left:'<path d="m15 5-7 7 7 7"/>',
+    right:'<path d="m9 6 6 6-6 6"/>',
+    trash:'<path d="M4 6h16M9 6V3h6v3m3 0-1 15H7L6 6m4 4v7m4-7v7"/>',
+    cloud:'<path d="M7 18a4.5 4.5 0 1 1 .8-8.9 5.2 5.2 0 0 1 10.1 1.4 3.8 3.8 0 1 1 .1 7.5Z"/>',
+    check:'<path d="m5 12 4 4L19 6"/>',
+    pause:'<path d="M9 5v14m6-14v14" stroke-width="3.3"/>',
+    play:'<path d="m9 4 11 8-11 8z" fill="currentColor"/>',
+    stop:'<rect x="6" y="6" width="12" height="12" rx="1" fill="currentColor"/>',
+    folder:'<path d="M3 19V5h6l2 3h10v11Z"/>',
+    share:'<path d="M12 15V2m-4 4 4-4 4 4M8 9H5v12h14V9h-3"/>',
+    edit:'<path d="m5 19 1-5L17 3l4 4L10 18ZM14 6l4 4"/>',
+    text:'<path d="M3 5h18v12h-9l-5 4v-4H3ZM7 9h10M7 13h7"/>',
+    download:'<path d="M12 3v12m-5-5 5 5 5-5m-13 9h16"/>'
+};
+function icon(name) {
+    // All markup comes from this static icon table. Transcripts, file
+    // names and server errors are inserted exclusively as text nodes.
+    const element = document.createElement("span");
+    element.className = "icon";
+    element.setAttribute("aria-hidden","true");
+    element.innerHTML = '<svg width="100%" height="100%" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">'+assets[name]+'</svg>';
+    return element;
+}
+function el(tag, classes, ...contents) {
+    const node = document.createElement(tag);
+    if (classes) node.className = classes;
+    node.append(...contents.flat(Infinity).filter(value => value != null));
+    return node;
+}
+function btn(label, classes, handler, symbol, glyphOnly = false) {
+    const node = el("button",classes,symbol ? icon(symbol) : null,glyphOnly ? null : label);
+    node.type = "button";
+    if (glyphOnly) node.setAttribute("aria-label",label);
+    node.addEventListener("click",handler);
+    return node;
+}
+function native(action, fields = {}) {
+    window.NativeAudio.action(JSON.stringify({action,...fields}));
+}
+function call(action, fields, label, style = "secondary", symbol) {
+    return btn(label,style,() => native(action,fields),symbol);
+}
+
+const displayDate = new Intl.DateTimeFormat("ru-RU",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"});
+const money = new Intl.NumberFormat("ru-RU",{style:"currency",currency:"RUB"});
+// Same empty-state waveform proportions as the iPhone app.
+const bars = [.26,.48,.32,.76,.57,.93,.61,.38,.70,.48,.26,.38,.22,.48,.34,.70,.95,.56,.74,.45,.31,.50,.26,.38,.20]
+    .map(value => value*40);
+const formats = ["TXT","DOCX","PDF","CSV","JSON","SRT","VTT"];
+let state = {rows:[]}, last = "", sheet = null;
+let query = "", transcriptQuery = "", alternative = false, redo = false, speakers = true, format = "TXT";
+
+function clock(ms) {
+    const seconds = Math.floor(ms/1000);
+    const two = n => String(n).padStart(2,"0");
+    const mm = two(Math.floor(seconds/60)%60);
+    return (seconds >= 3600 ? two(Math.floor(seconds/3600))+":" : "") + mm+":"+two(seconds%60);
+}
+function makeWave(live = false) {
+    return el("div",live ? "wave live-wave" : "wave",...bars.map(h => {
+        const bar = el("i"); bar.style.height = (live ? 3 : h)+"px"; return bar;
+    }));
+}
+function check(label, checked, onChange) {
+    const input = el("input");
+    input.type = "checkbox"; input.checked = !!checked;
+    input.addEventListener("change",()=>onChange(input.checked));
+    return el("label","check",input,label);
+}
+function search(value, label, handler) {
+    const input = el("input");
+    input.placeholder = label; input.type = "search"; input.value = value;
+    input.setAttribute("aria-label",label);
+    input.addEventListener("input",()=>handler(input.value));
+    return el("label","field",icon("search"),input);
+}
+function show(kind, data = {}) {
+    sheet = {kind,data};
+    drawSheet(true);
+    if (!dialog.open) dialog.showModal();
+}
+function dismiss() {
+    const kind = sheet?.kind;
+    sheet = null;
+    if (dialog.open) dialog.close();
+    if (kind === "price") native("clearPrice");
+    if (kind === "dictation") native("clearDictation");
+    drawAlert();
+}
+dialog.addEventListener("cancel", e => { e.preventDefault(); dismiss(); });
+dialog.addEventListener("click", e => { if (e.target === dialog) dismiss(); });
+
+function go(id) {
+    alternative = false; redo = false; transcriptQuery = ""; speakers = true;
+    main.scrollTop = 0;
+    native("select",{id:id ?? ""});
+}
+function brand() {
+    const mark = el("span","brand");
+    mark.innerHTML = '<svg aria-hidden="true" viewBox="0 0 26 24"><path fill="currentColor" d="M1 23h4L13.48 2h-4Z"/><path fill="var(--mark)" d="M8 23h4l6.06-15h-4ZM15 23h4l3.64-9h-4Z"/></svg>';
+    mark.append("audio2txt");
+    return mark;
+}
+function drawHead(row) {
+    if (!row) {
+        header.replaceChildren(brand(),btn("Настройки","circle",()=>show("settings"),"settings",true));
+        return;
+    }
+    const back = btn("Мои записи","quiet",()=>go(null),"left");
+    const edit = btn("Переименовать","circle",()=>show("rename",{row}),"edit",true);
+    const more = btn("Действия с записью","circle",()=>show("item",{row}),"more",true);
+    header.replaceChildren(back,el("div","row",edit,more));
+}
+
+function matching(row, term) { return row.title.toLocaleLowerCase("ru").includes(term.trim().toLocaleLowerCase("ru")); }
+function drawRows(list) {
+    const rows = state.rows.filter(r=>!r.deleted && matching(r,query)).sort((a,b)=>b.created-a.created);
+    list.replaceChildren(...rows.map(row=>{
+        const item = el("button","item");
+        const meta = [clock(row.duration),displayDate.format(new Date(row.created))];
+        if (row.job) meta.push("В облаке");
+        item.append(el("span","item-icon",icon(row.text?"check":"wave")),
+            el("span","item-text",el("b",null,row.title),el("small","muted numeric",meta.join(" · "))),
+            el("span","tail",row.cloud ? icon("cloud") : null,icon("right")));
+        item.addEventListener("click",()=>go(row.id));
+        // Long-press/context menu mirrors the iPhone's list actions.
+        item.addEventListener("contextmenu",e=>{ e.preventDefault(); show("item",{row}); });
+        return item;
+    }));
+    if (!rows.length) list.append(el("p","muted","Ничего не найдено"));
+}
+function home() {
+    const content = el("section","stack home",el("h1",null,"Мои записи"));
+    if (state.rows.some(r=>!r.deleted)) {
+        const rows = el("div","list");
+        content.append(search(query,"Поиск по названию",v=>{query=v; drawRows(rows);}),rows);
+        drawRows(rows);
+    } else {
+        content.append(el("div","panel empty",makeWave(),el("h3",null,"Здесь будут ваши записи"),
+            el("p","muted",state.ready ? "Запишите разговор или добавьте аудиофайл. Расшифровку можно сделать на телефоне." : "Открываю библиотеку…")));
+    }
+    if (state.rows.some(r=>r.deleted)) content.append(btn("Недавно удалённые","quiet small-row",()=>show("trash"),"trash"));
+    return content;
+}
+function drawBottom(row) {
+    const c = state.take;
+    if (c) {
+        const title = el("div","row spread",el("div","row",el("i","live"),
+            el("b",null,c.paused?"Пауза":c.dictation?"Диктовка":"Идёт запись")),
+            el("span","timer numeric",clock(c.seconds*1000)));
+        const actions = el("div","row",call(c.paused?"resume":"pause",{},c.paused?"Продолжить":"Пауза","secondary fill",c.paused?"play":"pause"),
+            call("stop",{},"Стоп","primary active-stop fill","stop"));
+        bottom.replaceChildren(el("div","panel take",title,makeWave(true),actions));
+    } else if (!row) {
+        const start = call("record",{},"Начать запись на Android","primary fill","mic");
+        start.disabled = !state.ready;
+        bottom.replaceChildren(el("div","row",start,btn("Импорт или диктовка","square",()=>show("add"),"plus",true)));
+    } else bottom.replaceChildren();
+}
+function drawMeters() {
+    if (state.take) {
+        const node = bottom.querySelector(".timer");
+        if (node) node.textContent = clock(state.take.seconds*1000);
+        const barsNow = bottom.querySelectorAll(".live-wave i");
+        barsNow.forEach((bar,i) => {
+            const value = state.take.paused ? 0 : state.take.level;
+            bar.style.height = (3 + bars[i]*value*(0.6 + 0.4*Math.abs(Math.sin(i+state.take.seconds*7))))+"px";
+        });
+    }
+    if (state.selected) {
+        const p = state.player?.id === state.selected.id ? state.player : null;
+        const slider = $("seek");
+        if (slider && document.activeElement !== slider && !slider.matches(":active")) {
+            slider.max = p?.duration || state.selected.duration || 1;
+            slider.value = p?.position || 0;
+        }
+        const at = $("elapsed");
+        if (at) at.textContent = clock(p?.position || 0);
+        const playing = $("play");
+        if (playing) {
+            playing.setAttribute("aria-label",p?.playing ? "Пауза" : "Воспроизвести");
+            const glyph = p?.playing ? "pause" : "play";
+            if (playing.dataset.glyph !== glyph) { playing.replaceChildren(icon(glyph)); playing.dataset.glyph=glyph; }
+        }
+    }
+}
+
+function player(row) {
+    const play = btn("Воспроизвести","circle",()=>native("play",{id:row.id}),"play",true);
+    play.id = "play";
+    const seek = el("input");
+    seek.type = "range"; seek.id = "seek"; seek.min = 0; seek.max = row.duration || 1; seek.value = 0;
+    seek.setAttribute("aria-label","Позиция в записи");
+    seek.addEventListener("input",()=>{const t=$("elapsed"); if(t) t.textContent=clock(Number(seek.value));});
+    seek.addEventListener("change",()=>{
+        native("seek",{id:row.id,position:Number(seek.value)});
+        seek.blur();
+    });
+    const elapsed=el("small","numeric","00:00"); elapsed.id="elapsed";
+    return el("div","panel player",el("div","row",play,seek),
+        el("div","row spread",elapsed,el("small","numeric",clock(row.duration))),
+        el("div","row",
+            call("exportAudio",{id:row.id,save:true},"Сохранить аудио","secondary fill"),
+            call("exportAudio",{id:row.id},"Поделиться аудио","secondary fill")));
+}
+
+function actionPanel(row) {
+    const title = row.text ? "Расшифровать заново" : "Расшифровать";
+    const running = state.work;
+    if (!row.audio && !row.job && !running) return null;
+    const details = el("details","panel");
+    details.open = !row.text || redo || !!row.job || running?.row===row.id;
+    details.addEventListener("toggle",()=>{ redo=details.open; });
+    const local = btn("На устройстве","primary fill",()=>{
+        if (state.giga && (!speakers || state.models)) native("transcribe",{id:row.id,speakers});
+        else show("settings");
+    });
+    local.disabled = !!running || !row.audio;
+    const remote = btn(row.job?"Проверить задание":"В облаке","secondary fill",()=>{
+        if (state.account) native("cloud",{id:row.id,speakers});
+        else show("settings");
+    },"cloud");
+    remote.disabled = !!running || (!row.audio && !row.job);
+    details.append(el("summary",null,title));
+    const data = el("div","stack");
+    if (row.audio && !row.job) data.append(check("Разделять по говорящим",speakers,selected=>{ speakers=selected; }));
+    data.append(el("div","row",local,remote));
+    if (row.audio && !state.models) data.append(el("small","muted","Для офлайн-расшифровки скачайте модели в настройках."));
+    details.append(data);
+    return details;
+}
+
+function populateCues(root,row,doc) {
+    const filter = transcriptQuery.trim().toLocaleLowerCase("ru");
+    let count = 0;
+    const fragment = document.createDocumentFragment();
+    for (const cue of doc.cues) {
+        const name = doc.speakers[cue.speaker] || "";
+        if (filter && !(name+" "+cue.text).toLocaleLowerCase("ru").includes(filter)) continue;
+        count++;
+        const stamp = row.audio ? btn(clock(cue.start),"stamp",
+            ()=>native("play",{id:row.id,position:cue.start})) : el("span","numeric",clock(cue.start));
+        fragment.append(el("div","cue",el("div","row cue-meta",stamp,name ? el("b",null,name) : null),
+            el("p",null,cue.text)));
+    }
+    if (!count) fragment.append(el("p","muted","Ничего не найдено"));
+    root.replaceChildren(fragment);
+}
+function documentPanel(row) {
+    if (!row.document) return null;
+    const doc = alternative && row.alternative ? row.alternative : row.document;
+    const cues = el("div","transcript");
+    populateCues(cues,row,doc);
+    const exportBtn = btn("Экспорт","circle",()=>show("export",{row}),"share",true);
+    const panel = el("section","stack",el("div","row spread",el("h2",null,"Расшифровка"),exportBtn));
+    if (row.alternative) {
+        const tabs = el("div","segment");
+        for (const [label,pick] of [["На Android",false],["Из кабинета",true]]) {
+            const tab = btn(label,"",()=>{ alternative=pick; repaint(); });
+            tab.setAttribute("aria-pressed",String(pick===alternative));
+            tabs.append(tab);
+        }
+        panel.append(tabs);
+    }
+    panel.append(search(transcriptQuery,"Поиск в расшифровке",v=>{
+        transcriptQuery=v; populateCues(cues,row,doc);
+    }),cues);
+    return panel;
+}
+function progressCard(work) {
+    const p = el("progress","progress-bar"); p.max=100;
+    if (work.percent >= 0) p.value=work.percent;
+    const text = work.label + (work.percent >= 0 ? " · "+work.percent+"%" : "");
+    return el("div","panel",el("small","muted",text),p,
+        work.cancel ? call("cancelWork",{},"Остановить","quiet small-row") : null);
+}
+function detail(row) {
+    return el("section","stack",el("h1","detail-title",row.title),
+        el("small","muted numeric",displayDate.format(new Date(row.created))+" · "+clock(row.duration)),
+        row.audio ? player(row) : row.cloudAudio ? call("downloadAudio",{id:row.id},"Скачать аудио","secondary","download") : null,
+        state.work && state.work.row === row.id ? progressCard(state.work) : null,
+        actionPanel(row),documentPanel(row));
+}
+function repaint() {
+    const row = state.selected;
+    drawHead(row);
+    main.replaceChildren(row ? detail(row) : home());
+    if (state.work && !state.work.row && sheet?.kind !== "settings") main.prepend(progressCard(state.work));
+    drawBottom(row);
+    drawMeters();
+}
+
+function setting(name,value) { native("setting",{name,value}); }
+function selectSetting(label, pairs, selected, onChange) {
+    const input = el("select");
+    input.setAttribute("aria-label",label);
+    for (const [value,text] of pairs) {
+        const option = el("option",null,text); option.value=value; input.append(option);
+    }
+    input.value=selected;
+    input.addEventListener("change",()=>onChange(input.value));
+    return el("label","row spread",label,input);
+}
+function link(text,handler,glyph,destructive=false) {
+    return btn(text,"list-button"+(destructive?" danger":""),handler,glyph);
+}
+function group(...nodes) { return el("div","group",...nodes); }
+
+function drawSheet(force = false) {
+    if (!sheet) return;
+    const {kind,data} = sheet;
+    if (!force && !(kind === "settings" || kind === "trash" || kind === "export" || kind === "price")) return;
+    let title, content;
+    let done = "Готово";
+    const close = command => () => { dismiss(); command(); };
+    switch (kind) {
+        case "settings":
+            title="Настройки";
+            content=[
+                el("h3",null,"На устройстве"),
+                group(state.models ? el("div","row check",icon("check"),"Модели готовы")
+                    : link("Скачать локальные модели",()=>native("models"),"download"),
+                    state.work ? progressCard(state.work) : null),
+                el("h3",null,"Кабинет Audio2TXT"),
+                group(state.account ? [
+                    el("p","check",state.account),
+                    link("Открыть кабинет",()=>native("cabinet"),"cloud"),
+                    link("Синхронизировать тексты",()=>native("sync"),"check"),
+                    check("Автосинхронизация текстов",state.auto,value=>setting("auto",value)),
+                    link("Выйти",()=>native("logout"),null,true)
+                ] : [link("Войти в Audio2TXT",()=>native("login"),"cloud")]),
+                group(selectSetting("Оформление",[["system","Системное"],["light","Светлое"],["dark","Тёмное"]],state.theme,
+                    value=>setting("theme",value)),
+                selectSetting("Хранить аудио",[[1,"1 день"],[7,"7 дней"],[30,"30 дней"],[365,"365 дней"],[0,"Всегда"]],
+                    state.retention,value=>setting("retention",Number(value)))),
+                el("small","muted","Срок отсчитывается после сохранения расшифровки.")
+            ];
+            break;
+        case "add":
+            title="Добавить";
+            content=[group(link("Импорт из файлов",close(()=>native("import")),"folder"),
+                link("Диктовка",close(()=>state.giga?native("record",{dictation:true}):show("settings")),"text"))];
+            break;
+        case "item": {
+            title="Действия с записью";
+            const row = state.rows.find(r=>r.id===data.row.id) || data.row;
+            const cmd = (name,fields={})=>close(()=>native(name,{id:row.id,...fields}));
+            const actions = [link("Переименовать",()=>show("rename",{row}),"edit")];
+            if (row.cloud) {
+                actions.push(link("Открыть в кабинете",cmd("editor"),"cloud"));
+                if (row.cloudAudio && !row.audio) actions.push(link("Скачать аудио",cmd("downloadAudio"),"download"));
+                actions.push(link("Удалить из кабинета…",()=>show("delete",{row,both:false}),"trash",true));
+                actions.push(link("Удалить с Android и из кабинета…",()=>show("delete",{row,both:true}),"trash",true));
+            } else if (row.hasLocal && state.account) actions.push(link("Отправить текст в кабинет",cmd("pushText"),"cloud"));
+            actions.push(link("Удалить с Android",cmd("trash"),"trash",true));
+            content=[group(...actions)];
+            break;
+        }
+        case "rename": {
+            title="Переименовать";
+            done="Отмена";
+            const input=el("input");
+            input.value=data.row.title;
+            input.setAttribute("aria-label","Название записи");
+            const form=el("form","stack",el("label","field",input));
+            const save=el("button","primary","Сохранить"); save.type="submit"; form.append(save);
+            form.addEventListener("submit",e=>{ e.preventDefault(); if(input.value.trim()) {dismiss(); native("rename",{id:data.row.id,title:input.value});} });
+            content=[form];
+            setTimeout(()=>{if(sheet?.kind==="rename"){input.focus();input.select();}},80);
+            break;
+        }
+        case "trash": {
+            title="Недавно удалённые";
+            content=state.rows.filter(r=>r.deleted).map(row=>el("div","panel",el("h3",null,row.title),
+                el("small","muted",displayDate.format(new Date(row.deleted))),
+                el("div","row",call("restore",{id:row.id},"Восстановить"),
+                    btn("Удалить","quiet danger",()=>show("erase",{row})))));
+            if (!content.length) content=[el("p","muted","Корзина пуста")];
+            else content.push(el("small","muted","Записи хранятся здесь 7 дней."));
+            break;
+        }
+        case "erase":
+            title="Удалить навсегда?";
+            done="Отмена";
+            content=[el("p",null,data.row.title),btn("Удалить","secondary danger",
+                close(()=>{native("erase",{id:data.row.id}); show("trash");}),"trash")];
+            break;
+        case "delete":
+            title=data.both ? "Удалить в обоих местах?" : "Удалить из кабинета?";
+            done="Отмена";
+            content=[el("p",null,data.both ? "Запись исчезнет из кабинета. Локальная копия попадёт в корзину на Android."
+                : "Облачная запись будет удалена из кабинета."),
+                btn("Удалить","secondary danger",close(()=>native("deleteCloud",{id:data.row.id,both:data.both})),"trash")];
+            break;
+        case "price": {
+            title="Расшифровка в облаке";
+            done="Отмена";
+            const price = state.quote;
+            if (!price) return;
+            const confirm = btn("Расшифровать","primary",()=>{
+                sheet=null; dialog.close(); native("pay",{id:price.row,speakers});
+            });
+            content=[el("p",null,"Стоимость "+money.format(price.kopecks/100)+"."),confirm];
+            break;
+        }
+        case "dictation":
+            title="Диктовка";
+            content=[el("p",null,state.dictation),
+                el("div","row",call("copyDictation",{},"Скопировать","primary fill"),
+                    call("shareDictation",{},"Поделиться","secondary fill","share"))];
+            break;
+        case "export": {
+            title="Экспорт";
+            const fields={id:data.row.id,alternative,format};
+            const tabs=el("div","options",...formats.map(value=>{
+                const tab=btn(value,"secondary",()=>{format=value;drawSheet(true);});
+                tab.setAttribute("aria-pressed",String(value===format));
+                return tab;
+            }));
+            content=[group(check("Имена говорящих",state.speakerExport,value=>setting("speakerExport",value)),
+                check("Таймкоды в тексте",state.timeExport,value=>setting("timeExport",value))),
+                tabs,call("export",fields,"Поделиться "+format,"primary","share"),
+                call("export",{...fields,save:true},"Сохранить файл","secondary","download"),
+                call("copy",fields,"Скопировать текст","quiet")];
+            break;
+        }
+    }
+    const children=content.flat(Infinity);
+    dialog.replaceChildren(el("div","sheet",el("div","grab"),
+        el("div","row spread sheet-head",el("h2",null,title),btn(done,"quiet",dismiss)),...children));
+    dialog.setAttribute("aria-label",title);
+    drawAlert();
+}
+
+function drawAlert() {
+    // A modal lives above the page in Chromium. Put errors in the modal
+    // while it is open so a failed download or sync can be seen immediately.
+    dialog.querySelector(".sheet-alert")?.remove();
+    alertBox.replaceChildren();
+    if (!state.alert) return;
+    const toast = el("div","toast",el("p",null,state.alert),
+        btn("Закрыть","",()=>native("dismiss"),"close",true));
+    if (sheet && dialog.querySelector(".sheet")) {
+        const banner = el("div","sheet-alert",toast);
+        banner.setAttribute("role","status");
+        dialog.querySelector(".sheet-head").after(banner);
+    } else alertBox.append(toast);
+}
+
+window.updateNative = value => {
+    const previous = state;
+    state=value;
+    document.documentElement.classList.toggle("dark",!!value.dark);
+    // Session and library transitions drive structural updates. A metering
+    // tick must never steal focus from a search field or drag handle.
+    const slim = JSON.stringify({...value,player:undefined,take:value.take && {paused:value.take.paused,dictation:value.take.dictation}});
+    if (slim!==last) {
+        last=slim;
+        if(previous.selected?.id!==state.selected?.id) { main.scrollTop=0; alternative=false; redo=false; transcriptQuery=""; }
+        repaint();
+        if (state.quote && !previous.quote) show("price");
+        else if (state.dictation && !previous.dictation) show("dictation");
+        else if ((!state.dictation && sheet?.kind === "dictation") || (!state.quote && sheet?.kind === "price")) {
+            sheet=null; dialog.close();
+        } else drawSheet();
+        if (state.alert!==previous.alert || !sheet) drawAlert();
+    } else drawMeters();
+};
+window.updateMeters = metrics => {
+    // The full state arrives first when an Activity attaches or a take
+    // starts. Meter updates change only numeric displays and the waveform.
+    state.take = metrics.take;
+    state.player = metrics.player;
+    drawMeters();
+};
+window.nativeBack = () => {
+    if (sheet) { dismiss(); return true; }
+    if (state.selected) { go(null); return true; }
+    return false;
+};
+repaint();
+native("ready");
