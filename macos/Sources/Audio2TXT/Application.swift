@@ -433,7 +433,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let window = meeting ?? makeMeetingPanel()
         window.setAccessibilityLabel("Автодетект встреч")
         window.contentViewController = NSHostingController(rootView: MeetingView(model: model, name: name, start: { [weak self] in
-            self?.toggleCapture()
+            // The card offers only to start. A queued click while a recording
+            // starts elsewhere must never stop the recording instead.
+            Task { await self?.model.startRecording() }
         }, skip: { [weak self] in
             self?.model.skipMeetingSuggestion()
         }))

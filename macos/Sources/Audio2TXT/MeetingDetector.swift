@@ -65,6 +65,10 @@ final class MeetingDetector {
             offered.formIntersection(active)
             for bundle in applications where firstSeen[bundle] == nil { firstSeen[bundle] = now }
 
+            // A meeting already covered by this recording needs no prompt
+            // when the recording ends. Re-arm it when the microphone goes idle.
+            if recording { offered.formUnion(active) }
+
             if let shownAt, active.isEmpty || recording || now - shownAt >= 30 {
                 _ = dismiss()
                 return .dismiss
