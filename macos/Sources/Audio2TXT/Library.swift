@@ -167,7 +167,7 @@ final class Library: ObservableObject {
     @Published private(set) var undoRemoval: UUID?
     @Published var failure: String?
     @Published var showRecordingSetup = false
-    @Published var recordingAccessNeedsRestart = false
+    @Published var recordingAccessIssue: RecordingAccessError?
     @Published var theme = AudioTheme(rawValue: UserDefaults.standard.string(forKey: "audioTheme") ?? "") ?? .system {
         didSet { UserDefaults.standard.set(theme.rawValue, forKey: "audioTheme") }
     }
@@ -707,7 +707,9 @@ final class Library: ObservableObject {
 
     func startRecording() async {
         guard recorder == nil, !captureBusy else { return }
-        guard RecordingAccess.current.ready else {
+        // Keep microphone onboarding explicit. Only the actual system audio
+        // request can tell if ScreenCaptureKit will accept this process.
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             showRecordingSetup = true
             return
         }
@@ -734,6 +736,7 @@ final class Library: ObservableObject {
                 }
             }
             try await capture.start()
+            recordingAccessIssue = nil
             recorder = capture
             recordingOwner = owner
             recordingSince = Date()
@@ -746,7 +749,7 @@ final class Library: ObservableObject {
                 try? FileManager.default.removeItem(at: directory)
             }
             if let accessError = error as? RecordingAccessError {
-                recordingAccessNeedsRestart = accessError == .restartRequired
+                recordingAccessIssue = accessError
                 showRecordingSetup = true
             } else {
                 failure = error.localizedDescription

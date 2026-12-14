@@ -12,10 +12,31 @@ enum AppError: LocalizedError {
 }
 
 struct RecordingAccess {
-    let microphone: AVAuthorizationStatus
-    let systemAudio: Bool
+    var microphone: AVAuthorizationStatus
+    var systemAudio: Bool
+    var issue: RecordingAccessError?
+    var probeFailure: String?
 
     var ready: Bool { microphone == .authorized && systemAudio }
+
+    // The passive CoreGraphics value is only an initial hint for the sheet.
+    // Once the user requests a check, trust the API used by Recorder. A
+    // missing display or a stream error is not evidence of a privacy denial.
+    mutating func applySystemProbe(_ result: Result<Void, Error>) {
+        issue = nil
+        probeFailure = nil
+        switch result {
+        case .success:
+            systemAudio = true
+        case .failure(let error):
+            systemAudio = false
+            if let denied = error as? RecordingAccessError {
+                issue = denied
+            } else {
+                probeFailure = error.localizedDescription
+            }
+        }
+    }
 
     static var current: Self {
         Self(microphone: AVCaptureDevice.authorizationStatus(for: .audio),
@@ -101,13 +122,9 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sen
     }
 
     @MainActor func start() async throws {
-        // The user can revoke access between opening the library and starting
-        // a recording. Recheck at the point where work would capture audio.
-        guard RecordingAccess.current.ready else { throw RecordingAccessError.missing }
-        let content = try await Self.shareableContent()
-        guard let display = (content.displays.first { $0.displayID == CGMainDisplayID() } ?? content.displays.first) else {
-            throw AppError.message("ScreenCaptureKit не нашёл доступный дисплей.")
-        }
+        // A negative CoreGraphics preflight can outlive a permission change.
+        // ScreenCaptureKit authorizes both the display lookup and stream start.
+        let display = try await Self.captureDisplay()
         // This is a system-output recording, including the library player.
         // Decouple the playback mix from ScreenCaptureKit's input by capturing
         // both output channels here and converting to the stored mono track.
@@ -131,9 +148,15 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sen
         }
     }
 
-    @MainActor static func shareableContent() async throws -> SCShareableContent {
+    // Also used by the setup sheet. Looking up the filter source does not
+    // create a stream, register any output or write a recording.
+    @MainActor static func captureDisplay() async throws -> SCDisplay {
         do {
-            return try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+            let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+            guard let display = (content.displays.first { $0.displayID == CGMainDisplayID() } ?? content.displays.first) else {
+                throw AppError.message("ScreenCaptureKit не нашёл доступный дисплей.")
+            }
+            return display
         } catch let error as SCStreamError where error.code == .userDeclined {
             throw screenAccessError
         }
