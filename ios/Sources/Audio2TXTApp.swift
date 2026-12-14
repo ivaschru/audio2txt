@@ -119,7 +119,7 @@ struct Home: View {
                 VStack(alignment: .leading, spacing: 22) {
                     HStack(spacing: 10) {
                         BrandMark().frame(width: 26, height: 24)
-                        Text("audio2txt").font(.title3.weight(.heavy))
+                        Text("Audio2TXT").font(.title3.weight(.heavy))
                         Spacer()
                         IconControl(image: "gearshape", label: "Настройки") { settings = true }
                     }

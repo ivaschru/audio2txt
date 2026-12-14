@@ -109,7 +109,7 @@ function go(id) {
 function brand() {
     const mark = el("span","brand");
     mark.innerHTML = '<svg aria-hidden="true" viewBox="0 0 26 24"><path fill="currentColor" d="M1 23h4L13.48 2h-4Z"/><path fill="var(--mark)" d="M8 23h4l6.06-15h-4ZM15 23h4l3.64-9h-4Z"/></svg>';
-    mark.append("audio2txt");
+    mark.append("Audio2TXT");
     return mark;
 }
 function drawHead(row) {

@@ -77,7 +77,7 @@ struct Brand: View {
                     ctx.fill(logoPath(size, index: index), with: .color(index == 0 ? ink : Color(nsColor: brandOrange)))
                 }
             }.frame(width: 26, height: 24).accessibilityHidden(true)
-            Text("audio2txt").font(Self.wordmarkFont).fixedSize()
+            Text("Audio2TXT").font(Self.wordmarkFont).fixedSize()
         }
     }
 }
