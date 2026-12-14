@@ -133,9 +133,9 @@ async function main() {
             for (const distance of end==="touchCancel" ? [30,65,delta] : [delta]) {
                 await swipe("touchMove",distance);
                 if (distance!==30 && end!=="touchCancel") continue;
-                const verb = distance<72 ? "Потяните" : "Отпустите";
-                assert.equal(await hint.textContent(),verb+", чтобы синхронизировать тексты с личным кабинетом");
-                assert.equal(await hint.getByText(verb, {exact:false}).isVisible(),distance!==30);
+                assert.equal(await hint.getByText(/Потяните/).count(),0);
+                assert.equal(await hint.getByText("Отпустите, чтобы синхронизировать тексты с личным кабинетом",
+                    {exact:true}).isVisible(),distance>=72);
                 assert.deepEqual(await page.locator("header").boundingBox(),header);
                 const height = (await hint.boundingBox()).height;
                 assert(height>0);
@@ -159,6 +159,10 @@ async function main() {
         assert.deepEqual(await pull(),[]);
         const signed = {...empty,account:"test@example.invalid",auto:false};
         await render(signed);
+        await button("Настройки").click();
+        assert(await page.getByText("Потяните список записей вниз, чтобы синхронизировать тексты с личным кабинетом.").isVisible());
+        await button("Готово").click();
+        assert.equal(await page.locator("main").getByText(/Потяните/).count(),0);
         assert.deepEqual(await pull(30),[]);
         assert.deepEqual(await pull(100,"touchCancel"),[]);
         assert.deepEqual(await pull(),[{action:"sync"}]);

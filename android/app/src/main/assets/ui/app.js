@@ -169,7 +169,8 @@ main.addEventListener("touchstart",event=>{
     clearPull();
     if (!canPull() || event.touches.length !== 1 || event.target.closest("input")) return;
     const touch = event.touches[0];
-    const arrow = icon("refresh"), label = el("span");
+    const arrow = icon("refresh");
+    const label = el("span",null,"Отпустите, чтобы синхронизировать тексты с личным кабинетом");
     const content = el("div","refresh-content",arrow,label);
     const hint = el("div","refresh-hint",content);
     pull = {x:touch.clientX,y:touch.clientY,hint,content,arrow,label,ready:false};
@@ -182,19 +183,16 @@ main.addEventListener("touchmove",event=>{
     if (distance <= 0 || Math.abs(touch.clientX-pull.x) > distance) return clearPull();
     if (event.cancelable) event.preventDefault();
     pull.ready = distance >= pullDistance;
-    pull.label.textContent = pull.ready
-        ? "Отпустите, чтобы синхронизировать тексты с личным кабинетом"
-        : "Потяните, чтобы синхронизировать тексты с личным кабинетом";
     if (!pull.hint.isConnected) main.prepend(pull.hint);
     // Раскрываем только зазор в начале списка. Высоту берём по фактическим
     // строкам подсказки, чтобы крупный системный шрифт тоже поместился.
     const fraction = Math.min(1,distance/pullDistance);
-    // Оставляем последнюю часть движения для смены полной подписи.
-    // Пока строки не помещаются, видна только поворачивающаяся стрелка.
+    // Скрытая подпись сохраняет высоту, поэтому на пороге обновления
+    // не меняется траектория стрелки. До порога подсказка есть в настройках.
     const reveal = Math.min(1, fraction / 0.8);
     const height = pull.content.offsetHeight * reveal;
     pull.hint.style.height = height+"px";
-    pull.label.style.visibility = reveal === 1 ? "visible" : "hidden";
+    pull.label.style.visibility = pull.ready ? "visible" : "hidden";
     pull.arrow.style.transform = "rotate("+(fraction*270-270)+"deg) scale("+Math.min(1,fraction*2)+")";
 },{passive:false});
 main.addEventListener("touchend",()=>{
@@ -445,6 +443,7 @@ function drawSheet(force = false) {
                     el("p","check",state.account),
                     link("Открыть кабинет",()=>native("cabinet"),"cloud"),
                     link("Синхронизировать тексты",()=>native("sync"),"check"),
+                    el("small","muted","Потяните список записей вниз, чтобы синхронизировать тексты с личным кабинетом."),
                     check("Автосинхронизация текстов",state.auto,value=>setting("auto",value)),
                     link("Выйти",()=>native("logout"),null,true)
                 ] : [link("Войти в Audio2TXT",()=>native("login"),"cloud")]),

@@ -834,6 +834,8 @@ private struct Settings: View {
                         Button("Синхронизировать тексты") {
                             Task { await library.sync(for: account.accountId) }
                         }.disabled(library.syncState != nil)
+                        Text("Потяните список записей вниз, чтобы синхронизировать тексты с личным кабинетом.")
+                            .font(.footnote).foregroundStyle(Palette.secondary)
                         Toggle("Автосинхронизация текстов", isOn: Binding(
                             get: { library.automaticSyncEnabled },
                             set: { library.setAutomaticSync($0, for: account.accountId) }
@@ -976,10 +978,14 @@ private struct LibraryScroll<Content: View>: View {
                     ViewThatFits(in: .vertical) {
                         VStack(spacing: 6) {
                             arrow
-                            Text(SyncPull.hint(ready: distance >= threshold))
+                            // Сохраняем геометрию стрелки при смене состояния.
+                            // Подпись и запуск используют один порог.
+                            Text("Отпустите, чтобы синхронизировать тексты с личным кабинетом")
                                 .font(.footnote)
                                 .foregroundStyle(Palette.secondary)
                                 .multilineTextAlignment(.center)
+                                .opacity(distance >= threshold ? 1 : 0)
+                                .accessibilityHidden(distance < threshold)
                         }
                         .fixedSize(horizontal: false, vertical: true)
                         arrow.scaleEffect(min(1, progress * 2.5))
@@ -1004,11 +1010,6 @@ private struct SyncPull: UIViewRepresentable {
     @Binding var distance: CGFloat
     let threshold: CGFloat
     var refresh: () -> Void
-
-    static func hint(ready: Bool) -> String {
-        ready ? "Отпустите, чтобы синхронизировать тексты с личным кабинетом"
-              : "Потяните, чтобы синхронизировать тексты с личным кабинетом"
-    }
 
     func makeUIView(context: Context) -> Observer { Observer() }
     func updateUIView(_ view: Observer, context: Context) { view.pull = self }
