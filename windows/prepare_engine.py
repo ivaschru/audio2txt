@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import sys
 import tarfile
 
@@ -103,13 +104,18 @@ def prepare(destination):
     page = engine / 'index.html'
     page.write_text(page.read_text().replace('<script type="module"',
         '<script src="/audio/local-assets/windows.js"></script>\n<script type="module"'), encoding='utf-8')
-    for name in ['dictation.py', 'dictation_stitch.py', 'recognition_rules.py', 'silero-LICENSE']:
-        (worker / name).write_bytes(inputs[MAC + name])
+    # The desktop clients ship one dictation protocol from this checkout.
+    # The pinned release above still supplies the ordinary recording engine.
+    repo = PROJECT.parent
+    for name in ['dictation.py', 'dictation_dictionary.py', 'dictation_stitch.py', 'recognition_rules.py', 'silero-LICENSE']:
+        shutil.copyfile(repo / MAC / name, worker / name)
+    for name in ['bpe.vocab', 'GigaAM.LICENSE']:
+        shutil.copyfile(repo / 'shared/transcription/dictation' / name, worker / name)
     local = os.environ.get('AUDIO2TXT_VAD')
     detector = Path(local).read_bytes() if local else fetch(SILERO)
     (worker / 'silero_vad.onnx').write_bytes(verified('Silero', detector, LOCK['silero']))
     (destination / 'Audio2TXT-LICENSE.txt').write_bytes(inputs['LICENSE'])
-    (destination / 'MODELS.md').write_bytes(inputs['shared/transcription/MODELS.md'])
+    shutil.copyfile(repo / 'shared/transcription/MODELS.md', destination / 'MODELS.md')
     (destination / 'engine.sha256').write_bytes(inputs[MAC + 'engine.sha256'])
     print(f'{LOCK["tag"]}: проверены общий движок, диктовка и Silero VAD.')
 

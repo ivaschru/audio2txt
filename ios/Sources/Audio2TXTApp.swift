@@ -833,6 +833,9 @@ private struct Settings: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    NavigationLink("Словарь") { DictionarySettings() }
+                }
                 Section("Распознавание на iPhone") {
                     if let state = library.modelActivity { HStack { ProgressView(); Text(state) } }
                     else if library.modelsReady && library.speakerModelReady { Label("Модели готовы", systemImage: "checkmark.circle") }
@@ -897,6 +900,45 @@ private struct Settings: View {
             .navigationTitle("Настройки")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
         }
+    }
+}
+
+private struct DictionarySettings: View {
+    @AppStorage(DictationDictionary.hintsKey) private var hints = ""
+    @AppStorage(DictationDictionary.spellingKey) private var spelling = ""
+
+    var body: some View {
+        Form {
+            Section {
+                editor("Подсказки", text: $hints)
+            } header: {
+                Text("Подсказки")
+            } footer: {
+                Text("Имена и термины, которые модели стоит искать в речи. По одной подсказке на строку.")
+            }
+            Section {
+                editor("Точное написание", text: $spelling)
+            } header: {
+                Text("Точное написание")
+            } footer: {
+                Text("Заменяет распознанные слова и фразы. По одной замене на строку, например: пул реквест = pull request.")
+            }
+            Section {
+                Text("Словарь применяется к диктовке на этом iPhone.")
+                    .font(.footnote).foregroundStyle(Palette.secondary)
+            }
+        }
+        .navigationTitle("Словарь")
+        .navigationBarTitleDisplayMode(.inline)
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    private func editor(_ title: String, text: Binding<String>) -> some View {
+        TextEditor(text: text)
+            .frame(minHeight: 95)
+            .autocorrectionDisabled()
+            .textInputAutocapitalization(.never)
+            .accessibilityLabel(title)
     }
 }
 

@@ -182,6 +182,12 @@ internal sealed class Dictation : IDisposable
     {
         try
         {
+            // Capture the settings before the first await. An edit during
+            // live insertion is picked up by the next dictation.
+            var configuration = JsonSerializer.Serialize(new
+            {
+                start = new { hints = settings.DictationHints, spelling = settings.DictationSpelling }
+            });
             // Warm up on key-down while speech is still arriving. This
             // single reader is the only owner of the worker's two pipes.
             if (worker is null || worker.HasExited)
@@ -192,6 +198,11 @@ internal sealed class Dictation : IDisposable
                 if (!ready.RootElement.TryGetProperty("ready", out var value) || !value.GetBoolean())
                     throw new InvalidOperationException("Не удалось запустить модель диктовки.");
             }
+            await worker.StandardInput.WriteLineAsync(configuration);
+            await worker.StandardInput.FlushAsync();
+            using (var started = await ReplyAsync(worker))
+                if (!started.RootElement.TryGetProperty("ready", out var startedState) || !startedState.GetBoolean())
+                    throw new InvalidOperationException("Не удалось запустить модель диктовки.");
             await foreach (var chunk in chunks.ReadAllAsync())
             {
                 if (disposed || worker is null) return;

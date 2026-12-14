@@ -11,7 +11,8 @@ void Audio2TXTInstallInference(WKUserContentController * _Nonnull controller,
 // Диктовку выбирает приложение при создании задания. Отключение разметки
 // говорящих в обычной записи само по себе не включает фильтрацию Silero.
 void Audio2TXTInstallInferenceForJob(WKUserContentController * _Nonnull controller,
-                                    NSURL * _Nonnull models, NSURL * _Nonnull page, bool dictation);
+                                    NSURL * _Nonnull models, NSURL * _Nonnull page, bool dictation,
+                                    NSString * _Nonnull hotwords);
 #ifdef __cplusplus
 }
 #endif

@@ -161,7 +161,7 @@ public partial class MainWindow
             FontSize = 19, Margin = new Thickness(10, 3, 0, 0) });
         DockPanel.SetDock(top, Dock.Top);
         outer.Children.Add(top);
-        var sidebar = new ListBox { ItemsSource = new[] { "Основное", "Диктовка", "Обновления" },
+        var sidebar = new ListBox { ItemsSource = new[] { "Основное", "Диктовка", "Словарь", "Обновления" },
             Width = 210, Padding = new Thickness(12), SelectedIndex = section };
         AutomationProperties.SetName(sidebar, "Разделы настроек");
         sidebar.SelectionChanged += (_, _) => { if (sidebar.SelectedIndex >= 0) ShowSettings(sidebar.SelectedIndex); };
@@ -273,6 +273,28 @@ public partial class MainWindow
             ActionButton("Скопировать последнюю диктовку", (_, _) => dictation.Copy()).IsEnabled = dictation.CanCopy;
             if (!engine.DictationReady) ActionButton("Подготовить диктовку", async (_, _) => await Prepare(true));
             ActionButton("Разрешения для записи…", (_, _) => SetupRecording());
+        }
+        else if (section == 2)
+        {
+            void Editor(string title, string instructions, string value, Action<string> save)
+            {
+                Line(title);
+                Line(instructions, true);
+                var input = new TextBox { Text = value, MinHeight = 105, AcceptsReturn = true,
+                    VerticalScrollBarVisibility = ScrollBarVisibility.Auto, TextWrapping = TextWrapping.Wrap };
+                AutomationProperties.SetName(input, title);
+                input.TextChanged += (_, _) =>
+                {
+                    try { save(input.Text); library.SaveSettings(); }
+                    catch (Exception ex) { Status(ex.Message); }
+                };
+                body.Children.Add(input);
+            }
+            Editor("Подсказки", "Имена и термины, которые модели стоит искать в речи. По одной подсказке на строку.",
+                prefs.DictationHints, value => prefs.DictationHints = value);
+            Editor("Точное написание", "Заменяет распознанные слова и фразы. По одной замене на строку, например: пул реквест = pull request.",
+                prefs.DictationSpelling, value => prefs.DictationSpelling = value);
+            Line("Словарь применяется к диктовке на этом компьютере.", true);
         }
         else
         {

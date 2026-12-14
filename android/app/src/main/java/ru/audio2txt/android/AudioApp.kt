@@ -112,9 +112,13 @@ class AudioApp : Application() {
         "light" -> false
         else -> resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
     }
+    private fun dictionary() = DictationDictionary(
+        prefs.getString("dictationHints","").orEmpty(), prefs.getString("dictationSpelling","").orEmpty()
+    )
+
     fun setting(name: String, data: JSONObject) {
         when (name) {
-            "theme" -> prefs.edit().putString("theme",data.getString("value")).apply()
+            "theme","dictationHints","dictationSpelling" -> prefs.edit().putString(name,data.getString("value")).apply()
             "speakerExport","timeExport" -> prefs.edit().putBoolean(name,data.getBoolean("value")).apply()
             "retention" -> {
                 prefs.edit().putInt(name,data.getInt("value")).apply()
@@ -396,11 +400,13 @@ class AudioApp : Application() {
             return
         }
         work(Work("Подготовка аудио",id,0),inference=true) { report ->
-            val result = engine.run(file,speakers,dictated,report)
+            val dictionary = if (dictated) dictionary() else null
+            val result = engine.run(file,speakers,dictated,dictionary?.hotwords.orEmpty(),report)
+            val document = dictionary?.apply(result.document) ?: result.document
             withContext(Dispatchers.IO) {
-                library.change(id) { it.copy(local=result.document,localEdited=false,duration=result.duration,saved=System.currentTimeMillis()) }
+                library.change(id) { it.copy(local=document,localEdited=false,duration=result.duration,saved=System.currentTimeMillis()) }
             }
-            if (dictated) dictation = result.document.cues.joinToString(" ") { it.text }
+            if (dictated) dictation = document.cues.joinToString(" ") { it.text }
             open(id)
         }
     }
@@ -543,12 +549,14 @@ class AudioApp : Application() {
         val rows = library.items.filter { it.visible(me?.id) }
         val w = working
         val metrics = meters()
+        val dictionary = dictionary()
         return obj("ready" to ready,"rows" to JSONArray(rows.map { it.view(me?.id,false) }),
             "selected" to rows.firstOrNull { it.id==selected && it.deleted==null }?.view(me?.id,true),
             "take" to metrics.opt("take"),
             "work" to w?.let { obj("label" to it.label,"percent" to it.percent,"row" to it.row,"cancel" to (ticket!=null)) },
             "player" to metrics.opt("player"),
             "alert" to alert, "dictation" to dictation,
+            "dictationHints" to dictionary.hints, "dictationSpelling" to dictionary.spelling,
             "quote" to quote?.let { obj("row" to it.row,"kopecks" to it.kopecks) },
             "account" to me?.email,"auto" to autoEnabled(),"retention" to retention,
             "giga" to models.ready(false),"models" to models.ready(true),

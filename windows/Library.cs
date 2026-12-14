@@ -138,6 +138,8 @@ internal sealed class Settings
     public int Retention { get; set; }
     public bool MeetingDetection { get; set; } = true;
     public bool Dictation { get; set; }
+    public string DictationHints { get; set; } = "";
+    public string DictationSpelling { get; set; } = "";
     public bool HoldToDictate { get; set; } = true;
     public bool InsertAsYouGo { get; set; }
     public int DictationUnloadMinutes { get; set; } = 1;

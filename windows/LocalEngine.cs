@@ -114,16 +114,20 @@ internal sealed class LocalEngine(string root)
         {
             UseShellExecute = false,
             RedirectStandardOutput = true,
-            RedirectStandardError = !redirectInput,
+            RedirectStandardError = true,
             RedirectStandardInput = redirectInput,
             StandardOutputEncoding = Encoding.UTF8,
             CreateNoWindow = true,
             WorkingDirectory = Resources
         };
-        if (!redirectInput) info.StandardErrorEncoding = Encoding.UTF8;
+        info.StandardErrorEncoding = Encoding.UTF8;
         foreach (var arg in args) info.ArgumentList.Add(arg);
         foreach (var field in environment ?? []) info.Environment[field.Key] = field.Value;
-        return Process.Start(info) ?? throw new InvalidOperationException("Не удалось запустить локальный движок.");
+        var process = Process.Start(info) ?? throw new InvalidOperationException("Не удалось запустить локальный движок.");
+        // Sherpa can write rejected BPE tokens to stderr. Drain the pipe
+        // without attaching a logger or exposing private dictionary entries.
+        if (redirectInput) process.BeginErrorReadLine();
+        return process;
     }
 
     private static async Task RunAsync(string executable, IEnumerable<string> arguments, Dictionary<string, string>? environment = null)

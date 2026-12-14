@@ -161,6 +161,11 @@ dialog::backdrop { background:#15120e55; }
 .list-button { display:flex; gap:10px; align-items:center; width:100%; text-align:left; }
 .list-button + .list-button { border-top:1px solid var(--stroke); }
 .group { padding:6px 13px; border:1px solid var(--stroke); background:var(--card); border-radius:15px; }
+.dictionary-input {
+    box-sizing:border-box; width:100%; min-height:108px; padding:10px 12px;
+    color:var(--ink); background:var(--card); border:1px solid var(--stroke); border-radius:12px;
+    font:inherit; resize:vertical;
+}
 .group select { max-width:62%; border:0; background:transparent; min-height:44px; color:var(--accent); }
 .options { display:flex; gap:7px; flex-wrap:wrap; }
 .options .secondary { min-width:62px; }

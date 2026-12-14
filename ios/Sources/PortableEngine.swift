@@ -19,6 +19,7 @@ final class LocalEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
     private var pending: CheckedContinuation<Transcript, Error>?
 
     static func transcribe(_ file: URL, models: ModelStore, speakers: Bool, dictation: Bool = false,
+                           hotwords: String = "",
                            progress: @escaping (String, Int) -> Void) async throws -> Transcript {
         guard let resources = Bundle.main.resourceURL?.appending(path: "PortableEngine"),
               FileManager.default.fileExists(atPath: resources.appending(path: "index.html").path) else {
@@ -37,7 +38,7 @@ final class LocalEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
         let engine = LocalEngine(speakers: speakers, dictation: dictation, progress: progress)
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
-            return try await engine.load(page, models: models.root)
+            return try await engine.load(page, models: models.root, hotwords: hotwords)
         } onCancel: {
             Task { @MainActor in engine.complete(.failure(CancellationError())) }
         }
@@ -58,7 +59,7 @@ final class LocalEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
         self.progress = progress
     }
 
-    private func load(_ page: URL, models: URL) async throws -> Transcript {
+    private func load(_ page: URL, models: URL, hotwords: String) async throws -> Transcript {
         let configuration = WKWebViewConfiguration()
         // Во время локального задания WebKit обрабатывает сообщения даже
         // если окно уже потеряло фокус или ещё не получило keyWindow.
@@ -70,7 +71,7 @@ final class LocalEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
         #if A2_IOS_NATIVE
         // В Debug и Release используем один путь. Обязательный импорт выше
         // выявляет отсутствие библиотеки уже при сборке приложения.
-        Audio2TXTInstallInferenceForJob(configuration.userContentController, models, page, dictation)
+        Audio2TXTInstallInferenceForJob(configuration.userContentController, models, page, dictation, hotwords)
         #elseif canImport(Audio2TXTInference)
         // В тестовой сборке с новым графом пользователь получает тот же
         // движок, что и в автоматической проверке. В ранних прототипах

@@ -20,7 +20,7 @@ from pathlib import Path
 
 
 RATE = 16_000
-CASES = {"silence", "noise", "okay-en", "okay-ru", "phrase", "noise-last", "noise-first"}
+CASES = {"silence", "noise", "okay-en", "okay-ru", "phrase", "noise-last", "noise-first", "dictionary"}
 BOUNDARY_MS = 16_020
 
 
@@ -56,6 +56,7 @@ def generate(folder):
         "okay-en": say("Samantha", "Okay", quiet=True),
         "okay-ru": say("Milena", "Окей", quiet=True),
         "phrase": phrase,
+        "dictionary": say("Milena", "Открой Трелио и найди задачу."),
         "noise-last": np.concatenate((np.pad(phrase, (0, boundary - len(phrase))), np.tile(noise, 6))),
         "noise-first": np.concatenate((np.tile(noise, 16), np.zeros(boundary - 16 * RATE),
                                        phrase, np.zeros(6 * RATE))),
@@ -78,7 +79,7 @@ def check(folder, result):
     samples = report["samples"]
     errors = [f"{name} — {reason}" for name, reason in report["errors"].items()]
     if set(samples) != CASES or set(manifest) != CASES:
-        errors.append("Нужны все семь записей в манифесте и отчёте")
+        errors.append("Нужны все записи в манифесте и отчёте")
     for name in sorted(CASES & samples.keys() & manifest.keys()):
         sample = samples[name]
         source = folder / f"vad-{name}.wav"
@@ -95,6 +96,9 @@ def check(folder, result):
         if name in {"silence", "noise"}:
             if cues:
                 errors.append(f"{name} — ложная речь")
+        elif name == "dictionary":
+            if "Трелио" not in re.findall(r"\w+", text):
+                errors.append("dictionary — подсказка и точное написание не сработали")
         elif name.startswith("okay-"):
             # Разрешаем транслитерацию настоящего слова и пунктуацию.
             if words not in (["okay"], ["окей"], ["ok"], ["ок"]):
@@ -110,7 +114,7 @@ def check(folder, result):
             errors.append(f"{name} — текст или время отличаются от обычного режима")
     if errors:
         raise SystemExit("\n".join(errors))
-    print("Все семь проверок диктовки и три сравнения обычной расшифровки пройдены.")
+    print("Все восемь проверок диктовки и три сравнения обычной расшифровки пройдены.")
 
 
 if __name__ == "__main__":
