@@ -50,6 +50,20 @@ struct Recording: Codable, Identifiable {
     let id: UUID
     var title: String
     var created: Date
+    // У старых карточек происхождение можно установить по имени местного
+    // файла. Скачанная копия из кабинета не подтверждает дату записи.
+    var originalDateKnown: Bool?
+    var recordedAt: Double? {
+        let local = audioFile == "voice.m4a" || audioFile?.hasPrefix("source.") == true
+        return (originalDateKnown ?? local) ? created.timeIntervalSince1970 : nil
+    }
+
+    mutating func applyDate(_ entry: CloudEntry) {
+        if let date = entry.recordedAt {
+            created = Date(timeIntervalSince1970: date)
+            originalDateKnown = true
+        }
+    }
     var duration: Double
     var audioFile: String?
     var localText: Transcript?
@@ -191,7 +205,6 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
                 catch { self.error = "Не удалось очистить данные удалённого аккаунта на iPhone." }
             }
         }
-        restartAutomaticSync()
         refreshModels()
         // An interruption ends the current take so the app always keeps what it
         // has already recorded. The next take can start as soon as the OS permits.
@@ -212,7 +225,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
     var trash: [Recording] { items.filter { $0.deletedAt != nil }.sorted { $0.created > $1.created } }
     func item(_ id: UUID) -> Recording? { items.first { $0.id == id } }
     func text(for item: Recording, preferCabinet: Bool = false) -> Transcript? {
-        let remote = account.flatMap { item.cabinet[$0.accountId]?.text }
+        let remote = cabinetCopy(item).map { $0.text.withCabinetVersion($0.version) }
         return preferCabinet ? remote ?? item.localText : item.localText ?? remote
     }
     func cabinetCopy(_ item: Recording) -> Recording.CabinetCopy? {
@@ -366,17 +379,26 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         restartAutomaticSync()
     }
 
+    @ObservationIgnored private var foreground = false
+
+    func setForeground(_ active: Bool) {
+        guard foreground != active else { return }
+        foreground = active
+        restartAutomaticSync()
+    }
+
     private func restartAutomaticSync() {
-        syncTask?.cancel()
-        syncTask = nil
-        guard let id = account?.accountId, automaticSyncEnabled else { return }
-        // A sleeping task belongs to the account that started it. Never let a
-        // resumed task use a newly signed-in account as its upload destination.
+        // Отмена прерывает и сон, и текущий сетевой запрос. При быстром
+        // возврате дожидаемся освобождения syncState предыдущим запуском.
+        let previous = syncTask
+        previous?.cancel()
         syncTask = Task { [weak self] in
-            while !Task.isCancelled {
+            await previous?.value
+            guard let id = self?.account?.accountId else { return }
+            while !Task.isCancelled, self?.foreground == true,
+                  self?.account?.accountId == id, self?.automaticSyncEnabled == true {
+                await self?.sync(for: id, automatic: true)
                 do { try await Task.sleep(for: .seconds(120)) } catch { return }
-                guard let self, self.account?.accountId == id, self.automaticSyncEnabled else { return }
-                await self.sync(for: id, automatic: true)
             }
         }
     }
@@ -417,7 +439,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         do {
             try manager.createDirectory(at: folder, withIntermediateDirectories: true)
             let entry = Recording(id: id, title: dictation ? "Диктовка" : "Запись на iPhone · \(now.formatted(date: .abbreviated, time: .shortened))",
-                                  created: now, duration: 0, audioFile: "voice.m4a", automaticSyncAccountID: sourceAccountID)
+                                  created: now, originalDateKnown: true, duration: 0, audioFile: "voice.m4a", automaticSyncAccountID: sourceAccountID)
             // A sidecar survives if iOS kills the process after the file opens
             // and before the library index can be updated.
             try JSONEncoder().encode(entry).write(to: folder.appending(path: "capture.json"), options: .atomic)
@@ -560,7 +582,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
             if manager.fileExists(atPath: destination.path) { try manager.removeItem(at: destination) }
             try manager.copyItem(at: source, to: destination)
             let item = Recording(id: id, title: title ?? source.deletingPathExtension().lastPathComponent,
-                                 created: .now, duration: duration, audioFile: name, automaticSyncAccountID: sourceAccountID)
+                                 created: .now, originalDateKnown: true, duration: duration, audioFile: name, automaticSyncAccountID: sourceAccountID)
             try save { $0.append(item) }
             return true
         } catch {
@@ -668,6 +690,10 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         (player?.currentTime ?? 0, player?.isPlaying ?? false)
     }
     #endif
+
+    func showRecording(_ id: UUID?) {
+        if let playbackID, playbackID != id { closePlayer() }
+    }
 
     func closePlayer() {
         resumeAfterScrub = nil
@@ -844,7 +870,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         defer { running[item.id] = nil }
         do {
             let saved = try await cloud.saveText(id: item.id, title: item.title,
-                                                 duration: Int((item.duration * 1000).rounded()), document: text, account: account)
+                                                 duration: Int((item.duration * 1000).rounded()), document: text, recordedAt: item.recordedAt, account: account)
             guard !Task.isCancelled, self.account?.accountId == accountID else { return }
             let result = try await cloud.document(saved.id, account: account)
             try accept(result, account: account, match: item.id)
@@ -853,7 +879,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         }
     }
 
-    func sync(for accountID: String, automatic: Bool = false) async {
+    func sync(for accountID: String, automatic: Bool = false, notify: Bool = true) async {
         guard let account, account.accountId == accountID, syncState == nil else { return }
         syncState = "Синхронизация"
         defer { syncState = nil }
@@ -870,10 +896,23 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
                 guard !Task.isCancelled, self.account?.accountId == accountID else { return }
                 let entries = try await cloud.entries(account: account, after: cursor)
                 guard !entries.isEmpty else { break }
-                for entry in entries {
+                for var entry in entries {
                     guard !Task.isCancelled, self.account?.accountId == accountID else { return }
                     let matched = items.first { $0.cabinet[account.accountId]?.id == entry.id || $0.id == entry.localId }
-                    if matched?.deletedAt != nil || matched?.cabinet[account.accountId]?.version == entry.version { continue }
+                    if matched?.deletedAt != nil { continue }
+                    // Время создания не меняет версию текста. Для старых
+                    // записей дополняем только идентифицированную пару копий.
+                    if let matched, entry.needsRecordedAt == true, let date = matched.recordedAt,
+                       matched.includedInSync(for: accountID, automatic: automatic) {
+                        entry = try await cloud.supplyDate(date, for: entry.id, account: account)
+                        guard !Task.isCancelled, self.account?.accountId == accountID else { return }
+                    }
+                    if let matched, matched.cabinet[accountID]?.version == entry.version {
+                        if let date = entry.recordedAt, date != matched.recordedAt {
+                            try change(matched.id) { $0.applyDate(entry) }
+                        }
+                        continue
+                    }
                     let result = try await cloud.document(entry.id, account: account)
                     try accept(result, account: account, match: matched?.id)
                 }
@@ -881,7 +920,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
                 guard next != cursor else { break }
                 cursor = next
             }
-            if !automatic, self.account?.accountId == accountID { notice = "Синхронизация завершена." }
+            if notify, !automatic, self.account?.accountId == accountID { notice = "Синхронизация завершена." }
         } catch {
             if !automatic, self.account?.accountId == accountID { self.error = error.localizedDescription }
         }
@@ -893,6 +932,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
                                         audio: result.entry.audio, text: result.document)
         if let id = match {
             try change(id) {
+                $0.applyDate(result.entry)
                 $0.cabinet[account.accountId] = copy
                 if $0.textSavedAt == nil, !result.document.cues.isEmpty { $0.textSavedAt = .now }
                 $0.suppressedCabinet.remove(account.accountId)
@@ -901,6 +941,8 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
             var row = Recording(id: result.entry.localId ?? UUID(), title: result.entry.title,
                                 created: Date(timeIntervalSince1970: result.entry.created),
                                 duration: Double(result.entry.duration) / 1000, automaticSyncAccountID: account.accountId)
+            row.originalDateKnown = result.entry.recordedAt != nil
+            row.applyDate(result.entry)
             row.cabinet[account.accountId] = copy
             try save { $0.append(row) }
         }
@@ -953,8 +995,13 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
             if let existing = item.jobs[accountID] { id = existing }
             else {
                 guard let speakers = uploadWithSpeakers, let file = audioURL(item) else { return }
-                id = try await cloud.upload(file, title: item.title, distinguishSpeakers: speakers, account: account) { [weak self] progress in
-                    self?.running[item.id] = "Отправка \(Int(progress * 100))%"
+                running[item.id] = "Подготовка звука"
+                id = try await AudioImport.withUploadAudio(from: file) { audio in
+                    guard self.account?.accessToken == account.accessToken else { throw CancellationError() }
+                    return try await cloud.upload(audio, title: item.title, recordedAt: item.recordedAt,
+                                                  distinguishSpeakers: speakers, account: account) { [weak self] progress in
+                        self?.running[item.id] = "Отправка \(Int(progress * 100))%"
+                    }
                 }
                 guard self.account?.accessToken == account.accessToken else { return }
                 try change(item.id) { $0.jobs[account.accountId] = id }

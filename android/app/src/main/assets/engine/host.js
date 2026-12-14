@@ -95,6 +95,35 @@ window.runAudio2TXT = async (speakers, dictation) => {
   send(response);
 };
 
+// Тот же FFmpeg выбирает 0:a:0 с -vn. Возвращаем только PCM, без исходного
+// контейнера и его метаданных. Мост WebView принимает строки, поэтому читаем
+// Blob частями и дожидаемся записи каждого блока в приватный кэш приложения.
+window.extractAudio = async () => {
+  let response;
+  try {
+    const {pcm} = await once("prepare.js",{url:new URL("recording",location.href).href},
+      m => progress("Извлечение звука", 50 * ratio(m)));
+    const blockSize = 192 * 1024;
+    for (let offset = 0; offset < pcm.size; offset += blockSize) {
+      const part = pcm.slice(offset, offset + blockSize);
+      const url = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(part);
+      });
+      send({type:"pcm",chunk:url.slice(url.indexOf(",")+1)});
+      progress("Извлечение звука", 50 + 50 * (offset + part.size) / pcm.size);
+    }
+    response = {type:"result"};
+  } catch (e) {
+    response = {type:"error",message:e.message || String(e)};
+  } finally {
+    await window.clearPCM();
+  }
+  send(response);
+};
+
 // Native cancellation destroys this job's renderer. A later launch also
 // clears these two scratch names, including on an aborted previous attempt.
 window.clearPCM = async () => {

@@ -5,6 +5,15 @@ namespace Audio2TXT;
 internal sealed class PlaybackSeek(Action pause, Action<TimeSpan> seek, Action play)
 {
     private bool? resume;
+    // MediaOpened может прийти уже после ухода со страницы. Отложенная
+    // позиция относится только к текущей записи и сбрасывается вместе с ней.
+    public TimeSpan? Pending { get; set; }
+    public TimeSpan? TakePending()
+    {
+        var value = Pending;
+        Pending = null;
+        return value;
+    }
     public bool Dragging => resume.HasValue;
 
     public void Begin(bool playing)
@@ -28,5 +37,9 @@ internal sealed class PlaybackSeek(Action pause, Action<TimeSpan> seek, Action p
     }
 
     // Закрытие записи отменяет и отложенное возобновление воспроизведения.
-    public void Reset() => resume = null;
+    public void Reset()
+    {
+        Pending = null;
+        resume = null;
+    }
 }

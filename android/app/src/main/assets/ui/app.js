@@ -153,6 +153,41 @@ function home() {
     if (state.rows.some(r=>r.deleted)) content.append(btn("Недавно удалённые","quiet small-row",()=>show("trash"),"trash"));
     return content;
 }
+// Ручное обновление не зависит от автосинхронизации. Перехватываем только
+// движение вниз от самого верха библиотеки, оставляя обычную прокрутку списку.
+let pull = null;
+const pullDistance = 72;
+function canPull() {
+    return state.account && !state.selected && !sheet && !state.work && main.scrollTop <= 0;
+}
+function clearPull() {
+    pull?.hint.remove();
+    pull = null;
+}
+main.addEventListener("touchstart",event=>{
+    clearPull();
+    if (!canPull() || event.touches.length !== 1 || event.target.closest("input")) return;
+    const touch = event.touches[0];
+    pull = {x:touch.clientX,y:touch.clientY,hint:el("div","refresh-hint"),ready:false};
+},{passive:true});
+main.addEventListener("touchmove",event=>{
+    if (!pull) return;
+    if (!canPull() || event.touches.length !== 1) return clearPull();
+    const touch = event.touches[0];
+    const distance = touch.clientY-pull.y;
+    if (distance <= 0 || Math.abs(touch.clientX-pull.x) > distance) return clearPull();
+    if (event.cancelable) event.preventDefault();
+    pull.ready = distance >= pullDistance;
+    pull.hint.textContent = pull.ready
+        ? "Отпустите, чтобы синхронизировать тексты с личным кабинетом"
+        : "Потяните, чтобы синхронизировать тексты с личным кабинетом";
+    if (!pull.hint.isConnected) main.prepend(pull.hint);
+},{passive:false});
+main.addEventListener("touchend",()=>{
+    if (pull?.ready && canPull()) native("sync");
+    clearPull();
+});
+main.addEventListener("touchcancel",clearPull);
 function drawBottom(row) {
     const c = state.take;
     if (c) {
@@ -273,36 +308,18 @@ function actionPanel(row) {
     return details;
 }
 
-// Границы движка нужны для точного перехода и субтитров. Для чтения
-// собираем отдельное представление, не меняя ни документ, ни его реплики.
-// Сравниваем ID, поскольку одним именем могут подписать разных людей.
-function readingParagraphs(doc) {
-    const paragraphs = [];
-    let previous, current;
-    for (const cue of doc.cues) {
-        const continues = cue.speaker?.trim() && cue.speaker === previous?.speaker
-            && cue.start - previous.end <= 3000
-            && !/[.!?…][»”’"')\]]*$/u.test(previous.text.trimEnd());
-        if (!continues) {
-            current = {name:doc.speakers[cue.speaker] || "", starts:[], parts:[]};
-            paragraphs.push(current);
-        }
-        current.starts.push(cue.start);
-        current.parts.push(cue.text.trim());
-        previous = cue;
-    }
-    return paragraphs.map(({name,starts,parts})=>({name,starts,text:parts.join(" ")}));
-}
-function populateCues(root,row,paragraphs) {
+function populateCues(root,row,doc) {
     const filter = transcriptQuery.trim().toLocaleLowerCase("ru");
     let count = 0;
     const fragment = document.createDocumentFragment();
-    for (const {name,starts,text} of paragraphs) {
+    for (const {speaker,start,text} of doc.cues) {
+        const name = doc.speakers[speaker] || "";
         if (filter && !(name+" "+text).toLocaleLowerCase("ru").includes(filter)) continue;
         count++;
-        const stamps = starts.map(position => row.audio ? btn(clock(position),"stamp numeric",
-            ()=>native("play",{id:row.id,position})) : el("span","numeric",clock(position)));
-        fragment.append(el("div","cue",el("div","row cue-meta",el("div","row cue-times",stamps),
+        // В режиме чтения один таймкод ведёт к началу всего абзаца.
+        const stamp = row.audio ? btn(clock(start),"stamp numeric",
+            ()=>native("play",{id:row.id,position:start})) : el("span","numeric",clock(start));
+        fragment.append(el("div","cue",el("div","row cue-meta",stamp,
             name ? el("b",null,name) : null),el("p",null,text)));
     }
     if (!count) fragment.append(el("p","muted","Ничего не найдено"));
@@ -313,8 +330,7 @@ function documentPanel(row) {
     const doc = alternative && row.alternative ? row.alternative : row.document;
     const cues = el("div","transcript");
     // Поиск по готовому абзацу находит и фразы на стыке двух реплик.
-    const paragraphs = readingParagraphs(doc);
-    populateCues(cues,row,paragraphs);
+    populateCues(cues,row,doc);
     const exportBtn = btn("Экспорт","circle",()=>show("export",{row}),"share",true);
     const panel = el("section","stack",el("div","row spread",el("h2",null,"Расшифровка"),exportBtn));
     if (row.alternative) {
@@ -327,7 +343,7 @@ function documentPanel(row) {
         panel.append(tabs);
     }
     panel.append(search(transcriptQuery,"Поиск в расшифровке",v=>{
-        transcriptQuery=v; populateCues(cues,row,paragraphs);
+        transcriptQuery=v; populateCues(cues,row,doc);
     }),cues);
     return panel;
 }
@@ -346,6 +362,7 @@ function detail(row) {
         actionPanel(row),documentPanel(row));
 }
 function repaint() {
+    clearPull();
     const row = state.selected;
     // Не заменяем шкалу во время жеста даже при обновлении прогресса
     // расшифровки. При выходе из записи отменяем незаконченный жест.
@@ -354,8 +371,9 @@ function repaint() {
             drag.refresh = true;
             return;
         }
-        drag.refresh = false;
-        finishDrag();
+        // При смене карточки Android уже освободил плеер. Отправлять
+        // отмену жеста нельзя, она возобновляет проигрывание после паузы.
+        drag = null;
     }
     drawHead(row);
     main.replaceChildren(row ? detail(row) : home());

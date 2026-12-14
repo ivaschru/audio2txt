@@ -1,5 +1,6 @@
 #if DEBUG && targetEnvironment(simulator)
 import ActivityKit
+import AVFoundation
 import Foundation
 
 /// Runs the production engine with an explicitly prepared simulator fixture.
@@ -40,9 +41,39 @@ enum IntegrationSmoke {
                     throw AppError.message("Звук не возобновился.")
                 }
             }
+            for destination in [nil, UUID()] {
+                library.play(item, from: 3)
+                library.showRecording(item.id)
+                guard library.playbackProbe.playing else { throw AppError.message("Остановка в карточке.") }
+                library.showRecording(destination)
+                guard library.playbackID == nil, !library.playbackProbe.playing, library.playbackClock == 0 else {
+                    throw AppError.message("После выхода из карточки остался звук.")
+                }
+            }
+            guard item.recordedAt == item.created.timeIntervalSince1970 else { throw AppError.message("Нет даты.") }
+            let parts = Transcript(speakers: ["a":"A"], cues: [
+                .init(start: 0, end: 15000, speaker: "a", text: "уже с"),
+                .init(start: 15000, end: 21000, speaker: "a", text: "ним.")
+            ])
+            let captions = TranscriptExport(parts, title: "Test", includeSpeakers: false, includeTimes: true)
+            let srt = String(decoding: try captions.data(for: .srt), as: UTF8.self)
+            guard srt.contains("уже с ним."), !srt.contains("00:00:15"),
+                  parts.withCabinetVersion(1).joinedCues.count == 2 else { throw AppError.message(srt) }
+            let movie = directory.appending(path: "test.mp4")
+            if FileManager.default.fileExists(atPath: movie.path) {
+                let output = try await AudioImport.withUploadAudio(from: movie) { url in
+                    let asset = AVURLAsset(url: url)
+                    guard url != movie, try await asset.loadTracks(withMediaType: .video).isEmpty,
+                          try await asset.loadTracks(withMediaType: .audio).count == 1 else {
+                        throw AppError.message("Видео в отправке.")
+                    }
+                    return url
+                }
+                guard !FileManager.default.fileExists(atPath: output.path) else { throw AppError.message("Остался M4A.") }
+            }
             library.play(item, from: 3)
             library.scrub(item, editing: true)
-            library.closePlayer()
+            library.showRecording(nil)
             library.scrub(item, editing: false)
             guard library.playbackID == nil else { throw AppError.message("Открылся закрытый плеер.") }
             try "PASS".write(to: result, atomically: true, encoding: .utf8)

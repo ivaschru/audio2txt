@@ -1,5 +1,6 @@
 package ru.audio2txt.android
 
+import java.io.IOException
 import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.CopyOnWriteArrayList
@@ -17,6 +18,106 @@ import org.junit.rules.TemporaryFolder
 
 class CloudTest {
     @get:Rule val temp = TemporaryFolder()
+    private val rawAudio get() = UploadAudio(temp.root, { _,_,_ -> error("Обычное аудио") }, { true })
+
+    @Test fun recordedAtSurvivesLegacySyncAndUnchangedTextVersion() = runBlocking {
+        val user = Account("a","test@example.invalid","test-only",Long.MAX_VALUE)
+        val db = Library(temp.root).apply { load() }
+        val text = Transcript(emptyMap(), listOf(Cue(0,200,null,"Тест")))
+        fun row(job: String, owner: String? = null) = Recording(job, created=1700000000123, owner=owner, local=text,
+            cabinet=mapOf("a" to CabinetCopy(job,1,true,text)))
+        val local = row("local")
+        val copy = row("copy","a").copy(file="cabinet-test.mp3")
+        val other = row("other","a")
+        val legacy = row("legacy")
+        listOf(local,copy,other,legacy).forEach(db::add)
+        fun entry(job: String) = obj("id" to job,"version" to 1,"audio" to true)
+        val entries = listOf(
+            entry("local").put("needsRecordedAt",true),
+            entry("copy").put("needsRecordedAt",true),
+            entry("other").put("recordedAt",1600000000.789),
+            entry("legacy"))
+        MockWebServer().use { server ->
+            val api = Api(server.url("/").toString().trimEnd('/'))
+            val client = Sync(db,api,rawAudio)
+            server.enqueue(MockResponse().setBody(obj("entries" to org.json.JSONArray(entries)).toString()))
+            server.enqueue(MockResponse().setBody(entry("local").put("recordedAt",1700000000.123).toString()))
+            server.enqueue(MockResponse().setBody("""{"entries":[]}"""))
+            client.synchronize(user) { _,_ -> }
+            assertEquals(3,server.requestCount)
+            assertEquals("GET",server.takeRequest().method)
+            val patch = server.takeRequest()
+            assertEquals("PATCH",patch.method)
+            assertEquals("/api/v1/macos/library/local/recorded-at",patch.path)
+            assertEquals("application/json",patch.getHeader("Content-Type")?.substringBefore(";"))
+            assertNull(patch.getHeader("Upload-Offset"))
+            assertEquals(1700000000.123,JSONObject(patch.body.readUtf8()).getDouble("recordedAt"),0.0)
+            assertEquals("GET",server.takeRequest().method)
+            val restored = Library(temp.root).apply { load() }
+            assertEquals(local,restored.require(local.id))
+            assertEquals(copy,restored.require(copy.id))
+            assertEquals(1600000000789,restored.require(other.id).created)
+            assertEquals(text,restored.require(other.id).local)
+            assertEquals(legacy,restored.require(legacy.id))
+
+            // У скачанной копии с прежнего сервера неизвестна дата создания,
+            // даже если пользователь уже расшифровал её на телефоне.
+            for (record in listOf(local,copy,other)) {
+                server.enqueue(MockResponse().setBody("""{"id":"job"}"""))
+                api.put(user,restored.require(record.id))
+                val put = server.takeRequest()
+                assertEquals("PUT",put.method)
+                val data = JSONObject(put.body.readUtf8())
+                when (record) {
+                    copy -> assertFalse(data.has("recordedAt"))
+                    other -> assertEquals(1600000000.789,data.getDouble("recordedAt"),0.0)
+                    else -> assertEquals(1700000000.123,data.getDouble("recordedAt"),0.0)
+                }
+            }
+        }
+    }
+
+    @Test fun preparesOnlyAudioBeforeAnyUploadAndRemovesScratch() = runBlocking {
+        val user = Account("a","test@example.invalid","test-only",Long.MAX_VALUE)
+        val db = Library(temp.root).apply { load() }
+        val row = Recording("Видео",file="original.mp4",created=1700000000123)
+        db.add(row)
+        db.folder(row.id).mkdirs()
+        val source = db.audio(row)!!.apply { writeText("original video") }
+        val cache = temp.newFolder()
+        MockWebServer().use { server ->
+            val api = Api(server.url("/").toString().trimEnd('/'))
+            val missing = UploadAudio(cache, { _,dest,_ ->
+                dest.writeText("partial")
+                throw IOException("Нет звука")
+            }, { false })
+            try {
+                Sync(db,api,missing).transcribe(user,row,true,null) { _,_ -> }
+                fail("Ожидалась ошибка извлечения")
+            } catch (e: IOException) { assertEquals("Нет звука",e.message) }
+            assertEquals(0,server.requestCount)
+            assertTrue(cache.list()!!.isEmpty())
+            val extracted = ByteArray(51) { it.toByte() }
+            val audio = UploadAudio(cache, { file,dest,_ ->
+                assertEquals(source,file)
+                assertEquals(0,server.requestCount)
+                dest.writeBytes(extracted)
+            }, { false })
+            server.enqueue(MockResponse().setBody("""{"uploadId":"pending","offset":0,"chunkSize":100}"""))
+            server.enqueue(MockResponse().setBody("""{"offset":51}"""))
+            server.enqueue(MockResponse().setBody("""{"jobId":"job"}"""))
+            server.enqueue(MockResponse().setBody("""{"state":"priced","priceKopecks":125}"""))
+            val quote = Sync(db,api,audio).transcribe(user,row,true,null) { _,_ -> }
+            assertEquals(Price(row.id,"a","job",125),quote)
+            val upload = JSONObject(server.takeRequest().body.readUtf8())
+            assertEquals("Видео.wav",upload.getString("name"))
+            assertEquals(extracted.size,upload.getInt("size"))
+            assertEquals(1700000000.123,upload.getDouble("recordedAt"),0.0)
+            assertArrayEquals(extracted,server.takeRequest().body.readByteArray())
+            assertEquals("original video",source.readText())
+            assertTrue(cache.list()!!.isEmpty())
+        }
+    }
 
     @Test fun loginAttemptIsBoundToOneCallback() {
         val first = Login.pending()
@@ -76,7 +177,7 @@ class CloudTest {
         server.start(InetAddress.getByName("127.0.0.1"), 0)
         try {
             val api = Api(server.url("/").toString().trimEnd('/'))
-            val client = Sync(db,api)
+            val client = Sync(db,api,rawAudio)
             val initial = client.transcribe(account,row,true,null) { _,_ -> }
             assertEquals(Price(row.id,"a","job",125),initial)
             assertEquals(listOf("3","8"),offsets)

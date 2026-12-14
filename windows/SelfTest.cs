@@ -5,6 +5,52 @@ namespace Audio2TXT;
 
 internal static class SelfTest
 {
+    private static void CheckAutoSync()
+    {
+        var schedule = new AutoSyncSchedule();
+        var now = DateTimeOffset.UtcNow;
+        if (schedule.TryStart(now, false, false) || !schedule.TryStart(now, true, false) ||
+            schedule.TryStart(now.AddSeconds(119), true, false) ||
+            schedule.TryStart(now.AddMinutes(2), true, true) || !schedule.TryStart(now.AddMinutes(2), true, false) ||
+            schedule.TryStart(now.AddSeconds(121), false, false) || !schedule.TryStart(now.AddSeconds(122), true, false))
+            throw new InvalidDataException("Проверьте запуск синхронизации при открытии и через две минуты.");
+    }
+
+    private static void CheckRecordingDate()
+    {
+        var stamp = DateTimeOffset.UnixEpoch.AddSeconds(1700000000.125).ToOffset(TimeSpan.FromHours(3));
+        var local = new Recording { Created = stamp };
+        var legacy = JsonSerializer.Deserialize<CloudEntry>("""{"id":"job","version":4,"created":1700050000}""", Library.Json)!;
+        var missing = legacy with { NeedsRecordedAt = true };
+        var corrected = legacy with { RecordedAt = 1700000000.125 };
+        if (local.MissingDate(legacy) != null || local.MissingDate(missing) != corrected.RecordedAt ||
+            local.MissingDate(corrected) != null || new Recording().MissingDate(missing) != null)
+            throw new InvalidDataException("Дополнять дату можно только для исходной записи по запросу сервера.");
+
+        local.AudioName = "Cabinet.mp3";
+        if (local.MissingDate(missing) != corrected.RecordedAt)
+            throw new InvalidDataException("Скачивание аудио изменило дату локальной записи.");
+        var copy = new Recording { AccountScope = "one", Created = DateTimeOffset.UnixEpoch.AddSeconds(legacy.Created),
+            ServerVersion = legacy.Version, AudioName = "Cabinet.mp3", Local = new(new(), []) };
+        if (copy.MissingDate(missing) != null || copy.RecordedAt != null)
+            throw new InvalidDataException("Время загрузки попало в дату записи.");
+        // Дата изменилась без смены версии текста и должна пережить перезапуск.
+        copy.ApplyRecordedAt(corrected);
+        var saved = JsonSerializer.Deserialize<Recording>(JsonSerializer.Serialize(copy, Library.Json), Library.Json)!;
+        if (saved.Created != stamp || saved.RecordedAt != corrected.RecordedAt || saved.MissingDate(missing) != null ||
+            !saved.Subtitle.StartsWith(stamp.ToLocalTime().ToString("dd.MM.yyyy HH:mm")))
+            throw new InvalidDataException("Дата копии из кабинета не сохранилась.");
+
+        foreach (var date in new[] { local.RecordedAt, null })
+        foreach (var payload in new object[] { new DocumentPayload("Текст", 100, null, date),
+            new UploadPayload("Текст.wav", 400, "digest", true, date) })
+        {
+            var json = JsonSerializer.SerializeToElement(payload, Library.Json);
+            if (json.TryGetProperty("recordedAt", out var value) != date.HasValue || date.HasValue && value.GetDouble() != date)
+                throw new InvalidDataException("Неверное поле recordedAt в запросе.");
+        }
+    }
+
     private static void CheckPlaybackSeek()
     {
         var actions = new List<string>();
@@ -36,17 +82,21 @@ internal static class SelfTest
             throw new InvalidDataException("Отмена перемотки и переход с клавиатуры не сработали.");
 
         actions.Clear();
+        seek.Pending = target;
+        if (seek.TakePending() != target || seek.TakePending() != null)
+            throw new InvalidDataException("Позиция до открытия должна примениться ровно один раз.");
         seek.Begin(true);
+        seek.Pending = target;
         seek.Reset();
         seek.Finish(target, false);
-        if (!actions.SequenceEqual(["pause"]))
+        if (seek.TakePending() != null || !actions.SequenceEqual(["pause"]))
             throw new InvalidDataException("Перемотка не должна переезжать в другую запись.");
     }
 
     private static void CheckReadingParagraphs()
     {
         // Одна фраза проходит через техническую границу 15 секунд и паузу
-        // ровно в три секунды. Все три позиции нужны и после группировки.
+        // ровно в три секунды. В заголовке остаётся только первая позиция.
         var document = new Transcript(new() { ["1"] = "Иван", ["2"] = "Иван" }, [
             new(0, 15000, "1", " Говорил с "),
             new(15000, 17500, "1", " ним "),
@@ -62,7 +112,7 @@ internal static class SelfTest
         var before = document.Cues.ToArray();
         var rows = ReadingParagraph.From(document).ToArray();
         if (rows.Length != 8 || rows[0].Speaker != "Иван" || rows[0].Text != "Говорил с ним вчера." ||
-            rows[0].Cues.Count != 3 || !rows.SelectMany(row => row.Cues).SequenceEqual(before) ||
+            !rows.Select(row => row.Segment.Start).SequenceEqual(before.Take(1).Concat(before.Skip(3)).Select(c => c.Start)) ||
             !document.Cues.SequenceEqual(before))
             throw new InvalidDataException("Границы абзацев или исходные таймкоды не сохранились.");
 
@@ -74,16 +124,51 @@ internal static class SelfTest
         }
     }
 
+    private static void CheckParagraphExport(string root)
+    {
+        var doc = new Transcript(new() { ["1"] = "Иван" }, [
+            new(500, 16500, "1", "Говорил с"), new(15000, 16000, "1", "ним.")
+        ]);
+        if (TranscriptExport.Plain(doc, true, true) != "[00:00:00.500] Иван: Говорил с ним.\n" ||
+            ReadingParagraph.From(doc, true).Count() != 2)
+            throw new InvalidDataException("Абзацы не совпали с буфером обмена или ручным делением.");
+
+        foreach (var edited in new[] { false, true })
+        {
+            foreach (var ext in new[] { "txt", "json", "csv", "srt", "vtt" })
+            {
+                var path = Path.Combine(root, "phrase." + ext);
+                TranscriptExport.Save(path, doc, "Тест", false, true, edited);
+                var output = File.ReadAllText(path);
+                if (ext == "json")
+                {
+                    using var json = JsonDocument.Parse(output);
+                    var cues = json.RootElement.GetProperty("cues");
+                    if (cues.GetArrayLength() != (edited ? 2 : 1) || cues[0].GetProperty("start_ms").GetInt32() != 500 ||
+                        cues[0].GetProperty("end_ms").GetInt32() != 16500)
+                        throw new InvalidDataException("Неверные границы JSON.");
+                }
+                else if (output.Contains("00:00:15") != edited || output.Contains("Говорил с ним.") == edited ||
+                    ext != "txt" && !output.Contains("00:00:16" + (ext == "srt" ? "," : ".") + "500"))
+                    throw new InvalidDataException("Неверные границы абзаца " + ext);
+            }
+        }
+        if (doc.Cues.Count != 2) throw new InvalidDataException("Экспорт изменил исходную разметку.");
+    }
+
     public static void Run(string? report)
     {
         var root = Path.Combine(Path.GetTempPath(), $"audio2txt-self-test-{Guid.NewGuid():N}");
         try
         {
+            CheckAutoSync();
+            CheckRecordingDate();
             CheckReadingParagraphs();
             CheckPlaybackSeek();
             var library = new Library(root);
+            CheckParagraphExport(root);
             var document = new Transcript(new() { ["s1"] = "Говорящий 1" },
-                Enumerable.Range(0, 120).Select(i => new Cue(i * 1200, i * 1200 + 1000, "s1", $"Реплика {i + 1}")).ToList());
+                Enumerable.Range(0, 120).Select(i => new Cue(i * 1200, i * 1200 + 1000, "s1", $"Реплика {i + 1}.")).ToList());
             var item = new Recording { Title = "Проверка", Duration = 144000, Local = document };
             library.Add(item);
             var restored = new Library(root).Items.Single();

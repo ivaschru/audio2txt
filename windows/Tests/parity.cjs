@@ -11,7 +11,9 @@ const {chromium} = require("playwright-core");
 const [program, resources, models, audio, output, mode, reference] = process.argv.slice(2);
 
 async function main() {
-  const host = spawn("dotnet", [program, "serve", resources, models, audio], {stdio: ["pipe", "pipe", "inherit"]});
+  const extract = mode === "extract";
+  const args = extract ? [program, "extract", resources, audio, output] : [program, "serve", resources, models, audio];
+  const host = spawn("dotnet", args, {stdio: ["pipe", "pipe", "inherit"]});
   let browser;
   try {
     const lines = readline.createInterface({input: host.stdout});
@@ -42,13 +44,16 @@ async function main() {
     });
     // Pipe only inference requests through the same C# implementation as WebView2.
     lines.on("line", line => {
+      if (JSON.parse(line).type === "saved") return resolve();
       if (JSON.parse(line).error) console.error("Native inference:", JSON.parse(line).error);
       page.evaluate(data => window.nativeReply({data}), JSON.parse(line)).catch(reject);
     });
     await page.exposeFunction("receive", message => {
-      if (message.type === "infer") host.stdin.write(JSON.stringify(message) + "\n");
-      if (message.type === "ready")
-        page.evaluate(speakers => { void window.runAudio2TXT(speakers); }, mode !== "off").catch(reject);
+      if (["infer", "pcm", "extracted"].includes(message.type)) host.stdin.write(JSON.stringify(message) + "\n");
+      if (message.type === "ready") {
+        if (extract) page.evaluate(() => { void window.extractCloudAudio(); }).catch(reject);
+        else page.evaluate(speakers => { void window.runAudio2TXT(speakers); }, mode !== "off").catch(reject);
+      }
       if (message.type === "error") reject(new Error(message.message));
       if (message.type === "result") resolve(message.document);
     });
@@ -61,6 +66,7 @@ async function main() {
     await page.goto(pageUrl, {timeout: 90000});
     const transcript = await result;
     assert.deepEqual(foreign, []);
+    if (extract) return;
     fs.writeFileSync(output, JSON.stringify(transcript));
     const {cues, speakers, duration_ms} = transcript;
     console.log(path.basename(audio), mode, cues.length, "cues,", Object.keys(speakers).length, "speakers,", duration_ms, "ms");
@@ -76,7 +82,7 @@ async function main() {
       console.log("OK Mac parity");
     }
   } finally {
-    host.stdin.end("\n");
+    if (!host.stdin.destroyed) host.stdin.end("\n");
     if (browser) await browser.close();
   }
 }

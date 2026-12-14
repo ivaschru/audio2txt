@@ -29,7 +29,7 @@ struct Application {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpdaterDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, SPUUpdaterDelegate {
     private let model = Library()
     private lazy var dictation = Dictation(models: model.models)
     private let onboarding = Onboarding()
@@ -126,6 +126,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
 
     func applicationDidBecomeActive(_ notification: Notification) {
         dictation.refreshAccess()
+        updateLibraryVisibility()
+    }
+
+    func applicationWillResignActive(_ notification: Notification) {
+        model.setLibraryVisible(false)
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        // AppKit учитывает сворачивание, скрытие окна и переход на другой
+        // рабочий стол. Делегатом назначено только главное окно.
+        updateLibraryVisibility()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        model.setLibraryVisible(false)
+    }
+
+    private func updateLibraryVisibility() {
+        let visible = NSApp.isActive && !mainNavigation.showsSettings && main?.occlusionState.contains(.visible) == true
+        model.setLibraryVisible(visible)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -318,6 +338,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
             let window = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .resizable, .miniaturizable],
                                   backing: .buffered, defer: false)
             window.title = "Audio2TXT"
+            window.delegate = self
             window.minSize = NSSize(width: 830, height: 570)
             window.isReleasedWhenClosed = false
             window.collectionBehavior.insert(.moveToActiveSpace)
@@ -339,6 +360,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpd
         }
         guard let main else { return }
         bringForward(main)
+        // Настройки встроены в то же окно, поэтому при переходе между
+        // страницами AppKit может не сообщить об изменении видимости.
+        updateLibraryVisibility()
         if !mainNavigation.showsSettings {
             UserDefaults.standard.set(true, forKey: "openedLibrary")
             // A background capture error or an explicit permission request

@@ -26,7 +26,7 @@ struct TranscriptExport: Sendable {
         self.includeTimes = includeTimes
         // Snapshot the visible version when the user chooses export, so a sync
         // or a new selection while the save panel is open cannot change it.
-        rows = transcript.cues.map { cue in
+        rows = transcript.joinedCues.map { cue in
             let speaker = includeSpeakers ? cue.speaker.flatMap { transcript.speakers[$0] } : nil
             return Row(start: cue.start, end: cue.end, speaker: speaker, text: cue.text)
         }

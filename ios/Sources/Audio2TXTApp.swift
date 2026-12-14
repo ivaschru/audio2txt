@@ -100,6 +100,7 @@ struct Home: View {
     @AppStorage("retentionDays") private var retentionDays = AudioRetention.defaultDays
 
     @State private var path: [UUID] = []
+    @State private var pullReady = false
     @State private var search = ""
     @State private var settings = false
     @State private var showTrash = false
@@ -125,6 +126,20 @@ struct Home: View {
                     }
                     VStack(alignment: .leading, spacing: 13) {
                         Text("Мои записи").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+                        if let account = library.account {
+                            // Подсказка и действие используют один порог. При возврате
+                            // пальца назад текст меняется и синхронизация отменяется.
+                            Label(library.syncState ?? SyncPull.hint(ready: pullReady),
+                                  systemImage: library.syncState != nil ? "arrow.triangle.2.circlepath" : (pullReady ? "arrow.up" : "arrow.down"))
+                                .font(.footnote).foregroundStyle(Palette.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(SyncPull(ready: $pullReady) {
+                                    Task { await library.sync(for: account.accountId, notify: false) }
+                                })
+                                .accessibilityAction(named: "Синхронизировать тексты") {
+                                    Task { await library.sync(for: account.accountId) }
+                                }
+                        }
                         if !library.visible.isEmpty {
                             HStack(spacing: 10) {
                                 Image(systemName: "magnifyingglass").accessibilityHidden(true)
@@ -158,6 +173,7 @@ struct Home: View {
                 .frame(maxWidth: .infinity)
             }
             .background(Palette.paper)
+            .scrollBounceBehavior(.always, axes: .vertical)
             .toolbar(.hidden, for: .navigationBar)
             .safeAreaInset(edge: .bottom, spacing: 0) { controls }
             .navigationDestination(for: UUID.self) { id in
@@ -169,6 +185,9 @@ struct Home: View {
                 }
             }
         }
+        // Путь меняется при подтверждённом возврате, в том числе свайпом.
+        // Отмена жеста и временное открытие меню экспорта оставляют путь как есть.
+        .onChange(of: path) { _, stack in library.showRecording(stack.last) }
         .onChange(of: recordingLink, initial: true) { _, id in
             guard let id else { return }
             recordingLink = nil
@@ -255,13 +274,14 @@ struct Home: View {
             await library.openShareInbox()
             await launchLocalSmokeIfRequested()
         }
-        .onChange(of: phase) { _, value in
+        .onChange(of: phase, initial: true) { _, value in
             #if DEBUG && targetEnvironment(simulator)
             if StorePreview.scene != nil { return }
             #endif
             #if DEBUG
             if isEngineTest { return }
             #endif
+            library.setForeground(value == .active)
             if value == .active {
                 library.maintenance(retentionDays: retentionDays)
                 Task { await library.openShareInbox() }
@@ -446,22 +466,13 @@ private struct TranscriptReadingView: View {
                                 Text(label).font(.caption.weight(.semibold))
                                     .foregroundStyle(Palette.secondary)
                             }
-                            // Длинный монолог не должен расширять экран. Каждая
-                            // метка по-прежнему ведёт к своему месту в записи.
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 12) {
-                                    ForEach(paragraph.cues.indices, id: \.self) { cueIndex in
-                                        let seconds = Double(paragraph.cues[cueIndex].start) / 1000
-                                        if item.audioFile != nil {
-                                            Button { library.play(item, from: seconds) } label: {
-                                                Text(clock(seconds)).frame(minWidth: 44, minHeight: 44)
-                                                    .contentShape(Rectangle())
-                                            }.font(.caption.monospacedDigit().weight(.semibold))
-                                        } else {
-                                            Text(clock(seconds)).font(.caption.monospacedDigit())
-                                        }
-                                    }
-                                }
+                            let seconds = Double(paragraph.start) / 1000
+                            if item.audioFile != nil {
+                                Button { library.play(item, from: seconds) } label: {
+                                    Text(clock(seconds)).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                                }.font(.caption.monospacedDigit().weight(.semibold))
+                            } else {
+                                Text(clock(seconds)).font(.caption.monospacedDigit())
                             }
                         }
                         Text(paragraph.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
@@ -493,15 +504,6 @@ private struct RecordingDetail: View {
     @State private var showExport = false
     @State private var audioExport: RecordingAudioExport?
     @State private var preparingAudioExport = false
-
-    // Keep only the selected destination and settings while the user decides.
-    // The full credential stays inside Library, even if a new session opens.
-    private struct UploadRequest {
-        let accountID: String
-        let email: String
-        let speakers: Bool
-    }
-    @State private var uploadRequest: UploadRequest?
 
     var body: some View {
         ScrollView {
@@ -579,19 +581,6 @@ private struct RecordingDetail: View {
         } message: {
             Text(removal == "both" ? "Из кабинета запись удалится. На iPhone она попадёт в «Недавно удалённые»." : "Расшифровка и аудио будут удалены из кабинета.")
         }
-        .alert("Отправить файл в облако?", isPresented: Binding(
-            get: { uploadRequest != nil }, set: { if !$0 { uploadRequest = nil } }
-        ), presenting: uploadRequest) { request in
-            Button("Отправить файл") {
-                Task {
-                    await library.cloudTranscribe(item, for: request.accountID, uploadWithSpeakers: request.speakers)
-                }
-            }
-            Button("Отмена", role: .cancel) {}
-        } message: { request in
-            Text("Для расчёта стоимости Audio2TXT загрузит в ваш кабинет весь файл, включая видео, если оно есть (\(request.email)). Затем вы увидите цену и решите, запускать ли расшифровку.")
-        }
-        .onChange(of: library.account?.accountId) { _, _ in uploadRequest = nil }
         .sheet(isPresented: $showExport) {
             if let transcript = library.text(for: item, preferCabinet: preferCabinet) {
                 ExportSheet(exporter: TranscriptExport(transcript, title: item.title,
@@ -692,6 +681,8 @@ private struct RecordingDetail: View {
                 HStack(spacing: 9) { localButton; cloudButton }
                 VStack(spacing: 9) { localButton; cloudButton }
             }
+            Text("В облако отправится только звук. Стоимость покажем до запуска.")
+                .font(.footnote).foregroundStyle(Palette.secondary)
         }.padding(15)
             .background(Palette.card, in: RoundedRectangle(cornerRadius: 18))
     }
@@ -715,13 +706,10 @@ private struct RecordingDetail: View {
                 library.signIn()
                 return
             }
-            // Poll an existing upload directly. The price confirmation is a
-            // separate decision, shown after the server inspects the file.
-            if item.jobs[account.accountId] != nil {
-                Task { await library.cloudTranscribe(item, for: account.accountId) }
-            } else {
-                uploadRequest = UploadRequest(accountID: account.accountId, email: account.email, speakers: speakers)
-            }
+            // Повторное нажатие проверяет существующее задание. Оплата
+            // остаётся отдельным действием после получения точной цены.
+            let upload = item.jobs[account.accountId] == nil ? speakers : nil
+            Task { await library.cloudTranscribe(item, for: account.accountId, uploadWithSpeakers: upload) }
         } label: {
             Label("В облаке", systemImage: "icloud").frame(maxWidth: .infinity, minHeight: 44)
         }.buttonStyle(.bordered)
@@ -850,7 +838,7 @@ private struct Settings: View {
                             get: { library.automaticSyncEnabled },
                             set: { library.setAutomaticSync($0, for: account.accountId) }
                         ))
-                        Text("Каждые две минуты Audio2TXT получает тексты из кабинета и отправляет расшифровки записей этого аккаунта с именами говорящих и таймкодами. Аудио остаётся на iPhone.")
+                        Text("Тексты синхронизируются при открытии и возвращении в приложение, затем каждые две минуты, пока оно активно. Аудио остаётся на iPhone.")
                             .font(.footnote).foregroundStyle(Palette.secondary)
                         Button("Выйти") { Task { await library.signOut() } }
                         Button("Удалить аккаунт", role: .destructive) {
@@ -867,7 +855,7 @@ private struct Settings: View {
                                 Text("По умолчанию аудио хранится семь дней после расшифровки. Срок можно изменить в настройках. Запись из «Недавно удалённых» можно восстановить в течение семи дней.")
                             }
                             Section("В облаке") {
-                                Text("При облачной расшифровке Audio2TXT сначала отправляет весь файл на audio2txt.ru для расчёта стоимости. Обработка начинается после подтверждения цены. Отмена запуска не отзывает уже отправленный файл.")
+                                Text("При облачной расшифровке Audio2TXT сначала отправляет только звук на audio2txt.ru для расчёта стоимости. Обработка начинается после подтверждения цены. Отмена запуска не отзывает уже отправленный звук.")
                                 Text("Синхронизация передаёт названия, текст, метки говорящих и таймкоды. Её можно отключить в настройках. Для удаления из кабинета выберите удаление облачной копии в меню записи.")
                             }
                             Section {
@@ -936,6 +924,56 @@ private struct ExportSheet: View {
             }
             .navigationTitle("Экспорт")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
+        }
+    }
+}
+
+// Наблюдаем штатный жест UIScrollView, не добавляя второй распознаватель,
+// который мог бы перехватывать прокрутку списка и навигацию в iOS 17.
+private struct SyncPull: UIViewRepresentable {
+    @Binding var ready: Bool
+    var refresh: () -> Void
+
+    static func hint(ready: Bool) -> String {
+        ready ? "Отпустите, чтобы синхронизировать тексты с личным кабинетом"
+              : "Потяните, чтобы синхронизировать тексты с личным кабинетом"
+    }
+
+    func makeUIView(context: Context) -> Observer { Observer() }
+    func updateUIView(_ view: Observer, context: Context) { view.pull = self }
+    static func dismantleUIView(_ view: Observer, coordinator: ()) { view.detach() }
+
+    final class Observer: UIView {
+        weak var scroll: UIScrollView?
+        var pull: SyncPull?
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            detach()
+            guard window != nil else { return }
+            var parent = superview
+            while let view = parent, !(view is UIScrollView) { parent = view.superview }
+            scroll = parent as? UIScrollView
+            scroll?.panGestureRecognizer.addTarget(self, action: #selector(drag))
+        }
+
+        func detach() {
+            scroll?.panGestureRecognizer.removeTarget(self, action: #selector(drag))
+            scroll = nil
+        }
+
+        @objc private func drag(_ gesture: UIPanGestureRecognizer) {
+            guard let scroll, let pull else { return }
+            // Измеряем только вытягивание за верхний край, исключая safe area.
+            // Скролл из середины списка сам по себе обновление не запускает.
+            let distance = -scroll.contentOffset.y - scroll.adjustedContentInset.top
+            switch gesture.state {
+            case .changed: pull.ready = distance >= 64
+            case .ended:
+                if pull.ready { pull.refresh() }
+                pull.ready = false
+            case .cancelled, .failed, .began: pull.ready = false
+            default: break
+            }
         }
     }
 }

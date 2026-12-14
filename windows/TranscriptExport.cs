@@ -18,35 +18,36 @@ internal static partial class TranscriptExport
         return name.Length > 0 ? name + ": " + cue.Text : cue.Text;
     }
 
-    private static IEnumerable<string> Lines(Transcript document, bool names, bool times) =>
-        document.Cues.Select(x => (times ? $"[{Time(x.Start)}] " : "") + Body(document, x, names));
+    private static IEnumerable<string> Lines(Transcript document, IEnumerable<Cue> segments, bool names, bool times) =>
+        segments.Select(x => (times ? $"[{Time(x.Start)}] " : "") + Body(document, x, names));
 
-    internal static string Plain(Transcript document, bool names, bool times) =>
-        string.Join("\n\n", Lines(document, names, times)) + "\n";
+    internal static string Plain(Transcript document, bool names, bool times, bool edited = false) =>
+        string.Join("\n\n", Lines(document, ReadingParagraph.Segments(document, edited), names, times)) + "\n";
 
-    internal static void Save(string path, Transcript document, string title, bool names, bool times)
+    internal static void Save(string path, Transcript document, string title, bool names, bool times, bool edited = false)
     {
-        var lines = Lines(document, names, times);
+        var segments = ReadingParagraph.Segments(document, edited);
+        var lines = Lines(document, segments, names, times);
         switch (Path.GetExtension(path).ToLowerInvariant())
         {
             case ".txt":
-                File.WriteAllText(path, Plain(document, names, times), Utf8);
+                File.WriteAllText(path, Plain(document, names, times, edited), Utf8);
                 break;
             case ".srt":
-                File.WriteAllText(path, Subtitles(document, names, true), Utf8);
+                File.WriteAllText(path, Subtitles(document, segments, names, true), Utf8);
                 break;
             case ".vtt":
-                File.WriteAllText(path, Subtitles(document, names, false), Utf8);
+                File.WriteAllText(path, Subtitles(document, segments, names, false), Utf8);
                 break;
             case ".csv":
                 // Keep time columns independent of the plain-text preference.
-                var rows = document.Cues.Select(c => $"{Time(c.Start)};{Time(c.End)};{Csv(document.SpeakerName(c), names)};{Csv(c.Text, true)}");
+                var rows = segments.Select(c => $"{Time(c.Start)};{Time(c.End)};{Csv(document.SpeakerName(c), names)};{Csv(c.Text, true)}");
                 File.WriteAllText(path, "Начало;Конец;Говорящий;Текст\r\n" + string.Join("\r\n", rows) + "\r\n", new UTF8Encoding(true));
                 break;
             case ".json":
                 // Export uses display names and milliseconds. Sync and the
                 // diagnostic CLI use the engine contract with speaker IDs.
-                var data = new { title, cues = document.Cues.Select(c => new
+                var data = new { title, cues = segments.Select(c => new
                 {
                     start_ms = c.Start, end_ms = c.End,
                     speaker = names && c.Speaker != null ? document.Speakers.GetValueOrDefault(c.Speaker) : null,
@@ -75,11 +76,11 @@ internal static partial class TranscriptExport
             text.Length != 0 && "=+-@".Contains(text[0])) value = "'" + value;
         return "\"" + value.Replace("\"", "\"\"") + "\"";
     }
-    private static string Subtitles(Transcript document, bool names, bool srt)
+    private static string Subtitles(Transcript document, IEnumerable<Cue> segments, bool names, bool srt)
     {
         var result = new StringBuilder(srt ? "" : "WEBVTT\n\n");
         int number = 1;
-        foreach (var cue in document.Cues)
+        foreach (var cue in segments)
         {
             result.Append(number++).Append('\n');
             result.Append(Time(cue.Start, srt)).Append(" --> ").Append(Time(cue.End, srt)).Append('\n');

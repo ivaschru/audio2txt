@@ -18,6 +18,8 @@ import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.SequenceInputStream
+import java.io.OutputStream
+import java.util.Base64
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -134,10 +136,28 @@ data class Recognized(val document: Transcript, val duration: Long)
 
 class LocalEngine(private val app: Context, private val models: Models) {
     suspend fun run(file: File, speakers: Boolean, dictation: Boolean, report: Progress) =
+        execute(file, "window.runAudio2TXT($speakers,$dictation)", report) { msg ->
+            val doc = msg.getJSONObject("document")
+            Recognized(Transcript.read(doc), doc.getLong("duration_ms"))
+        }
+
+    // Ветку подготовки можно запустить без весов распознавания. Декодер
+    // выдаёт тот же моно PCM 16 кГц, что и микрофон, поэтому используем
+    // имеющийся заголовок WAV. Файл закрывается до вычисления хеша.
+    suspend fun extractAudio(file: File, wav: File, report: Progress) {
+        wav.outputStream().use { out ->
+            out.write(ByteArray(Wave.HEADER))
+            execute(file, "window.extractAudio()", report, out) { Unit }
+        }
+        if (Wave.finalize(wav) == 0L) throw IOException("В записи нет звука.")
+    }
+
+    private suspend fun <T> execute(file: File, script: String, report: Progress,
+                                    pcm: OutputStream? = null, readResult: (JSONObject) -> T) =
         withContext(Dispatchers.Main.immediate) {
             // The service owns this WebView, not the Activity. Rotation or
             // leaving the screen must not destroy an in-flight transcript.
-            val result = CompletableDeferred<Recognized>()
+            val result = CompletableDeferred<T>()
             val web = WebView(app)
             web.localOnly(object : PackagedClient(app,file,models) {
                 override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
@@ -157,14 +177,12 @@ class LocalEngine(private val app: Context, private val models: Models) {
                         val msg = JSONObject(raw)
                         when (msg.getString("type")) {
                             "ready" -> android.os.Handler(app.mainLooper).post {
-                                if (result.isActive) web.evaluateJavascript("window.runAudio2TXT($speakers,$dictation)",null)
+                                if (result.isActive) web.evaluateJavascript(script,null)
                             }
                             "progress" -> report(msg.getString("label"),msg.getInt("percent"))
                             "error" -> result.completeExceptionally(IOException(msg.getString("message")))
-                            "result" -> {
-                                val doc = msg.getJSONObject("document")
-                                result.complete(Recognized(Transcript.read(doc),doc.getLong("duration_ms")))
-                            }
+                            "pcm" -> checkNotNull(pcm).write(Base64.getDecoder().decode(msg.getString("chunk")))
+                            "result" -> result.complete(readResult(msg))
                         }
                     } catch (e: Exception) { result.completeExceptionally(e) }
                 }

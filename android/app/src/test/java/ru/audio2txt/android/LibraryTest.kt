@@ -74,6 +74,48 @@ class LibraryTest {
         assertEquals(local,different.text("b",true))
     }
 
+    @Test fun sameParagraphOnScreenAndInExports() {
+        val raw = Transcript(mapOf("a" to "Анна"), listOf(
+            Cue(0,15000,"a"," Говорили с "), Cue(15040,21000,"a"," ним вчера. ")))
+        val row = Recording("Тест",local=raw)
+        val doc = row.readingText(null)!!
+        assertEquals(listOf(Cue(0,21000,"a","Говорили с ним вчера.")),doc.cues)
+        assertEquals(doc,Transcript.read(row.view(null,true).getJSONObject("document")))
+        assertEquals(raw,Recording.read(row.json()).local)
+        val writer = TranscriptExport(row.title,doc,true,true)
+        fun text(format: Format) = writer.bytes(format).decodeToString()
+        assertEquals("[00:00:00.000] Анна: Говорили с ним вчера.\n",text(Format.TXT))
+        assertTrue(text(Format.CSV).contains("00:00:00.000;00:00:21.000;"))
+        assertEquals(1,JSONObject(text(Format.JSON)).getJSONArray("cues").length())
+        assertEquals("1\n00:00:00,000 --> 00:00:21,000\nАнна: Говорили с ним вчера.\n",text(Format.SRT))
+        assertEquals("WEBVTT\n\n1\n00:00:00.000 --> 00:00:21.000\nАнна: Говорили с ним вчера.\n",text(Format.VTT))
+
+        // Ручное разделение в кабинете остаётся отдельной версией текста.
+        val edited = CabinetCopy("job",1,false,raw)
+        val both = row.copy(cabinet=mapOf("user" to edited))
+        val view = both.view("user",true)
+        assertEquals(doc,Transcript.read(view.getJSONObject("document")))
+        assertEquals(raw,Transcript.read(view.getJSONObject("alternative")))
+        assertEquals(raw,both.readingText("user",true))
+        assertEquals(raw,both.copy(local=null).readingText("user"))
+        assertEquals(doc,both.copy(cabinet=mapOf("user" to edited.copy(version=0))).readingText("user",true))
+        assertEquals(raw,Recording.read(row.copy(localEdited=true).json()).readingText(null))
+    }
+
+    @Test fun paragraphBoundariesRespectTimingSpeakerIdentityAndPunctuation() {
+        val raw = Transcript(mapOf("a" to "Анна", "b" to "Анна"), listOf(
+            Cue(0,100,"a","Начало"), Cue(3100,3200,"a","продолжение"),
+            Cue(6201,6300,"a","Пауза"), Cue(6300,6500,"b","Другой"),
+            Cue(6500,6600,null,"Без"), Cue(6600,6700,null,"метки"),
+            Cue(6700,6800,"a","«Готово!» "), Cue(6800,6900,"a","Да?"),
+            Cue(6900,7000,"a","Да…"), Cue(7000,7100,"a","Конец."), Cue(7100,7200,"a","Дальше")))
+        assertEquals(listOf("Начало продолжение","Пауза","Другой","Без","метки",
+            "«Готово!»","Да?","Да…","Конец.","Дальше"),raw.paragraphs().cues.map { it.text })
+        val nested = raw.copy(cues=listOf(Cue(0,10000,"a","Один"),Cue(1000,2000,"a","два"),
+            Cue(6000,8000,"a","Три")))
+        assertEquals(listOf(Cue(0,10000,"a","Один два"),Cue(6000,8000,"a","Три")),nested.paragraphs().cues)
+    }
+
     @Test fun exports() {
         val writer = TranscriptExport("Отчёт",doc,true,true)
         fun text(format: Format) = writer.bytes(format).decodeToString()

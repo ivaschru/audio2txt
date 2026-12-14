@@ -105,6 +105,43 @@ async function main() {
             await button(label).click();
             assert.deepEqual(await page.evaluate(()=>commands.at(-1)),expected);
         }
+        // Возврат в список во время жеста не должен породить отложенный
+        // seek или возобновить звук командой отмены уже закрытому плееру.
+        await drain();
+        await point("touchStart",0.3);
+        assert.equal(await page.evaluate(()=>window.nativeBack()),true);
+        await render({...empty,rows:[row]});
+        await point("touchEnd");
+        assert.deepEqual(await drain(),[{action:"beginSeek",id:row.id},{action:"select",id:""}]);
+        // Обновление доступно до первой записи и при отключённой
+        // автосинхронизации, но не гостю и не параллельно текущей задаче.
+        const pull = async (delta=100,end="touchEnd")=>{
+            // Начинаем на заголовке текущего экрана. На Linux из-за других
+            // метрик шрифта фиксированная точка в карточке попадала на ползунок.
+            const title = await page.locator("main h1").boundingBox();
+            const x = title.x + title.width/2, start = title.y + title.height/2;
+            for (const [type,y] of [["touchStart",start],["touchMove",start+delta],[end,null]]) {
+                await touch.send("Input.dispatchTouchEvent",{type,touchPoints:y==null?[]:[{x,y}]});
+                if (type==="touchMove" && (delta===30 || end==="touchCancel")) {
+                    const verb = delta===30 ? "Потяните" : "Отпустите";
+                    assert.equal(await page.locator(".refresh-hint").textContent(),
+                        verb+", чтобы синхронизировать тексты с личным кабинетом");
+                }
+            }
+            return drain();
+        };
+        assert.deepEqual(await pull(),[]);
+        const signed = {...empty,account:"test@example.invalid",auto:false};
+        await render(signed);
+        assert.deepEqual(await pull(30),[]);
+        assert.deepEqual(await pull(100,"touchCancel"),[]);
+        assert.deepEqual(await pull(),[{action:"sync"}]);
+        await render({...signed,rows:[row],work:{label:"Синхронизация текстов",percent:0}});
+        assert.deepEqual(await pull(),[]);
+        await render({...signed,rows:[row]});
+        assert.deepEqual(await pull(),[{action:"sync"}]);
+        await render({...signed,rows:[row],selected:full});
+        assert.deepEqual(await pull(),[]);
         const cloudOnly={...full,audio:false,cloudAudio:true};
         await render({...empty,rows:[cloudOnly],selected:cloudOnly});
         assert.equal(await button("Сохранить аудио").count(),0);
@@ -122,11 +159,10 @@ async function main() {
         assert.equal(await page.locator("img").count(),0);
         await button("00:02").click();
         assert.equal(await page.evaluate(()=>commands.at(-1).position),2300);
-        // Разрез в 15 секунд не дробит фразу на экране. Обе исходные
-        // позиции должны оставаться доступными даже в результатах поиска.
+        // Объединение реплик на стороне Kotlin проверяет LibraryTest.
+        // WebView получает уже готовые абзацы, как при экспорте.
         const joined = {speakers:{a:"Анна"},cues:[
-            {start:0,end:15000,speaker:"a",text:" Говорили с "},
-            {start:15040,end:21000,speaker:"a",text:" ним вчера. "}
+            {start:0,end:21000,speaker:"a",text:"Говорили с ним вчера."}
         ]};
         await render({...empty,rows:[row],selected:{...full,document:joined,alternative:full.document}});
         const blocks = page.locator(".cue p");
@@ -135,10 +171,9 @@ async function main() {
         const findText = page.getByRole("searchbox",{name:"Поиск в расшифровке"});
         await findText.fill("С НИМ");
         assert.equal(await blocks.count(),1);
-        for (const [label,position] of [["00:00",0],["00:15",15040]]) {
-            await button(label).click();
-            assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"play",id:row.id,position});
-        }
+        assert.deepEqual(await page.locator(".cue-meta button").allTextContents(),["00:00"]);
+        await button("00:00").click();
+        assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"play",id:row.id,position:0});
         await button("Из кабинета").click();
         assert.equal(await blocks.count(),0);
         await findText.fill("");
@@ -146,32 +181,15 @@ async function main() {
         await button("На Android").click();
         assert.deepEqual(await page.evaluate(()=>state.selected.document),joined);
 
-        // Два одинаковых имени не гарантируют один голос. Пустая
-        // метка и конец фразы также сохраняют границу между репликами.
-        const cues = [
-            [0,100,"a","Начало"], [3100,3200,"a","продолжение"],
-            [6201,6300,"a","Пауза"], [6300,6500,"b","Другой"],
-            [6500,6600,null,"Без"], [6600,6700,null,"метки"],
-            [6700,6800,"a","«Готово!» "], [6800,6900,"a","Да?"],
-            [6900,7000,"a","Да…"], [7000,7100,"a","Конец."], [7100,7200,"a","Дальше"]
-        ].map(([start,end,speaker,text])=>({start,end,speaker,text}));
-        const sample = {speakers:{a:"Анна",b:"Анна"},cues};
-        await render({...empty,rows:[row],selected:{...cloudOnly,document:sample}});
-        assert.deepEqual(await blocks.allTextContents(),["Начало продолжение","Пауза","Другой",
-            "Без","метки","«Готово!»","Да?","Да…","Конец.","Дальше"]);
-        assert.equal(await page.locator(".cue-times button").count(),0);
-        assert.equal(await page.locator(".cue-times span").count(),cues.length);
-        // При длинном монологе прокручиваются только таймкоды.
-        // Метка говорящего остаётся видимой в узком окне.
-        const long = {speakers:{a:"Говорящий 1"},cues:Array.from({length:20},(_,i)=>({
-            start:i*15000,end:(i+1)*15000,speaker:"a",text:"слово"
-        }))};
-        await render({...empty,dark:true,rows:[row],selected:{...full,duration:300000,document:long}});
-        assert.equal(await blocks.count(),1);
-        assert(await page.locator(".cue-times").evaluate(el=>el.scrollWidth>el.clientWidth));
-        await button("04:45").click();
-        assert.equal(await page.evaluate(()=>commands.at(-1).position),285000);
-        assert(await page.locator("main").evaluate(el=>el.scrollWidth===el.clientWidth));
+        // Ручное разделение в редакторе нельзя склеивать повторно в WebView.
+        const manual = {speakers:{a:"Анна"},cues:[
+            {start:0,end:15000,speaker:"a",text:"Говорили с"},
+            {start:15040,end:21000,speaker:"a",text:"ним вчера."}
+        ]};
+        await render({...empty,rows:[row],selected:{...cloudOnly,document:manual}});
+        assert.deepEqual(await blocks.allTextContents(),["Говорили с","ним вчера."]);
+        assert.equal(await page.locator(".cue-meta button").count(),0);
+        assert.deepEqual(await page.locator(".cue-meta span").allTextContents(),["00:00","00:15"]);
         await render({...empty,rows:[row],selected:full});
         await button("Экспорт").click();
         for(const format of ["TXT","DOCX","PDF","CSV","JSON","SRT","VTT"]) {

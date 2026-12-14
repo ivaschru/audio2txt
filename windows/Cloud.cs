@@ -11,7 +11,6 @@ using System.Text.Json.Serialization;
 namespace Audio2TXT;
 
 internal sealed record CloudAccount(string AccessToken, string AccountId, string Email, DateTimeOffset Expires);
-internal sealed record CloudEntry(string Id, string Title, int Duration, double Created, int Version, bool Audio, Guid? LocalId);
 internal sealed record CloudDocument(CloudEntry Entry, Transcript Document);
 internal sealed record CloudJob(string JobId, string State, string? Message, long? PriceKopecks)
 {
@@ -162,7 +161,11 @@ internal sealed class Cloud
 
     public Task<CloudEntry> SaveAsync(Recording item, CloudAccount account) =>
         SendAsync<CloudEntry>(Resource(item.Id.ToString()), HttpMethod.Put, account,
-            new { title = item.Title, duration = item.Duration, document = item.Local });
+            new DocumentPayload(item.Title, item.Duration, item.Local, item.RecordedAt));
+
+    // Исправляем только метаданные. Повторный PUT затёр бы правки в кабинете.
+    public Task<CloudEntry> SetRecordedAtAsync(string id, double recordedAt, CloudAccount account) =>
+        SendAsync<CloudEntry>(Resource(id) + "/recorded-at", HttpMethod.Patch, account, new { recordedAt });
 
     public async Task RemoveAsync(string id, CloudAccount account)
     {
@@ -189,11 +192,9 @@ internal sealed class Cloud
     {
         await using var audio = File.OpenRead(path);
         var fingerprint = Convert.ToHexStringLower(await SHA256.HashDataAsync(audio));
-        var upload = await SendAsync<Upload>( "/api/v1/uploads", HttpMethod.Post, account, new
-        {
-            name = string.Concat(item.Title.EnumerateRunes().Take(140).Select(x => x.ToString())) + Path.GetExtension(path),
-            size = audio.Length, fingerprint, speakers
-        });
+        var name = string.Concat(item.Title.EnumerateRunes().Take(140).Select(x => x.ToString())) + Path.GetExtension(path);
+        var upload = await SendAsync<Upload>("/api/v1/uploads", HttpMethod.Post, account,
+            new UploadPayload(name, audio.Length, fingerprint, speakers, item.RecordedAt));
         var offset = upload.Offset;
         if (offset < 0 || offset > audio.Length || upload.ChunkSize is <= 0 or > 32 * 1024 * 1024)
             throw new InvalidDataException("Сервер вернул недопустимые параметры загрузки.");
