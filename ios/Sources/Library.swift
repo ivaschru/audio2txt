@@ -70,6 +70,11 @@ struct Recording: Codable, Identifiable {
     var duration: Double
     var audioFile: String?
     var localText: Transcript?
+    var pendingEdits: [String: LibraryEdit]?
+    var sharedTrashOwner: String?
+    // Persist the intended owner before PUT. Its response can be lost even
+    // when the next delta already contains the recording under its localId.
+    var unconfirmedUploadOwner: String?
     var textSavedAt: Date?
     var audioCleanup: String?
     var deletedAt: Date?
@@ -87,6 +92,7 @@ struct Recording: Codable, Identifiable {
         let id: String
         let version: Int
         let audio: Bool
+        var documentVersion: Int? = nil
         let text: Transcript
     }
 
@@ -98,6 +104,9 @@ struct Recording: Codable, Identifiable {
             let copy = row.cabinet.removeValue(forKey: id)
             let job = row.jobs.removeValue(forKey: id)
             row.suppressedCabinet.remove(id)
+            row.pendingEdits?[id] = nil
+            if row.sharedTrashOwner == id { row.sharedTrashOwner = nil }
+            if row.unconfirmedUploadOwner == id { row.unconfirmedUploadOwner = nil }
             if row.titleOwner == id { row.titleOwner = nil }
             if row.automaticSyncAccountID == id {
                 // nil would allow a later bulk transfer. Empty cannot match
@@ -119,7 +128,7 @@ struct Recording: Codable, Identifiable {
     // individual "Отправить текст в кабинет" remains an explicit choice.
     func includedInSync(for accountID: String, automatic: Bool) -> Bool {
         if let source = automaticSyncAccountID { return source == accountID }
-        return !automatic
+        return !automatic && cabinet.isEmpty && jobs.isEmpty && suppressedCabinet.isEmpty
     }
 }
 
@@ -144,7 +153,8 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
 
     private let root: URL
     @ObservationIgnored private var cursors = LibraryCursors()
-    private let cloud = Cloud()
+    let cloud = Cloud()
+    let dictionary = DictionarySync()
     private let manager = FileManager.default
     private let models = ModelStore()
     @ObservationIgnored private var recorder: AVAudioRecorder?
@@ -174,6 +184,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         let accountID: String
         let job: String
         let price: Int
+        let dictionary: TranscriptionDictionary
     }
 
     override init() {
@@ -202,6 +213,8 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
             recoverCaptures()
         } catch { self.error = error.localizedDescription }
         account = cloud.restore()
+        selectPreferences(account?.accountId)
+        cloud.selectDictionary(dictionary, account: account, legacy: .legacy)
         textSync = TextSyncPreferences(restoredAccountID: account?.accountId)
         // Retry only local cleanup after an interrupted disk or Keychain
         // write. Never replay a destructive network request on launch.
@@ -231,7 +244,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
     var trash: [Recording] { items.filter { $0.deletedAt != nil }.sorted { $0.created > $1.created } }
     func item(_ id: UUID) -> Recording? { items.first { $0.id == id } }
     func text(for item: Recording, preferCabinet: Bool = false) -> Transcript? {
-        let remote = cachedCopy(item).map { $0.text.withCabinetVersion($0.version) }
+        let remote = cachedCopy(item).map { $0.text.withCabinetVersion($0.documentVersion ?? $0.version) }
         return preferCabinet ? remote ?? item.localText : item.localText ?? remote
     }
     // Удаление в кабинете отключает ссылку, сохраняя загруженный текст
@@ -318,14 +331,30 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
             try change(item.id) {
                 $0.title = title
                 $0.titleOwner = nil
+                if let id = account?.accountId, cabinetCopy($0) != nil || $0.unconfirmedUploadOwner == id {
+                    $0.enqueue(id) { $0.title = title }
+                }
             }
         }
+    }
+
+    func usesSharedTrash(_ item: Recording) -> Bool {
+        guard automaticSyncEnabled, let owner = account?.accountId else { return false }
+        return cabinetCopy(item) != nil || (item.localText != nil && item.includedInSync(for: owner, automatic: true)
+                                            && !item.suppressedCabinet.contains(owner))
     }
 
     @discardableResult
     func removeFromPhone(_ item: Recording) -> Bool {
         do {
-            try change(item.id) { $0.deletedAt = .now }
+            let date = Date()
+            try change(item.id) {
+                $0.deletedAt = date
+                if usesSharedTrash($0), let id = account?.accountId {
+                    $0.sharedTrashOwner = id
+                    $0.enqueue(id) { $0.trash = .move(date) }
+                }
+            }
             if playbackID == item.id { closePlayer() }
             return true
         } catch {
@@ -338,8 +367,15 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         report {
             // В корзину не скачиваются правки. После восстановления
             // заново сверим связанные кабинеты, включая пропущенные удаления.
-            for owner in item.cabinet.keys { try cursors.commit(nil, for: owner, in: root) }
-            try change(item.id) { $0.deletedAt = nil }
+            for owner in item.cabinet.keys where item.sharedTrashOwner != owner {
+                try cursors.commit(nil, for: owner, in: root)
+            }
+            try change(item.id) {
+                if automaticSyncEnabled, let id = account?.accountId, $0.sharedTrashOwner == id {
+                    $0.enqueue(id) { $0.trash = .restore }
+                }
+                $0.deletedAt = nil
+            }
         }
     }
 
@@ -384,7 +420,9 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
 
     func maintenance(retentionDays: Int) {
         let now = Date()
-        for item in trash where item.deletedAt.map({ now.timeIntervalSince($0) >= 7 * 86400 }) == true {
+        // Shared trash waits for the server purge. Another device may
+        // have restored the recording during a long offline interval.
+        for item in trash where item.sharedTrashOwner == nil && item.deletedAt.map({ now.timeIntervalSince($0) >= 7 * 86400 }) == true {
             erase(item)
         }
         applyAudioRetention(days: retentionDays, now: now)
@@ -409,7 +447,54 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         restartAutomaticSync()
     }
 
+    // A single response may cover both local and remote edits. Apply the
+    // acknowledged revision immediately, even when it predates our cursor.
+    private func sendEdits(_ account: CloudAccount) async throws {
+        let owner = account.accountId
+        for row in items {
+            guard let edit = row.pendingEdits?[owner] else { continue }
+            try Task.checkCancellation()
+            guard self.account?.accessToken == account.accessToken else { throw CancellationError() }
+            let saved: CloudDocument
+            if let link = row.cabinet[owner] {
+                do {
+                    saved = try await cloud.patch(edit, id: link.id, version: link.version, account: account)
+                } catch let error as HTTPFailure where error.status == 404 {
+                    // A device may have been offline until after the purge.
+                    // Let the incoming deletion detach the row, never PUT it.
+                    continue
+                }
+            } else if let document = row.localText {
+                let date: Date?
+                if case .move(let moved) = edit.trash { date = moved } else { date = nil }
+                // A recording made and trashed offline must arrive in trash
+                // directly. Do not briefly expose it in the active library.
+                let first = try await cloud.saveText(id: row.id, title: row.title,
+                    duration: Int((row.duration * 1000).rounded()), recordedAt: row.recordedAt,
+                    document: document, trashedAt: date, account: account)
+                if (edit.title != nil && first.title != edit.title) ||
+                    (edit.trash != nil && (first.trashedAt == nil) != (date == nil)) {
+                    // A previous PUT may already have succeeded before its
+                    // response was lost. Reuse that job and its revision.
+                    saved = try await cloud.patch(edit, id: first.id, version: first.version, account: account)
+                } else {
+                    saved = try await cloud.document(first.id, account: account)
+                }
+            } else { continue }
+            try Task.checkCancellation()
+            guard self.account?.accessToken == account.accessToken else { throw CancellationError() }
+            try change(row.id) { row in
+                row.acknowledge(edit, owner: owner)
+                Self.apply(saved, to: &row, owner: owner)
+            }
+            if let local = edit.document, local != saved.document {
+                self.error = "В кабинете текст изменился. Обе версии доступны в записи."
+            }
+        }
+    }
+
     private func restartAutomaticSync() {
+        dictionary.setAutomatic(automaticSyncEnabled && foreground)
         // Отмена прерывает и сон, и текущий сетевой запрос. При быстром
         // возврате дожидаемся освобождения syncState предыдущим запуском.
         let previous = syncTask
@@ -556,7 +641,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
             guard entry.duration > 0 else { throw AppError.message("Запись не содержит звука.") }
             try save { $0.append(entry) }
             try? manager.removeItem(at: pendingURL)
-            if capture.editingText { Task { await transcribe(entry, speakers: false, dictionaryOnly: true) } }
+            if capture.editingText { Task { await transcribe(entry, speakers: false, isDictation: true) } }
         } catch { self.error = error.localizedDescription }
     }
 
@@ -744,7 +829,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         } catch { self.error = error.localizedDescription }
     }
 
-    func transcribe(_ item: Recording, speakers: Bool, dictionaryOnly: Bool = false) async {
+    func transcribe(_ item: Recording, speakers: Bool, isDictation: Bool = false) async {
         guard running[item.id] == nil, let file = audioURL(item) else { return }
         guard models.hasRecognition, !speakers || models.hasSpeakers else {
             error = "Сначала скачайте локальные модели в настройках Audio2TXT."
@@ -752,26 +837,26 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         }
         running[item.id] = "Подготовка аудио"
         defer { running[item.id] = nil }
-        if #available(iOS 26, *), !dictionaryOnly {
+        if #available(iOS 26, *), !isDictation {
             await BackgroundTranscription.shared.run { task in
-                await self.saveLocalTranscript(item, file: file, speakers: speakers, dictionaryOnly: false) { status, percent in
+                await self.saveLocalTranscript(item, file: file, speakers: speakers, isDictation: false) { status, percent in
                     task?.updateTitle("Расшифровка Audio2TXT", subtitle: status)
                     task?.progress.completedUnitCount = Int64(percent)
                 }
             }
         } else {
-            _ = await saveLocalTranscript(item, file: file, speakers: speakers, dictionaryOnly: dictionaryOnly) { _, _ in }
+            _ = await saveLocalTranscript(item, file: file, speakers: speakers, isDictation: isDictation) { _, _ in }
         }
     }
 
-    private func saveLocalTranscript(_ item: Recording, file: URL, speakers: Bool, dictionaryOnly: Bool,
+    private func saveLocalTranscript(_ item: Recording, file: URL, speakers: Bool, isDictation: Bool,
                                      report: @escaping @MainActor (String, Int) -> Void) async -> Bool {
         do {
             var displayedPercent = 0
             var displayedStatus = ""
-            let dictionary = dictionaryOnly ? DictationDictionary() : nil
-            let result = try await LocalEngine.transcribe(file, models: models, speakers: speakers,
-                                                          dictation: dictionaryOnly, hotwords: dictionary?.hotwords ?? "") { status, percent in
+            let owner = account?.accountId
+            let document = try await LocalEngine.transcribe(file, models: models, speakers: speakers,
+                                                          dictation: isDictation, dictionary: dictionary.value) { status, percent in
                 // A worker can emit a final model-loading event without a
                 // fraction. Never move a job or the system indicator backwards.
                 let percent = max(percent, displayedPercent)
@@ -785,16 +870,21 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
             // Без речи оставляем исходное аудио в библиотеке. Пустой текст
             // не должен открывать лист копирования или запускать отсчёт
             // срока хранения аудио после успешной расшифровки.
-            if dictionaryOnly && result.cues.isEmpty {
+            if isDictation && document.cues.isEmpty {
                 notice = "Речь не распознана. Попробуйте продиктовать ещё раз."
                 return false
             }
-            let document = dictionary?.apply(to: result) ?? result
             try change(item.id) {
                 $0.localText = document
+                if let owner, let link = $0.cabinet[owner], !$0.suppressedCabinet.contains(owner) {
+                    $0.enqueue(owner) {
+                        $0.document = document
+                        $0.baseDocumentVersion = link.documentVersion ?? link.version
+                    }
+                }
                 $0.textSavedAt = .now
             }
-            if dictionaryOnly { dictation = document.cues.map(\.text).joined(separator: " ") }
+            if isDictation { dictation = document.cues.map(\.text).joined(separator: " ") }
             return true
         } catch is CancellationError {
             return false
@@ -838,6 +928,8 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         do {
             if let result = try await cloud.finishSignIn(url) {
                 account = result
+                cloud.selectDictionary(dictionary, account: result, legacy: .empty)
+                selectPreferences(account?.accountId)
                 confirmation = nil
                 restartAutomaticSync()
             }
@@ -847,14 +939,18 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
 
     private func finishDeletion(_ id: String) throws {
         textSync?.set(false, for: id)
+        dictionary.forget(id)
+        UserDefaults.standard.removeObject(forKey: "commonPreferences." + id)
         // The user may already be signed in to a different account by the
         // time the server replies. Never erase that session or its key.
         if account?.accountId == id {
             account = nil
+            selectPreferences(nil)
             confirmation = nil
             restartAutomaticSync()
             try cloud.forget()
         }
+        UserDefaults.standard.removeObject(forKey: "commonPreferences.draft." + id)
         try cursors.commit(nil, for: id, in: root)
         try save { Recording.clearCabinet(id, from: &$0) }
         let ids = UserDefaults.standard.stringArray(forKey: Self.cleanupKey) ?? []
@@ -882,6 +978,8 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         do { try cloud.forget() }
         catch { self.error = error.localizedDescription; return }
         account = nil
+        selectPreferences(nil)
+        dictionary.select(nil)
         confirmation = nil
         restartAutomaticSync()
         try? await cloud.revoke(previous)
@@ -894,8 +992,9 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         running[item.id] = "Сохранение в кабинете"
         defer { running[item.id] = nil }
         do {
+            try change(item.id) { $0.beginUpload(owner: accountID) }
             let saved = try await cloud.saveText(id: item.id, title: item.title,
-                                                 duration: Int((item.duration * 1000).rounded()), document: text, recordedAt: item.recordedAt, account: account)
+                                                 duration: Int((item.duration * 1000).rounded()), recordedAt: item.recordedAt, document: text, account: account)
             guard !Task.isCancelled, self.account?.accountId == accountID else { return }
             let result = try await cloud.document(saved.id, account: account)
             try accept(result, account: account, match: item.id)
@@ -909,6 +1008,11 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         syncState = "Синхронизация"
         defer { syncState = nil }
         do {
+            var profileOK = false
+            do { profileOK = try await syncProfile(account, automatic: automatic) }
+            catch { try Task.checkCancellation() }
+            guard self.account?.accessToken == account.accessToken else { return }
+            try await sendEdits(account)
             // Сначала получаем удаления. Если запрос прерван, автоматическая
             // отправка не должна заново создавать удалённый пользователем текст.
             let start = cursors[accountID]
@@ -929,7 +1033,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
                 try Task.checkCancellation()
                 guard self.account?.accessToken == account.accessToken else { return }
                 let match = (byRemote[entry.id] ?? entry.localId).flatMap { byID[$0] }
-                if match?.deletedAt != nil { continue }
+                if let match, match.deletedAt != nil, match.sharedTrashOwner != accountID { continue }
                 if let match, entry.needsRecordedAt == true, let date = match.recordedAt,
                    match.includedInSync(for: accountID, automatic: automatic) {
                     entry = try await cloud.supplyDate(date, for: entry.id, account: account)
@@ -958,18 +1062,20 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
                         indices[id] = i
                         if let copy = rows[i].cabinet[accountID] {
                             if removed.contains(copy.id) {
+                                rows[i].pendingEdits?[accountID] = nil
+                                if rows[i].sharedTrashOwner == accountID { rows[i].sharedTrashOwner = nil }
                                 rows[i].suppressedCabinet.insert(accountID)
                             } else if let entry = updates[id], entry.id == copy.id {
                                 rows[i].applyDate(entry)
-                                if rows[i].titleOwner == accountID { rows[i].title = entry.title }
+                                rows[i].reconcileMetadata(entry, owner: accountID)
                                 rows[i].cabinet[accountID] = .init(id: copy.id, version: copy.version,
-                                                                  audio: entry.audio, text: copy.text)
+                                                                  audio: entry.audio, documentVersion: entry.documentVersion, text: copy.text)
                             }
                         }
                     }
                     for (id, result) in documents {
                         if let id, let i = indices[id] {
-                            guard rows[i].deletedAt == nil,
+                            guard rows[i].deletedAt == nil || rows[i].sharedTrashOwner == accountID,
                                   rows[i].suppressedCabinet.contains(accountID) == byID[id]?.suppressedCabinet.contains(accountID)
                                   else { continue }
                             Self.apply(result, to: &rows[i], owner: accountID)
@@ -987,7 +1093,10 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
                 guard item.includedInSync(for: accountID, automatic: automatic) else { continue }
                 await sendText(item, for: accountID)
             }
-            if notify, !automatic, self.account?.accountId == accountID { notice = "Синхронизация завершена." }
+            if let playbackID, self.item(playbackID)?.deletedAt != nil { closePlayer() }
+            if notify, !automatic, self.account?.accountId == accountID, self.error == nil {
+                notice = profileOK ? "Синхронизация завершена." : "Записи синхронизированы. Словарь или настройки не обновились."
+            }
         } catch {
             if !automatic, self.account?.accountId == accountID { self.error = error.localizedDescription }
         }
@@ -995,9 +1104,9 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
 
     private static func apply(_ result: CloudDocument, to row: inout Recording, owner: String) {
         row.applyDate(result.entry)
-        if row.titleOwner == owner { row.title = result.entry.title }
+        row.reconcileMetadata(result.entry, owner: owner)
         row.cabinet[owner] = .init(id: result.entry.id, version: result.entry.version,
-                                   audio: result.entry.audio, text: result.document)
+                                   audio: result.entry.audio, documentVersion: result.entry.documentVersion, text: result.document)
         if row.textSavedAt == nil, !result.document.cues.isEmpty { row.textSavedAt = .now }
         row.suppressedCabinet.remove(owner)
     }
@@ -1042,6 +1151,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
             try await cloud.remove(copy.id, account: account)
             guard self.account?.accessToken == account.accessToken else { return false }
             try change(item.id) {
+                $0.pendingEdits?[account.accountId] = nil
                 $0.suppressedCabinet.insert(account.accountId)
                 if alsoPhone { $0.deletedAt = .now }
             }
@@ -1079,7 +1189,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
                 try change(item.id) { $0.jobs[account.accountId] = id }
             }
             if let confirmed, confirmed.accountID == account.accountId, confirmed.job == id {
-                try await cloud.start(id, account: account)
+                try await cloud.start(id, account: account, dictionary: confirmed.dictionary)
             }
             // Save the job before the first status request. A reconnect
             // continues polling the same job and preserves its quote.
@@ -1094,7 +1204,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
                     try change(item.id) { $0.jobs.removeValue(forKey: account.accountId) }
                     return
                 case "priced":
-                    confirmation = Quote(id: item.id, accountID: account.accountId, job: id, price: job.priceKopecks ?? 0)
+                    confirmation = Quote(id: item.id, accountID: account.accountId, job: id, price: job.priceKopecks ?? 0, dictionary: dictionary.value)
                     return
                 case "failed", "cancelled":
                     try change(item.id) { $0.jobs.removeValue(forKey: account.accountId) }

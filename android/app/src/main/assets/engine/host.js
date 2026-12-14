@@ -40,8 +40,11 @@ function encodeSpeech(samples) {
   return btoa(binary);
 }
 
-async function draftSpeech(asr, pcm, speakers, useNativeSpeech, report) {
-  if (!useNativeSpeech) return request(asr, {pcm,diarize:speakers}, report);
+// Первичный проход и каждая дорожка после разделения наложений должны
+// обращаться к одному декодеру с теми же подсказками. Сами интервалы
+// и таймкоды отдельных слов по-прежнему вычисляет общий worker.
+async function speech(asr, input, useNativeSpeech, report, transfer = []) {
+  if (!useNativeSpeech) return request(asr, input, report, transfer);
   const {port1,port2} = new MessageChannel();
   port1.onmessage = ({data}) => {
     try {
@@ -52,7 +55,7 @@ async function draftSpeech(asr, pcm, speakers, useNativeSpeech, report) {
       port1.postMessage({error:String(error)});
     }
   };
-  try { return await request(asr, {pcm,diarize:false,inference:port2}, report, [port2]); }
+  try { return await request(asr, {...input,inference:port2}, report, [port2,...transfer]); }
   finally { port1.close(); }
 }
 
@@ -70,7 +73,7 @@ async function recognize(pcm, speakers, useNativeSpeech) {
   progress("Распознавание речи", start);
   const asr = new Worker(assets + "worker-pcm-v3.js");
   try {
-    const draft = await draftSpeech(asr, pcm, speakers, useNativeSpeech, m => {
+    const draft = await speech(asr, {pcm,diarize:speakers}, useNativeSpeech, m => {
       const part = m.label === "Распознаю речь" ? .15 + .85 * ratio(m) : .15 * ratio(m);
       progress("Распознавание речи", start + span * part);
     });
@@ -82,7 +85,8 @@ async function recognize(pcm, speakers, useNativeSpeech) {
     const {port1,port2} = new MessageChannel();
     port1.onmessage = async ({data:samples}) => {
       try {
-        const {words} = await request(asr, {samples,diarize:true,returnSamples:false}, undefined, [samples.buffer]);
+        const {words} = await speech(asr, {samples,diarize:true,returnSamples:false},
+          useNativeSpeech, undefined, [samples.buffer]);
         port1.postMessage({words});
       } catch (e) {
         port1.postMessage({error:e.message});
@@ -110,7 +114,7 @@ window.runAudio2TXT = async (speakers, dictation, useNativeSpeech = false) => {
       const {speech} = await once("silero.js", {pcm});
       if (!speech) throw Error("Речь не обнаружена. Попробуйте продиктовать ещё раз.");
     }
-    const document = await recognize(pcm, speakers && !dictation, dictation && useNativeSpeech);
+    const document = await recognize(pcm, speakers && !dictation, useNativeSpeech);
     document.duration_ms = Math.round(pcm.size / 32);
     response = {type:"result", document};
   } catch (e) {

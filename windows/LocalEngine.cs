@@ -94,10 +94,10 @@ internal sealed class LocalEngine(string root)
     public Task ExtractAudioAsync(string audio, NAudio.Wave.WaveFileWriter wave) =>
         PortableTranscriber.ExtractAudioAsync(Resources, root, audio, wave);
 
-    public async Task<Transcript> RecognizeAsync(string audio, bool speakers)
+    public async Task<Transcript> RecognizeAsync(string audio, bool speakers, TranscriptionDictionary dictionary)
     {
         await EnsureReadyAsync();
-        return await PortableTranscriber.TranscribeAsync(Resources, root, audio, speakers, Progress());
+        return await PortableTranscriber.TranscribeAsync(Resources, root, audio, speakers, Progress(), dictionary);
     }
 
     // The test CLI mirrors the Mac entry point. It never uses the account,

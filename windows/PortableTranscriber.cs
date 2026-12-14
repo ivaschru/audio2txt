@@ -13,11 +13,15 @@ namespace Audio2TXT;
 internal static class PortableTranscriber
 {
     internal static async Task<Transcript> TranscribeAsync(string resources, string models, string audio,
-        bool speakers, IProgress<EngineProgress>? progress = null)
+        bool speakers, IProgress<EngineProgress>? progress = null, TranscriptionDictionary? dictionary = null)
     {
-        using var inference = new NativeInference(resources, models);
-        return await RunAsync(resources, models, audio, speakers, progress, inference, null)
+        using var inference = new NativeInference(resources, models, dictionary?.Hotwords ?? "");
+        var document = await RunAsync(resources, models, audio, speakers, progress, inference, null)
             ?? throw new InvalidDataException("Движок не вернул расшифровку.");
+        // Правила применяем к готовому локальному тексту после восстановления
+        // перебиваний. Облачный текст уже обработал сервер. Диагностический
+        // CLI по-прежнему сравнивает исходный результат движка без настроек.
+        return dictionary is null ? document : await Task.Run(() => dictionary.Apply(document, speakers));
     }
 
     internal static Task ExtractAudioAsync(string resources, string models, string audio, WaveFileWriter wave) =>

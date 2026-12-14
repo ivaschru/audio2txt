@@ -15,11 +15,22 @@ if (args is ["serve", string resources, string models, string audio])
     // The test runner keeps stdin open until the worker has sent its result.
     using var origin = new EngineOrigin(resources, models, audio);
     Console.WriteLine(origin.Page.AbsoluteUri);
-    using var jobs = new NativeInference(resources, models);
+    // Для проверки на синтетической записи используем отдельный файл
+    // настроек. Ни CLI, ни тесты не читают словарь владельца компьютера.
+    var dictionaryFile = Environment.GetEnvironmentVariable("AUDIO2TXT_TEST_DICTIONARY");
+    var dictionary = string.IsNullOrEmpty(dictionaryFile) ? null : new TranscriptionDictionary(
+        JsonSerializer.Deserialize<Settings>(File.ReadAllText(dictionaryFile), Library.Json)!);
+    using var jobs = new NativeInference(resources, models, dictionary?.Hotwords ?? "");
     while (await Console.In.ReadLineAsync() is { Length: > 0 } line)
     {
         using var request = JsonDocument.Parse(line);
-        Console.WriteLine(jobs.Reply(request.RootElement));
+        if (dictionary != null && request.RootElement.TryGetProperty("document", out var document))
+        {
+            var transcript = dictionary.Apply(document.Deserialize<Transcript>(Library.Json)!,
+                request.RootElement.GetProperty("speakers").GetBoolean());
+            Console.WriteLine(JsonSerializer.Serialize(new { transcript }, Library.Json));
+        }
+        else Console.WriteLine(jobs.Reply(request.RootElement));
     }
     return;
 }
@@ -80,8 +91,10 @@ var temporary = Directory.CreateTempSubdirectory("Audio2TXT-tests-");
 try
 {
     SelfTest.Run(null);
+    Console.WriteLine("OK dictionary hints, spelling, speaker boundaries and cloud payload");
     Console.WriteLine("OK touch tap, vertical scroll, partial and full left swipe, reversal and right swipe");
     await LibrarySyncCheck.Run(Path.Combine(temporary.FullName, "sync"));
+    await AccountSyncCheck.Run(Path.Combine(temporary.FullName, "profile"));
     Console.WriteLine("OK visible library sync, recording date, legacy API, payloads, paragraph and subtitle boundaries");
     Console.WriteLine("OK playback scrub, paused seek, cancellation, keyboard and source reset");
     Console.WriteLine("OK 120 cues TXT, CSV, JSON, SRT, VTT, DOCX");

@@ -99,6 +99,9 @@ def check(folder, result):
         elif name == "dictionary":
             if "Трелио" not in re.findall(r"\w+", text):
                 errors.append("dictionary — подсказка и точное написание не сработали")
+            separated = " ".join(c["text"] for c in sample.get("diarized", {}).get("cues", []))
+            if "Трелио" not in re.findall(r"\w+", separated):
+                errors.append("dictionary — словарь не сработал с разделением по говорящим")
         elif name.startswith("okay-"):
             # Разрешаем транслитерацию настоящего слова и пунктуацию.
             if words not in (["okay"], ["окей"], ["ok"], ["ок"]):
@@ -110,11 +113,11 @@ def check(folder, result):
                 errors.append("noise-first — сдвиг таймкода после отброшенного шума")
             if name == "noise-last" and any(c["end"] > BOUNDARY_MS for c in cues):
                 errors.append("noise-last — речь появилась в шумовом хвосте")
-        if name in {"okay-en", "okay-ru", "phrase"} and sample["dictation"] != sample.get("regular"):
+        if name in {"okay-en", "okay-ru", "phrase", "dictionary"} and sample["dictation"] != sample.get("regular"):
             errors.append(f"{name} — текст или время отличаются от обычного режима")
     if errors:
         raise SystemExit("\n".join(errors))
-    print("Все восемь проверок диктовки и три сравнения обычной расшифровки пройдены.")
+    print("Все восемь проверок диктовки и четыре сравнения обычной расшифровки пройдены.")
 
 
 if __name__ == "__main__":

@@ -220,6 +220,7 @@ enum DictationSmoke {
         let sha256: String
         let dictation: Transcript
         let regular: Transcript?
+        let diarized: Transcript?
     }
 
     private struct Report: Encodable {
@@ -257,19 +258,27 @@ enum DictationSmoke {
                         catch { report.errors["cleanup-\(name)"] = error.localizedDescription }
                     }
                     let dictionary = name == "dictionary"
-                        ? DictationDictionary(hints: "Трелио", spelling: "трелио = Трелио")
-                        : nil
-                    let recognized = try await LocalEngine.transcribe(source, models: models, speakers: false,
-                        dictation: true, hotwords: dictionary?.hotwords ?? "") { _, _ in }
-                    let dictation = dictionary?.apply(to: recognized) ?? recognized
+                        ? TranscriptionDictionary(hints: "Трелио", spelling: "трелио = Трелио")
+                        : .empty
+                    let dictation = try await LocalEngine.transcribe(source, models: models, speakers: false,
+                        dictation: true, dictionary: dictionary) { _, _ in }
                     // При наличии речи Silero должен пропустить исходный PCM
                     // без изменения слов и времени. Сравниваем с тем же файлом
                     // в обычном режиме без разделения по говорящим.
                     var regular: Transcript?
-                    if ["okay-en", "okay-ru", "phrase"].contains(name) {
-                        regular = try await LocalEngine.transcribe(source, models: models, speakers: false) { _, _ in }
+                    if ["okay-en", "okay-ru", "phrase", "dictionary"].contains(name) {
+                        regular = try await LocalEngine.transcribe(source, models: models, speakers: false,
+                                                                    dictionary: dictionary) { _, _ in }
                     }
-                    report.samples[name] = Sample(sha256: digest, dictation: dictation, regular: regular)
+                    // A second pass on the same WAV exercises the normal
+                    // speaker pipeline with the same dictionary as dictation.
+                    var diarized: Transcript?
+                    if name == "dictionary" {
+                        diarized = try await LocalEngine.transcribe(source, models: models, speakers: true,
+                                                                    dictionary: dictionary) { _, _ in }
+                    }
+                    report.samples[name] = Sample(sha256: digest, dictation: dictation, regular: regular,
+                                                  diarized: diarized)
                 } catch {
                     // Продолжаем остальные независимые случаи и их очистку.
                     report.errors[name] = error.localizedDescription

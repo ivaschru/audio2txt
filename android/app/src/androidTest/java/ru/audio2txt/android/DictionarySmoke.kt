@@ -20,8 +20,16 @@ class DictionarySmoke {
         val models = Models(File(fixture, "model"))
         assumeTrue(audio.isFile && models.ready(false))
         val dictionary = DictationDictionary("Трелио", "трелио = Трелио")
-        val result = LocalEngine(app, models).run(audio, false, true, dictionary.hotwords) { _, _ -> }
-        val text = dictionary.apply(result.document).cues.joinToString(" ") { it.text }
-        assertTrue("Подсказка не сработала: $text", Regex("\\bТрелио\\b").containsMatchIn(text))
+        val engine = LocalEngine(app, models)
+        // Одна и та же запись проходит как диктовка и как обычный файл.
+        // Если тестовый комплект включает Nemotron, проверяем и разделение.
+        suspend fun checkText(speakers: Boolean, dictation: Boolean) {
+            val result = engine.run(audio, speakers, dictation, dictionary) { _, _ -> }
+            val text = result.document.cues.joinToString(" ") { it.text }
+            assertTrue("Подсказка не сработала: $text", Regex("\\bТрелио\\b").containsMatchIn(text))
+        }
+        checkText(false, true)
+        checkText(false, false)
+        if (models.ready(true)) checkText(true, false)
     }
 }

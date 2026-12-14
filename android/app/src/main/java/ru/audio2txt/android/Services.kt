@@ -84,7 +84,7 @@ class RecorderService : Service() {
             "start" -> if (existing == null) {
                 val dictated = intent.getBooleanExtra("dictation",false)
                 val row = Recording(if (dictated) "Диктовка" else "Запись на Android · " + app.dateTitle(),
-                    file="audio.wav")
+                    file="audio.wav",localOwner=intent.getStringExtra("localOwner"))
                 val first = Take(row.id,dictated)
                 take = first
                 try {

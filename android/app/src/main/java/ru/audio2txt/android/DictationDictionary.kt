@@ -10,7 +10,7 @@ internal data class DictationDictionary(val hints: String, val spelling: String)
             .map { it.trim().split(whitespace).joinToString(" ") }
             .filter { it.isNotEmpty() }.distinct().joinToString("\n")
 
-    fun apply(transcript: Transcript): Transcript {
+    fun apply(transcript: Transcript, diarized: Boolean): Transcript {
         val pairs = spelling.lineSequence().mapNotNull { line ->
             val separator = line.indexOfAny(charArrayOf('=', '→'))
             if (separator < 0) return@mapNotNull null
@@ -23,29 +23,60 @@ internal data class DictationDictionary(val hints: String, val spelling: String)
             source.joinToString("\\s+", prefix = "(", postfix = ")", transform = Pattern::quote)
         }
         val word = "[\\p{L}\\p{M}\\p{N}_]"
-        val text = transcript.cues.joinToString(" ") { it.text }
-        val matcher = Pattern.compile("(?<!$word)(?:$alternatives)(?!$word)",
-            Pattern.CASE_INSENSITIVE or Pattern.UNICODE_CASE).matcher(text)
+        val pattern = Pattern.compile("(?<!$word)(?:$alternatives)(?!$word)",
+            Pattern.CASE_INSENSITIVE or Pattern.UNICODE_CASE)
+        val targets = pairs.map { it.second }
+        // Границы блоков модели могут разрезать одну фразу. Менять текст
+        // сразу у двух говорящих нельзя, иначе реплика второго исчезнет.
+        // Когда разделение выключено, все блоки идут с пустой меткой.
+        val cues = transcript.cues
+        val result = mutableListOf<Cue>()
+        var first = 0
+        while (first < cues.size) {
+            var next = first + 1
+            val speaker = cues[first].speaker
+            // При разделении две соседние пустые метки могут относиться
+            // к разным людям, даже когда движок не узнал ни одного голоса.
+            if (!diarized || !speaker.isNullOrBlank()) {
+                while (next < cues.size && cues[next].speaker == speaker) next++
+            }
+            result += replace(cues.subList(first, next), pattern, targets)
+            first = next
+        }
+        return transcript.copy(cues = result)
+    }
+
+    private fun replace(cues: List<Cue>, pattern: Pattern, targets: List<String>): List<Cue> {
+        val text = cues.joinToString(" ") { it.text }
+        val matcher = pattern.matcher(text)
         val changes = mutableListOf<Change>()
         while (matcher.find()) {
-            val group = (1..pairs.size).first { matcher.start(it) >= 0 }
-            changes += Change(matcher.start(), matcher.end(), pairs[group - 1].second)
+            val group = (1..targets.size).first { matcher.start(it) >= 0 }
+            val target = targets[group - 1]
+            // Правильное написание уже в тексте. Такое совпадение не
+            // требует склейки и должно оставить оба таймкода на месте.
+            if (matcher.group() != target) changes += Change(matcher.start(), matcher.end(), target)
         }
-        if (changes.isEmpty()) return transcript
+        if (changes.isEmpty()) return cues
 
-        // Targets are literal and every match came from the original text.
-        // Track the length delta to restore each untouched time boundary.
-        val output = StringBuilder(text)
-        for (change in changes.asReversed()) output.replace(change.start, change.end, change.target)
-
-        val cues = transcript.cues
+        // Единственный проход по исходному тексту. Так замены не образуют
+        // цепочку и не приходится сдвигать хвост длинной записи после каждой.
+        val output = StringBuilder(text.length)
+        var copied = 0
+        for (change in changes) {
+            output.append(text, copied, change.start).append(change.target)
+            copied = change.end
+        }
+        output.append(text, copied, text.length)
         val result = mutableListOf<Cue>()
         var boundary = 0
         var delta = 0
         var nextChange = 0
         var firstCue = 0
         var firstCharacter = 0
+        var latestEnd = 0L
         for ((index, cue) in cues.withIndex()) {
+            latestEnd = if (index == firstCue) cue.end else maxOf(latestEnd, cue.end)
             boundary += cue.text.length
             while (nextChange < changes.size && changes[nextChange].end <= boundary) {
                 val change = changes[nextChange++]
@@ -58,12 +89,12 @@ internal data class DictationDictionary(val hints: String, val spelling: String)
                 continue
             }
             val end = boundary + delta
-            result += cues[firstCue].copy(end = cue.end, text = output.substring(firstCharacter, end))
+            result += cues[firstCue].copy(end = latestEnd, text = output.substring(firstCharacter, end))
             firstCue = index + 1
             firstCharacter = end + 1
             boundary++
         }
-        return transcript.copy(cues = result)
+        return result
     }
 
     private data class Change(val start: Int, val end: Int, val target: String)

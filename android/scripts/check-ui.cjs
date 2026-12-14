@@ -42,6 +42,7 @@ async function main() {
         await button("Настройки").click();
         assert.equal(await page.getByText("Модели готовы").count(),1);
         await button("Словарь").click();
+        assert.equal(await page.getByText(/Словарь работает при диктовке и расшифровке записей/).count(),1);
         const hints = page.getByRole("textbox",{name:"Подсказки"});
         const spelling = page.getByRole("textbox",{name:"Точное написание"});
         await hints.fill("Трелио");
@@ -130,7 +131,7 @@ async function main() {
         // Обновление доступно до первой записи и при отключённой
         // автосинхронизации, но не гостю и не параллельно текущей задаче.
         const hint = page.locator(".refresh-hint");
-        const spinner = page.getByRole("progressbar",{name:"Синхронизация текстов"});
+        const spinner = page.getByRole("progressbar",{name:"Синхронизация"});
         const pull = async (delta=100,end="touchEnd")=>{
             assert.equal(await hint.count(),0);
             // Начинаем на заголовке текущего экрана. На Linux из-за других
@@ -148,7 +149,7 @@ async function main() {
                 await swipe("touchMove",distance);
                 if (distance!==30 && end!=="touchCancel") continue;
                 assert.equal(await hint.getByText(/Потяните/).count(),0);
-                assert.equal(await hint.getByText("Отпустите, чтобы синхронизировать тексты с личным кабинетом",
+                assert.equal(await hint.getByText("Отпустите, чтобы синхронизировать",
                     {exact:true}).isVisible(),distance>=72);
                 assert.deepEqual(await page.locator("header").boundingBox(),header);
                 const height = (await hint.boundingBox()).height;
@@ -174,7 +175,10 @@ async function main() {
         const signed = {...empty,account:"test@example.invalid",auto:false};
         await render(signed);
         await button("Настройки").click();
-        assert(await page.getByText("Потяните список записей вниз, чтобы синхронизировать тексты с личным кабинетом.").isVisible());
+        assert(await page.getByText("Потяните список записей вниз, чтобы синхронизировать данные с личным кабинетом.").isVisible());
+        await drain();
+        await button("Синхронизировать").click();
+        assert.deepEqual(await drain(),[{action:"sync"}]);
         await button("Готово").click();
         assert.equal(await page.locator("main").getByText(/Потяните/).count(),0);
         assert.deepEqual(await pull(30),[]);
@@ -182,7 +186,7 @@ async function main() {
         assert.deepEqual(await pull(),[{action:"sync"}]);
         assert.equal(await spinner.count(),1);
         assert.deepEqual(await pull(),[]);
-        await render({...signed,rows:[row],work:{label:"Синхронизация текстов",percent:0}});
+        await render({...signed,rows:[row],work:{label:"Синхронизация",percent:0}});
         assert.equal(await spinner.count(),1);
         assert.equal(await spinner.textContent(),"");
         assert.deepEqual(await pull(),[]);
@@ -237,6 +241,23 @@ async function main() {
         assert.equal(await reveal.count(),0);
         await swipeRow(0,5,100);
         assert.deepEqual(await drain(),[{action:"sync"}]);
+
+        // Та же кнопка при включённой синхронизации сообщает о действии
+        // на всех устройствах. Без отдельного нажатия ничего не удаляется.
+        await render({...listState,auto:true});
+        await swipeRow(0,-110);
+        assert.deepEqual(await drain(),[]);
+        await button("Переместить в общую корзину").tap();
+        assert.deepEqual(await drain(),[{action:"trash",id:row.id}]);
+        const withEdits = {...full,cloud:true,preferCloud:true,
+            alternative:{speakers:{},cues:[{start:0,end:200,speaker:null,text:"Новая версия"}]}};
+        await render({...signed,auto:true,rows:[withEdits],selected:withEdits,textSize:"large"});
+        assert.equal(await page.locator(".cue p").textContent(),"Новая версия");
+        await button("Действия с записью").click();
+        assert.equal(await button("Удалить из кабинета…").count(),0);
+        assert.equal(await button("Переместить в общую корзину").count(),1);
+        await button("Синхронизировать").click();
+        assert.equal((await drain()).at(-1).action,"sync");
 
         // Большая библиотека не должна создавать тысячу кнопок сразу.
         // Поиск охватывает даже ещё не показанные карточки.
@@ -314,7 +335,8 @@ async function main() {
         await page.getByLabel("Название записи").fill("Новое название");
         await button("Сохранить").click();
         await last("rename");
-        await render({...empty,rows:[row],selected:full,quote:{row:"1",kopecks:173}});
+        await render({...empty,rows:[row],selected:full,dictationSpelling:"фипо = Fippo",quote:{row:"1",kopecks:173}});
+        assert.equal(await page.getByRole("dialog").getByText(/отправит ваш словарь на сервер/).count(),1);
         assert.equal(await page.getByText(/1,73/).count(),1);
         await page.getByRole("dialog").getByRole("button",{name:"Расшифровать",exact:true}).click();
         await last("pay");

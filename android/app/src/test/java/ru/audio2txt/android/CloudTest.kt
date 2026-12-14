@@ -214,6 +214,19 @@ class CloudTest {
         assertEquals(43,url.queryParameter("code_challenge")!!.length)
     }
 
+    @Test fun startWithoutDictionaryKeepsOriginalRequest() {
+        MockWebServer().use { server ->
+            val api = Api(server.url("/").toString().trimEnd('/'))
+            server.enqueue(MockResponse().setBody("{}"))
+            api.start(Account("a","test@example.invalid","test-only",Long.MAX_VALUE),
+                "job", DictationDictionary("  ", "\n"))
+            val request = server.takeRequest()
+            assertEquals("POST", request.method)
+            assertEquals("/api/v1/macos/jobs/job/start", request.path)
+            assertEquals("{}", request.body.readUtf8())
+        }
+    }
+
     /** Exercise the app's HTTP requests using synthetic data on an ephemeral
      * loopback port. No account or production call is needed for this test. */
     @Test fun resumedUploadAndPriceChanges() = runBlocking {
@@ -222,6 +235,8 @@ class CloudTest {
         val uploads = AtomicInteger()
         val offsets = CopyOnWriteArrayList<String>()
         val price = AtomicInteger(125)
+        val dictionary = DictationDictionary("Фиппо\r\nFippo", "фипо = Fippo\nПроверка = повтор")
+        val sent = CopyOnWriteArrayList<Pair<String, JSONObject>>()
         val doc = Transcript(mapOf(),listOf(Cue(0,1000,null,"Проверка")))
         val db = Library(temp.root).apply { load() }
         val row = Recording("Тест",file="demo.wav",duration=1000)
@@ -233,6 +248,10 @@ class CloudTest {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val route = request.requestUrl?.encodedPath.orEmpty()
                 var status = 200
+                if (request.getHeader("Content-Type")?.contains("application/json") == true) {
+                    val body = JSONObject(request.body.clone().readUtf8())
+                    if (body.has("dictionary")) sent += route to body.getJSONObject("dictionary")
+                }
                 val result = when {
                     request.getHeader("Authorization") != "Bearer test-only" -> { status=401; obj() }
                     route == "/api/v1/uploads" -> {
@@ -259,17 +278,22 @@ class CloudTest {
         try {
             val api = Api(server.url("/").toString().trimEnd('/'))
             val client = Sync(db,api,rawAudio)
-            val initial = client.transcribe(account,row,true,null) { _,_ -> }
+            val initial = client.transcribe(account,row,true,null,dictionary) { _,_ -> }
             assertEquals(Price(row.id,"a","job",125),initial)
             assertEquals(listOf("3","8"),offsets)
             assertEquals(0,starts.get())
             val stored = Library(temp.root).apply { load() }.require(row.id)
             assertEquals("job",stored.jobs["a"])
             price.set(150)
-            val revised = client.transcribe(account,stored,true,initial) { _,_ -> }
+            val revised = client.transcribe(account,stored,true,initial,dictionary) { _,_ -> }
             assertEquals(150L,revised!!.kopecks)
             assertEquals(0,starts.get())
-            assertNull(client.transcribe(account,stored,true,revised) { _,_ -> })
+            assertTrue(sent.isEmpty())
+            assertNull(client.transcribe(account,stored,true,revised,dictionary) { _,_ -> })
+            val (path, payload) = sent.single()
+            assertEquals("/api/v1/macos/jobs/job/start", path)
+            assertEquals("Фиппо\nFippo", payload.getString("hints"))
+            assertEquals(dictionary.spelling, payload.getString("spelling"))
             assertEquals(1,starts.get())
             assertEquals(1,uploads.get())
             assertEquals(doc,db.require(row.id).text("a"))

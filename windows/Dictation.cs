@@ -186,7 +186,7 @@ internal sealed class Dictation : IDisposable
             // live insertion is picked up by the next dictation.
             var configuration = JsonSerializer.Serialize(new
             {
-                start = new { hints = settings.DictationHints, spelling = settings.DictationSpelling }
+                start = new { hints = settings.ActiveDictionary.Hints, spelling = settings.ActiveDictionary.Spelling }
             });
             // Warm up on key-down while speech is still arriving. This
             // single reader is the only owner of the worker's two pipes.

@@ -23,19 +23,14 @@ internal sealed partial class Library
     {
         var entry = value.Entry;
         item.ApplyRecordedAt(entry);
-        if (item.AccountScope != null) item.Title = entry.Title;
+        item.AcceptMetadata(entry);
         if (item.JobId == entry.Id) { item.Transcribed = DateTimeOffset.Now; item.JobId = null; }
-        item.ServerId = entry.Id;
-        item.ServerVersion = entry.Version;
         item.Cabinet = value.Document;
-        item.CloudAudio = entry.Audio;
-        item.CloudDeleted = false;
-        item.Duration = Math.Max(item.Duration, entry.Duration);
     }
 
     public void Accept(Recording item, CloudDocument document)
     {
-        if (item.Removed) return;
+        if (item.Purged || item.Removed && item.Pending?.TrashChanged != true) return;
         Apply(item, document);
         Save();
     }
@@ -126,7 +121,7 @@ internal sealed partial class Library
             var entry = listed;
             var row = linked.GetValueOrDefault(entry.Id)
                 ?? (entry.LocalId is Guid id ? local.GetValueOrDefault(id) : null);
-            if (row?.Removed == true) continue;
+            if (row?.Purged == true || row?.Pending != null) continue;
             if (row != null && busy.Contains(row.Id)) return false;
             if (row?.MissingDate(entry) is double date)
             {
@@ -135,7 +130,8 @@ internal sealed partial class Library
             }
             // Изменение даты и доступности аудио не требует повторного
             // скачивания всех реплик уже известной версии.
-            var cached = row?.ServerId == entry.Id && row?.ServerVersion == entry.Version && row.Cabinet != null;
+            var cached = row is not null && row.ServerId == entry.Id &&
+                row.DocumentVersion == (entry.DocumentVersion ?? entry.Version) && row.Cabinet != null;
             var document = cached ? null : await cloud.DocumentAsync(entry.Id, current);
             pending.Add((row, entry, document));
         }
@@ -143,7 +139,7 @@ internal sealed partial class Library
         if (!Running() || cursors.GetValueOrDefault(owner) != previous) return false;
         // Отсутствие в порции изменений означает, что запись не менялась.
         // Только полный снимок разрешает сверять по отсутствию в списке.
-        var missing = linked.Where(pair => pair.Value.ServerId == pair.Key && !pair.Value.Removed &&
+        var missing = linked.Where(pair => pair.Value.ServerId == pair.Key && !pair.Value.Purged &&
             (full ? !entries.ContainsKey(pair.Key) : removed.Contains(pair.Key))).Select(pair => pair.Value).ToArray();
         if (missing.Any(row => busy.Contains(row.Id)) ||
             pending.Any(update => update.Row != null && busy.Contains(update.Row.Id))) return false;
@@ -153,15 +149,13 @@ internal sealed partial class Library
         foreach (var row in missing) row.Detach();
         foreach (var (row, entry, document) in pending)
         {
-            if (row?.Removed == true) continue;
+            // Во время загрузки следующей страницы пользователь мог уже
+            // изменить название или перенести запись в корзину.
+            if (row?.Pending != null || row?.Purged == true) continue;
             if (document == null)
             {
                 row!.ApplyRecordedAt(entry);
-                // Заголовок облачной копии может меняться без правок текста.
-                // Сохраняем собственное имя записи, импортированной на этом ПК.
-                if (row.AccountScope != null) row.Title = entry.Title;
-                row.Duration = Math.Max(row.Duration, entry.Duration);
-                row.CloudAudio = entry.Audio;
+                row.AcceptMetadata(entry);
             }
             else if (row != null) Apply(row, document);
             else

@@ -23,26 +23,32 @@ internal sealed record Transcript(Dictionary<string, string> Speakers, List<Cue>
 // В старом API Created — время загрузки. Уточнить дату можно только на
 // серверах, которые явно запрашивают её через NeedsRecordedAt.
 internal sealed record CloudEntry(string Id, string Title, int Duration, double Created, int Version,
-    bool Audio, Guid? LocalId, double? RecordedAt = null, bool? NeedsRecordedAt = null);
+    bool Audio, Guid? LocalId, double? RecordedAt = null, bool? NeedsRecordedAt = null,
+    double? TrashedAt = null, int? DocumentVersion = null);
 
 internal sealed record DocumentPayload(string Title, int Duration, Transcript? Document,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? RecordedAt);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? RecordedAt,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? TrashedAt = null);
 internal sealed record UploadPayload(string Name, long Size, string Fingerprint, bool Speakers,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? RecordedAt);
 
-// The text cache must survive logout and remote deletion. A recording
-// imported on this PC can have an independent link for each signed-in user.
+// Кэш переживает выход и удаление в кабинете. Старый индекс может
+// содержать несколько привязок, у новых записей владелец один.
 internal sealed class CabinetCopy
 {
     public Transcript? Cabinet { get; set; }
     public string? ServerId { get; set; }
     public int? ServerVersion { get; set; }
+    public int? DocumentVersion { get; set; }
+    public string? ServerTitle { get; set; }
+    public double? TrashedAt { get; set; }
+    public RecordChange? Pending { get; set; }
     public bool CloudAudio { get; set; }
     public bool CloudDeleted { get; set; }
     public string? JobId { get; set; }
 }
 
-internal sealed class Recording
+internal sealed partial class Recording
 {
     public Guid Id { get; set; } = Guid.NewGuid();
     public string Title { get; set; } = "";
@@ -71,6 +77,10 @@ internal sealed class Recording
     public DateTimeOffset? Transcribed { get; set; }
     public Transcript? Local { get; set; }
     public string? AccountScope { get; set; }
+    // Локальному оригиналу нужен свой владелец, независимо от того,
+    // успел ли этот ПК хоть раз передать текст. AccountScope продолжает
+    // обозначать копию из кабинета для расчёта даты и хранения звука.
+    public string? LocalOwner { get; set; }
     public Dictionary<string, CabinetCopy> Links { get; set; } = [];
     [JsonIgnore] public string? AccountId { get; set; }
     private CabinetCopy? Current => (AccountId ?? AccountScope) is string id ? Links.GetValueOrDefault(id) : null;
@@ -88,10 +98,34 @@ internal sealed class Recording
     [JsonIgnore] public bool CloudAudio { get => Current?.CloudAudio == true; set => Link.CloudAudio = value; }
     [JsonIgnore] public bool CloudDeleted { get => Current?.CloudDeleted == true; set => Link.CloudDeleted = value; }
     [JsonIgnore] public string? JobId { get => Current?.JobId; set => Link.JobId = value; }
-    public bool VisibleFor(string? owner) => AccountScope == null || owner == null || owner == AccountScope;
+    public bool VisibleFor(string? owner)
+    {
+        if ((AccountScope ?? LocalOwner) is { } bound) return owner == bound;
+        // Старые индексы допускали отправку одного файла в несколько
+        // кабинетов. Новым аккаунтам эти записи не принадлежат.
+        return Links.Count == 0 || (owner != null && Links.ContainsKey(owner));
+    }
+
+    // До подтверждения сервером нельзя уничтожать единственную звуковую
+    // дорожку: пока ПК не был в сети, запись могли восстановить с телефона.
+    internal bool AwaitingTrashSync => Links.Values.Any(link => link.Pending != null ||
+        link.TrashedAt != null && link.ServerId != null && !link.CloudDeleted);
     public void Detach()
     {
-        // A missing server copy never authorizes deleting a downloaded one.
+        // Кабинет успел окончательно удалить запись, пока ПК был без сети.
+        // Отправить PATCH уже некуда. Сохраняем несогласованные изменения
+        // на ПК и снимаем срок очистки для единственной копии правки.
+        if (Pending is { } change)
+        {
+            if (change.Document != null || change.Title != null)
+            {
+                if (change.Document != null) Local = change.Document;
+                if (change.Title != null) Title = change.Title;
+                Removed = false;
+                Expires = null;
+            }
+            Pending = null;
+        }
         ServerId = null;
         // Сохраняем версию с кэшем: ручное деление остаётся и после
         // удаления серверной копии. При синхронизации сверяется и ServerId.
@@ -124,7 +158,7 @@ internal sealed class AutoSyncSchedule
     }
 }
 
-internal sealed class Settings
+internal sealed partial class Settings
 {
     public bool HideStart { get; set; }
     public bool SeenStart { get; set; }
@@ -138,8 +172,6 @@ internal sealed class Settings
     public int Retention { get; set; }
     public bool MeetingDetection { get; set; } = true;
     public bool Dictation { get; set; }
-    public string DictationHints { get; set; } = "";
-    public string DictationSpelling { get; set; } = "";
     public bool HoldToDictate { get; set; } = true;
     public bool InsertAsYouGo { get; set; }
     public int DictationUnloadMinutes { get; set; } = 1;
@@ -197,6 +229,8 @@ internal sealed partial class Library
                     recording.Purged = recording.Removed && recording.AudioName == null &&
                         recording.Local == null && recording.Links[account].Cabinet == null;
                 }
+                if (recording.AccountScope == null && recording.LocalOwner == null && recording.Links.Count == 1)
+                    recording.LocalOwner = recording.Links.Keys.Single();
                 Items.Add(recording);
             }
         }
@@ -223,12 +257,29 @@ internal sealed partial class Library
     public void SwitchAccount(string? owner)
     {
         account = owner;
-        foreach (var recording in Items) recording.AccountId = owner;
+        Preferences.SwitchPreferences(owner);
+        if (Preferences.SwitchDictionary(owner)) SaveSettings();
+        bool assigned = false;
+        foreach (var recording in Items)
+        {
+            // До первого входа новые локальные записи доступны на устройстве.
+            // Привязываем их до первого сетевого запроса, даже если сеть
+            // недоступна. Последующий вход под другим именем не перенесёт их.
+            if (owner != null && recording.LocalOwner == null && recording.AccountScope == null &&
+                recording.Links.Count == 0)
+            {
+                recording.LocalOwner = owner;
+                assigned = true;
+            }
+            recording.AccountId = owner;
+        }
+        if (assigned) Save();
     }
 
     public void Add(Recording item)
     {
         item.AccountId = account;
+        if (item.AccountScope == null) item.LocalOwner ??= account;
         Items.Insert(0, item);
         try { Save(); }
         catch { Items.Remove(item); throw; }
@@ -246,7 +297,7 @@ internal sealed partial class Library
         }
         var item = new Recording
         {
-            Created = DateTimeOffset.Now,
+            Created = DateTimeOffset.Now, LocalOwner = account,
             Title = Path.GetFileNameWithoutExtension(source),
             AudioName = "audio" + extension
         };
@@ -265,7 +316,11 @@ internal sealed partial class Library
     }
 
     public void Save() => Write(Index, new { items = Items, cursors });
-    public void SaveSettings() => Write(Path.Combine(Root, "settings.json"), Preferences);
+    public void SaveSettings()
+    {
+        Preferences.RememberPreferences();
+        Write(Path.Combine(Root, "settings.json"), Preferences);
+    }
 
     public string SaveText(Recording item, string content)
     {
@@ -280,20 +335,31 @@ internal sealed partial class Library
 
     public void SetRemoved(Recording item, bool removed)
     {
-        var before = (item.Removed, item.Expires);
+        var before = (item.Removed, item.Expires, item.Pending);
         if (!removed && item.Expires <= DateTimeOffset.Now)
         {
+            if (item.AwaitingTrashSync)
+                throw new InvalidOperationException("Сначала синхронизируйте корзину с кабинетом.");
             RemoveForever(item);
             throw new InvalidOperationException("Срок восстановления записи истёк.");
         }
-        // Пока запись лежала в корзине, её обновления пропускались. Сверяем
-        // затронутые кабинеты при следующем открытии, включая удаление с сервера.
-        if (!removed)
-            foreach (var owner in item.Links.Keys) cursors.Remove(owner);
+        // Из корзины также принимаем изменения через обычную ленту.
+        // Восстановление не должно вызывать полную загрузку библиотеки.
         item.Removed = removed;
-        item.Expires = removed ? DateTimeOffset.Now.AddDays(7) : null;
+        var now = DateTimeOffset.Now;
+        item.Expires = removed ? now.AddDays(7) : null;
+        // Метка появляется только при явном действии. Старую локальную
+        // корзину никогда не отправляем целиком при включении синхронизации.
+        if (item.AccountId != null && (Preferences.AutoSyncAccounts.Contains(item.AccountId) ||
+            !removed && item.Pending?.TrashChanged == true) &&
+            item.CanQueueChanges)
+            item.Pending = (item.Pending ?? new()) with
+            {
+                TrashChanged = true,
+                TrashedAt = removed ? (now - DateTimeOffset.UnixEpoch).TotalSeconds : null
+            };
         try { Save(); }
-        catch { (item.Removed, item.Expires) = before; throw; }
+        catch { (item.Removed, item.Expires, item.Pending) = before; throw; }
     }
 
     public void RemoveForever(Recording item)
@@ -301,10 +367,17 @@ internal sealed partial class Library
         // Commit a minimal tombstone first, without keeping any transcript.
         // Leave the previous object intact until the index write succeeds.
         int index = Items.IndexOf(item);
-        var stub = new Recording { Id = item.Id, Removed = true, Purged = true, AccountScope = item.AccountScope };
+        var stub = new Recording { Id = item.Id, Removed = true, Purged = true, AccountScope = item.AccountScope, LocalOwner = item.LocalOwner };
         foreach (var (key, copy) in item.Links)
             if (copy.ServerId != null || copy.JobId != null)
-                stub.Links[key] = new() { ServerId = copy.ServerId, JobId = copy.JobId };
+                stub.Links[key] = new()
+                {
+                    ServerId = copy.ServerId, JobId = copy.JobId, ServerVersion = copy.ServerVersion,
+                    // Файлы на ПК удаляем сразу. Для офлайн-корзины остаётся
+                    // только команда переноса без названия и текста.
+                    Pending = copy.Pending is { TrashChanged: true } pending
+                        ? new(TrashChanged: true, TrashedAt: pending.TrashedAt) : null
+                };
         stub.AccountId = account;
         Items[index] = stub;
         try { Save(); }
@@ -331,7 +404,7 @@ internal sealed partial class Library
             if (item.Removed)
             {
                 if (!item.Expires.HasValue) { item.Expires = now.AddDays(7); dirty = true; }
-                else if (item.Expires <= now) RemoveForever(item);
+                else if (item.Expires <= now && !item.AwaitingTrashSync) RemoveForever(item);
                 continue;
             }
             if (Preferences.Retention <= 0 || item.AccountScope != null || item.AudioName is null or "Cabinet.mp3" ||

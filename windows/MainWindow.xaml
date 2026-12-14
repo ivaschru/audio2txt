@@ -11,7 +11,9 @@
         </Grid.RowDefinitions>
         <DockPanel x:Name="TopBar" Margin="18,15,10,8">
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                <Button x:Name="AccountButton" Click="AccountClick">Войти в Audio2TXT</Button>
+                <Button x:Name="SyncButton" Click="SyncClick" Visibility="Collapsed"
+                        ToolTip="Обновить записи, словарь и настройки без передачи аудио">Синхронизировать</Button>
+                <Button x:Name="AccountButton" MaxWidth="220" Click="AccountClick">Войти в Audio2TXT</Button>
                 <Button x:Name="SettingsButton" Click="SettingsClick" ToolTip="Настройки" AutomationProperties.Name="Настройки"
                         FontFamily="Segoe MDL2 Assets" FontSize="17" Padding="9,5">&#xE713;</Button>
             </StackPanel>
@@ -68,7 +70,7 @@
                                             Visibility="Hidden" IsEnabled="False" Click="SwipeTrashClick"
                                             FontFamily="Segoe MDL2 Assets" FontSize="20" Content="&#xE74D;"
                                             Background="#AD2925" BorderBrush="#AD2925" Foreground="White"
-                                            ToolTip="Удалить с ПК" AutomationProperties.Name="Переместить в недавно удалённые на ПК"/>
+                                            ToolTip="Переместить в корзину" AutomationProperties.Name="Переместить в недавно удалённые"/>
                                 </Grid>
                             </Grid>
                         </DataTemplate>
@@ -108,6 +110,10 @@
                                     <Button x:Name="CloudButton" Click="CloudClick">В облаке</Button>
                                     <Button x:Name="QuoteButton" Visibility="Collapsed" Click="ConfirmQuoteClick">Подтвердить обработку</Button>
                                 </WrapPanel>
+                                <TextBlock x:Name="DictionaryNotice" Visibility="Collapsed"
+                                           Text="При подтверждении цены словарь отправится на сервер Audio2TXT."
+                                           TextWrapping="Wrap" Foreground="{DynamicResource Secondary}"
+                                           FontSize="{DynamicResource SmallSize}" Margin="0,6,0,0"/>
                             </StackPanel>
                         </Expander>
                         </Border>

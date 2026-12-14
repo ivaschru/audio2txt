@@ -42,6 +42,23 @@ class AudioApp : Application() {
     private val sync by lazy { Sync(library,api,UploadAudio(cacheDir,engine::extractAudio)) }
     private val vault by lazy { Vault(this) }
     private val prefs by lazy { getSharedPreferences("audio2txt",MODE_PRIVATE) }
+    private val dictionaries by lazy {
+        DictionaryStore({ key -> prefs.getString(key,null) }) { fields ->
+            val editor = prefs.edit()
+            for ((key,value) in fields) editor.putString(key,value)
+            editor.apply()
+        }
+    }
+
+    // До обновления настройки были общими для всего приложения. Берём
+    // их как стартовые значения отдельно для каждого профиля.
+    private fun profileKey(id: String?) = if (id == null) "common" else "common.$id"
+    private fun profile(id: String? = account?.id) = prefs.getString(profileKey(id),null)
+        ?.let { CommonPreferences.read(JSONObject(it)) } ?: CommonPreferences(
+            theme=prefs.getString("theme","system") ?: "system",
+            exportSpeakers=prefs.getBoolean("speakerExport",true),
+            exportTimes=prefs.getBoolean("timeExport",false))
+
     private var ready = false
     private var attaching = false
     private var inlineJob = false
@@ -98,6 +115,7 @@ class AudioApp : Application() {
                 runCatching { vault.read("account")?.let(Account::read) }.getOrNull()
             }
             account = user?.takeIf { it.expires > System.currentTimeMillis() }
+            account?.let { dictionaries.signIn(it.id) }
             ready = true
         } catch (e: Exception) {
             message(e.localizedMessage ?: "Не удалось открыть библиотеку.")
@@ -107,19 +125,25 @@ class AudioApp : Application() {
     private val retention get() = prefs.getInt("retention",7)
     private fun autoKey() = account?.let { "auto."+it.id }
     private fun autoEnabled() = autoKey()?.let { prefs.getBoolean(it,false) } == true
-    val isDark get() = when (prefs.getString("theme","system")) {
+    val isDark get() = when (profile().theme) {
         "dark" -> true
         "light" -> false
         else -> resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
     }
-    private fun dictionary() = DictationDictionary(
-        prefs.getString("dictationHints","").orEmpty(), prefs.getString("dictationSpelling","").orEmpty()
-    )
+    private fun dictionary() = dictionaries.current(account?.id)
 
     fun setting(name: String, data: JSONObject) {
         when (name) {
-            "theme","dictationHints","dictationSpelling" -> prefs.edit().putString(name,data.getString("value")).apply()
-            "speakerExport","timeExport" -> prefs.edit().putBoolean(name,data.getBoolean("value")).apply()
+            "dictationHints","dictationSpelling" -> dictionaries.edit(account?.id,name,data.getString("value"))
+            "theme","textSize","diarize","speakerExport","timeExport" -> {
+                val key = when (name) {
+                    "speakerExport" -> "exportSpeakers"
+                    "timeExport" -> "exportTimes"
+                    else -> name
+                }
+                val next = profile().json().put(key,data.get("value"))
+                prefs.edit().putString(profileKey(account?.id),next.toString()).apply()
+            }
             "retention" -> {
                 prefs.edit().putInt(name,data.getInt("value")).apply()
                 maintenance()
@@ -209,18 +233,26 @@ class AudioApp : Application() {
     fun rename(id: String, title: String) {
         active(id)
         val clean = title.trim()
-        if (clean.isNotEmpty()) change { library.change(id) { it.copy(title=clean) } }
+        val owner = account?.id
+        if (clean.isNotEmpty()) change { library.change(id) { it.copy(title=clean).mark(owner,"title") } }
     }
     fun trash(id: String) {
         active(id)
         requireIdle(id)
         if (nowPlaying == id) stopPlayer()
-        change { library.change(id) { it.copy(deleted=System.currentTimeMillis()) } }
+        val owner = account?.id.takeIf { autoEnabled() }
+        change { library.change(id) { it.copy(deleted=System.currentTimeMillis()).mark(owner,"trashedAt") } }
         if (selected == id) open(null)
     }
     fun restore(id: String) {
         row(id)
-        change { library.change(id) { it.copy(deleted=null) } }
+        val owner = account?.id.takeIf { autoEnabled() }
+        change { library.change(id) { it.copy(deleted=null).mark(owner,"trashedAt") } }
+    }
+    fun resolve(id: String, keepLocal: Boolean) {
+        row(id)
+        val owner = user().id
+        change { library.change(id) { it.resolve(owner,keepLocal) } }
     }
     fun erase(id: String) {
         row(id)
@@ -237,7 +269,7 @@ class AudioApp : Application() {
         if (capture != null) return
         stopPlayer()
         ContextCompat.startForegroundService(this,Intent(this,RecorderService::class.java)
-            .setAction("start").putExtra("dictation",dictate))
+            .setAction("start").putExtra("dictation",dictate).putExtra("localOwner",account?.id))
     }
     fun captureAction(action: String) {
         val current = capture ?: return
@@ -245,7 +277,7 @@ class AudioApp : Application() {
     }
     fun captured(id: String, dictated: Boolean) {
         update()
-        if (!dictated) return
+        if (!dictated || library.get(id)?.visible(account?.id) != true) return
         // Android may disallow a second foreground service when the
         // recording was stopped from the lock screen. Defer that case to
         // the next visible visit. The WAV itself was already committed.
@@ -258,6 +290,7 @@ class AudioApp : Application() {
         if (inlineJob || ticket != null) { message("Дождитесь окончания текущей операции и повторите импорт."); return }
         inlineJob = true
         progress(Work("Импорт файлов"))
+        val owner = account?.id
         var imported = 0
         var issue: String? = null
         try {
@@ -265,7 +298,7 @@ class AudioApp : Application() {
                 // URI grants are scoped to this import. A shared file is
                 // copied into private storage while the grant is current.
                 try {
-                    val entry = withContext(Dispatchers.IO) { importFile(source) }
+                    val entry = withContext(Dispatchers.IO) { importFile(source,owner) }
                     imported++
                     open(entry.id)
                 } catch (e: Exception) {
@@ -280,7 +313,7 @@ class AudioApp : Application() {
         }
     }
 
-    private fun importFile(source: Uri): Recording {
+    private fun importFile(source: Uri, owner: String?): Recording {
         check(source.scheme == "content") { "Выберите файл через системное меню Android." }
         val name = contentResolver.query(source,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)
             ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "Аудиозапись"
@@ -293,7 +326,7 @@ class AudioApp : Application() {
                 "video/webm","audio/webm" -> "webm"
                 else -> "m4a"
             }
-        val row = Recording(name.substringBeforeLast('.',name).ifBlank { "Аудиозапись" },file="original.$extension")
+        val row = Recording(name.substringBeforeLast('.',name).ifBlank { "Аудиозапись" },file="original.$extension",localOwner=owner)
         val dir = library.folder(row.id).apply { mkdirs() }
         val output = checkNotNull(library.audio(row))
         try {
@@ -400,14 +433,20 @@ class AudioApp : Application() {
             return
         }
         work(Work("Подготовка аудио",id,0),inference=true) { report ->
-            val dictionary = if (dictated) dictionary() else null
-            val result = engine.run(file,speakers,dictated,dictionary?.hotwords.orEmpty(),report)
-            val document = dictionary?.apply(result.document) ?: result.document
+            // Повторная расшифровка берёт текущие настройки и аудио с нуля.
+            // Уже сохранённый текст, включая ручные изменения, не служит входом словаря.
+            val owner = account?.id
+            val result = engine.run(file,speakers,dictated,dictionary(),report)
+            val document = result.document
             withContext(Dispatchers.IO) {
-                library.change(id) { it.copy(local=document,localEdited=false,duration=result.duration,saved=System.currentTimeMillis()) }
+                library.change(id) { it.copy(local=document,localEdited=false,duration=result.duration,
+                    localOwner=if (it.owner == null) owner else it.localOwner,
+                    saved=System.currentTimeMillis()).mark(owner,"document") }
             }
-            if (dictated) dictation = document.cues.joinToString(" ") { it.text }
-            open(id)
+            if (owner == account?.id) {
+                if (dictated) dictation = document.cues.joinToString(" ") { it.text }
+                open(id)
+            }
         }
     }
 
@@ -430,7 +469,14 @@ class AudioApp : Application() {
                     api.exchange(checkNotNull(pending).getString("verifier"),code).also { vault.save("account",it.json()) }
                 }
                 if (user != null) {
-                    if (account?.id != user.id) { stopPlayer(); selected = null; quote = null }
+                    if (account?.id != user.id) {
+                        stopPlayer()
+                        selected = null
+                        quote = null
+                        dictation = null
+                        pendingDictation = null
+                    }
+                    dictionaries.signIn(user.id)
                     account = user
                     foreground()
                     update()
@@ -446,6 +492,8 @@ class AudioApp : Application() {
                 withContext(Dispatchers.IO) { vault.save("account",null); vault.save("pending",null) }
                 stopPlayer()
                 account = null
+                dictation = null
+                pendingDictation = null
                 quote = null
                 selected = null
                 background()
@@ -460,15 +508,32 @@ class AudioApp : Application() {
     }
     fun synchronize(quiet: Boolean = false) {
         val user = user()
-        work(Work("Синхронизация текстов"),quiet=quiet) { report ->
+        work(Work("Синхронизация"),quiet=quiet) { report ->
+            // Один и тот же обмен для жеста, кнопки и таймера. Настройки
+            // обновляются даже на устройстве с пустой библиотекой.
+            val id = user.id
+            val sent = dictionaries.current(id)
+            val base = dictionaries.base(id)
+            val dictionaryResult = withContext(Dispatchers.IO) { api.synchronizeDictionary(user,sent,base) }
+            dictionaryResult?.let { dictionaries.accept(id,sent,it) }
+            val common = profile(id)
+            val previous = prefs.getString("commonBase.$id",null)?.let { CommonPreferences.read(JSONObject(it)) }
+            val profileResult = withContext(Dispatchers.IO) { api.synchronizePreferences(user,common,previous) }
+            profileResult?.let { saved ->
+                val fresh = profile(id).afterSync(common,saved)
+                prefs.edit().putString(profileKey(id),fresh.json().toString())
+                    .putString("commonBase.$id",saved.json().toString()).apply()
+            }
             withContext(Dispatchers.IO) { sync.synchronize(user,report) }
-            if (!quiet) message("Синхронизация завершена.")
+            if (account?.id == id) {
+                if (selected?.let { library.get(it)?.deleted } != null) open(null)
+                if (library.items.any { it.cloud(id)?.conflicts?.isNotEmpty() == true })
+                    message("Есть разные версии. Выберите нужную в записи или в корзине.")
+                else if (!quiet && (dictionaryResult == null || profileResult == null))
+                    message("Кабинет пока не поддерживает полную синхронизацию. Локальные изменения сохранены.")
+                else if (!quiet) message("Синхронизация завершена.")
+            }
         }
-    }
-    fun send(id: String) {
-        val user = user()
-        val row = active(id)
-        work(Work("Сохранение текста в кабинете",id)) { withContext(Dispatchers.IO) { sync.send(user,row) } }
     }
     fun downloadAudio(id: String) {
         val user = user()
@@ -491,7 +556,8 @@ class AudioApp : Application() {
             ?: throw IOException("Сначала проверьте стоимость.") else null
         quote = null
         work(Work("Проверка задания",id)) { report ->
-            quote = withContext(Dispatchers.IO) { sync.transcribe(user,row,speakers,permission,report) }
+            val terms = dictionaries.current(user.id)
+            quote = withContext(Dispatchers.IO) { sync.transcribe(user,row,speakers,permission,terms,report) }
             update()
         }
     }
@@ -499,7 +565,8 @@ class AudioApp : Application() {
     fun exporter(id: String, preferCloud: Boolean): TranscriptExport {
         val row = active(id)
         val doc = row.readingText(account?.id,preferCloud) ?: throw IOException("Расшифровки пока нет.")
-        return TranscriptExport(row.title,doc,prefs.getBoolean("speakerExport",true),prefs.getBoolean("timeExport",false))
+        val options = profile()
+        return TranscriptExport(row.title,doc,options.exportSpeakers,options.exportTimes)
     }
 
     suspend fun prepareAudioExport(id: String): File {
@@ -550,6 +617,7 @@ class AudioApp : Application() {
         val w = working
         val metrics = meters()
         val dictionary = dictionary()
+        val options = profile()
         return obj("ready" to ready,"rows" to JSONArray(rows.map { it.view(me?.id,false) }),
             "selected" to rows.firstOrNull { it.id==selected && it.deleted==null }?.view(me?.id,true),
             "take" to metrics.opt("take"),
@@ -560,7 +628,7 @@ class AudioApp : Application() {
             "quote" to quote?.let { obj("row" to it.row,"kopecks" to it.kopecks) },
             "account" to me?.email,"auto" to autoEnabled(),"retention" to retention,
             "giga" to models.ready(false),"models" to models.ready(true),
-            "theme" to prefs.getString("theme","system"),"dark" to isDark,
-            "speakerExport" to prefs.getBoolean("speakerExport",true),"timeExport" to prefs.getBoolean("timeExport",false))
+            "theme" to options.theme,"dark" to isDark,"textSize" to options.textSize,"diarize" to options.diarize,
+            "speakerExport" to options.exportSpeakers,"timeExport" to options.exportTimes)
     }
 }

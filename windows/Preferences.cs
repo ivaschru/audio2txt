@@ -141,6 +141,8 @@ public partial class MainWindow
         FinishAssignment();
         SettingsView.Visibility = Visibility.Collapsed;
         SettingsView.Content = null;
+        // Пользователь мог изменить словарь после получения цены.
+        RefreshDictionaryNotice();
         TopBar.Visibility = LibraryView.Visibility = Visibility.Visible;
     }
 
@@ -242,7 +244,7 @@ public partial class MainWindow
                 _ = CheckAutoSync();
             }).IsEnabled = owner != null;
             Line(owner == null ? "Войдите в Audio2TXT, чтобы включить синхронизацию." :
-                "При открытии библиотеки и каждые две минуты, пока она открыта, приложение получает и отправляет тексты текущего аккаунта. Аудио остаётся на компьютере.", true);
+                "При открытии библиотеки и каждые две минуты, пока она открыта, приложение синхронизирует тексты, названия, правки, словарь и общие настройки. Корзина общая для всех устройств. Аудио остаётся на компьютере.", true);
             int[] days = [0, 1, 7, 30, 365];
             Options("Хранить аудио после расшифровки", ["Бессрочно", "1 день", "7 дней", "30 дней", "365 дней"],
                 Array.IndexOf(days, prefs.Retention), i => { prefs.Retention = days[i]; Maintenance(); Refresh(true); });
@@ -291,10 +293,10 @@ public partial class MainWindow
                 body.Children.Add(input);
             }
             Editor("Подсказки", "Имена и термины, которые модели стоит искать в речи. По одной подсказке на строку.",
-                prefs.DictationHints, value => prefs.DictationHints = value);
+                prefs.ActiveDictionary.Hints, value => prefs.ActiveDictionary.Hints = value);
             Editor("Точное написание", "Заменяет распознанные слова и фразы. По одной замене на строку, например: пул реквест = pull request.",
-                prefs.DictationSpelling, value => prefs.DictationSpelling = value);
-            Line("Словарь применяется к диктовке на этом компьютере.", true);
+                prefs.ActiveDictionary.Spelling, value => prefs.ActiveDictionary.Spelling = value);
+            Line("Словарь действует при диктовке и расшифровке записей. При включённой автосинхронизации он обновляется вместе с текстами. При запуске облачной расшифровки словарь отправляется на сервер Audio2TXT даже без автосинхронизации.", true);
         }
         else
         {

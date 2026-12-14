@@ -19,7 +19,7 @@ final class LocalEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
     private var pending: CheckedContinuation<Transcript, Error>?
 
     static func transcribe(_ file: URL, models: ModelStore, speakers: Bool, dictation: Bool = false,
-                           hotwords: String = "",
+                           dictionary: TranscriptionDictionary = .empty,
                            progress: @escaping (String, Int) -> Void) async throws -> Transcript {
         guard let resources = Bundle.main.resourceURL?.appending(path: "PortableEngine"),
               FileManager.default.fileExists(atPath: resources.appending(path: "index.html").path) else {
@@ -38,7 +38,10 @@ final class LocalEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
         let engine = LocalEngine(speakers: speakers, dictation: dictation, progress: progress)
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
-            return try await engine.load(page, models: models.root, hotwords: hotwords)
+            // Apply exact rules once, after speaker assignment and before
+            // the document is saved, exported or synchronized.
+            let text = try await engine.load(page, models: models.root, hotwords: dictionary.hotwords)
+            return dictionary.apply(to: text, distinguishSpeakers: speakers)
         } onCancel: {
             Task { @MainActor in engine.complete(.failure(CancellationError())) }
         }
@@ -77,7 +80,7 @@ final class LocalEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
         // движок, что и в автоматической проверке. В ранних прототипах
         // оставляем явный выбор, чтобы повторять предыдущие измерения.
         if Audio2TXTUsesSharedEncoder() || ProcessInfo.processInfo.arguments.contains("--audio2txt-native-smoke") {
-            Audio2TXTInstallInference(configuration.userContentController, models, page)
+            Audio2TXTInstallInferenceForJob(configuration.userContentController, models, page, dictation, hotwords)
         }
         #endif
         let browser = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: configuration)

@@ -179,7 +179,7 @@ def setup(root, bundled_uv=None):
     (root / "ready-v2").touch()
 
 
-def recognize(root, audio, output, *, distinguish_speakers=True):
+def recognize(root, audio, output, *, distinguish_speakers=True, hotwords=""):
     if PORTABLE_BUNDLE.is_dir():
         # Keep the command-line entry point in sync with the library. The
         # executable runs the signed bundle's WebKit workers without any UI.
@@ -190,13 +190,13 @@ def recognize(root, audio, output, *, distinguish_speakers=True):
         result = subprocess.run(command, stdout=subprocess.PIPE, check=True)
         document = json.loads(result.stdout)
     else:
-        document = native_transcript(root, audio, distinguish_speakers=distinguish_speakers)
+        document = native_transcript(root, audio, distinguish_speakers=distinguish_speakers, hotwords=hotwords)
     if not document["cues"]:
         raise RuntimeError("В записи не обнаружена речь.")
     output.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
 
 
-def native_transcript(root, audio, *, distinguish_speakers):
+def native_transcript(root, audio, *, distinguish_speakers, hotwords=""):
     import imageio_ffmpeg
 
     # Python runs in isolated mode. The shared engine modules live beside
@@ -222,7 +222,7 @@ def native_transcript(root, audio, *, distinguish_speakers):
         # The ASR pass sees the same blocks with or without speaker labels.
         # Nemotron adds labels to timed words afterwards; its edges must
         # never create new recognition excerpts out of quiet audio.
-        segments = recognize_blocks(wav_path, root)
+        segments = recognize_blocks(wav_path, root, hotwords=hotwords)
         turns = []
         if distinguish_speakers and segments:
             turns = speaker_turns(wav_path, root / "nemo/lib/libnemo_speech_asr_c.dylib", root / DIAR_FILE)
@@ -237,9 +237,15 @@ if __name__ == "__main__":
             setup(Path(folder), *arguments)
         elif mode == "recognize":
             audio, output, *flags = arguments
+            # Only the development bundle invokes this worker for file ASR.
+            # The signed portable bundle passes hints directly to Sherpa.
+            hotwords = ""
+            if not PORTABLE_BUNDLE.is_dir() and flags[-2:-1] == ["--hotwords-file"]:
+                hotwords = flags[-1]
+                flags = flags[:-2]
             if flags not in ([], ["--no-speakers"]):
                 raise ValueError("Invalid local recognition option.")
-            recognize(Path(folder), Path(audio), Path(output), distinguish_speakers=not flags)
+            recognize(Path(folder), Path(audio), Path(output), distinguish_speakers=not flags, hotwords=hotwords)
         else:
             raise ValueError(mode)
     except Exception as error:

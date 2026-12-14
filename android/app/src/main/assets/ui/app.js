@@ -175,16 +175,20 @@ function finishSwipe(cancelled) {
     }
     swipe = null;
 }
+function trashLabel(row) {
+    return state.auto && (row.cloud || row.hasLocal) ? "Переместить в общую корзину" : "Удалить с Android";
+}
 function rowButton(row) {
     const item = el("button","item");
     const meta = [clock(row.duration),displayDate.format(new Date(row.created))];
     if (row.job) meta.push("В облаке");
+    if (row.conflicts?.length) meta.push("Разные версии");
     item.append(el("span","item-icon",icon(row.text?"check":"wave")),
         el("span","item-text",el("b",null,row.title),el("small","muted numeric",meta.join(" · "))),
         el("span","tail",row.cloud ? icon("cloud") : null,icon("right")));
-    const trash = btn("Удалить с Android","swipe-trash",()=>{
+    const trash = btn(trashLabel(row),"swipe-trash",()=>{
         closeRow();
-        // Тот же обратимый перенос в локальную корзину, что в меню записи.
+        // Тот же обратимый перенос, что в меню записи.
         native("trash",{id:row.id});
     },"trash",true);
     trash.disabled = true;
@@ -257,7 +261,7 @@ main.addEventListener("touchstart",event=>{
     if (row) swipe = {row, x:touch.clientX, y:touch.clientY, width:row.querySelector(".swipe-trash").offsetWidth};
     if (!canPull() || event.target.closest("input")) return;
     const arrow = icon("refresh");
-    const label = el("span",null,"Отпустите, чтобы синхронизировать тексты с личным кабинетом");
+    const label = el("span",null,"Отпустите, чтобы синхронизировать");
     const content = el("div","refresh-content",arrow,label);
     const hint = el("div","refresh-hint",content);
     pull = {x:touch.clientX,y:touch.clientY,hint,content,arrow,label,ready:false};
@@ -291,7 +295,7 @@ main.addEventListener("touchend",()=>{
     // же узел служит признаком уже отправленного свайпа до окончания работы.
     syncIndicator = el("div","refresh-progress",icon("refresh"));
     syncIndicator.setAttribute("role","progressbar");
-    syncIndicator.setAttribute("aria-label","Синхронизация текстов");
+    syncIndicator.setAttribute("aria-label","Синхронизация");
     main.prepend(syncIndicator);
     native("sync");
 });
@@ -462,12 +466,22 @@ function progressCard(work) {
     return el("div","panel",el("small","muted",text),p,
         work.cancel ? call("cancelWork",{},"Остановить","quiet small-row") : null);
 }
+function conflictPanel(row) {
+    if (!row.conflicts?.length) return null;
+    const descriptions = {title:"название",document:"расшифровка",trashedAt:"перенос в корзину"};
+    const items = row.conflicts.map(key=>descriptions[key]).join(", ");
+    return el("div","panel",el("h3",null,"Разные версии"),
+        el("p",null,"Изменены на нескольких устройствах — "+items+"."),
+        row.conflicts.includes("title") ? el("p",null,"В кабинете «"+row.remoteTitle+"»") : null,
+        call("resolve",{id:row.id,keepLocal:true},"Оставить с Android"),
+        call("resolve",{id:row.id,keepLocal:false},"Взять из кабинета"));
+}
 function detail(row) {
     return el("section","stack",el("h1","detail-title",row.title),
         el("small","muted numeric",displayDate.format(new Date(row.created))+" · "+clock(row.duration)),
         row.audio ? player(row) : row.cloudAudio ? call("downloadAudio",{id:row.id},"Скачать аудио","secondary","download") : null,
         state.work && state.work.row === row.id ? progressCard(state.work) : null,
-        actionPanel(row),documentPanel(row));
+        conflictPanel(row),actionPanel(row),documentPanel(row));
 }
 function repaint() {
     clearPull();
@@ -533,14 +547,18 @@ function drawSheet(force = false) {
                 group(state.account ? [
                     el("p","check",state.account),
                     link("Открыть кабинет",()=>native("cabinet"),"cloud"),
-                    link("Синхронизировать тексты",()=>native("sync"),"check"),
-                    el("small","muted","Потяните список записей вниз, чтобы синхронизировать тексты с личным кабинетом."),
-                    check("Автосинхронизация текстов",state.auto,value=>setting("auto",value)),
+                    link("Синхронизировать",()=>native("sync"),"refresh"),
+                    el("small","muted","Потяните список записей вниз, чтобы синхронизировать данные с личным кабинетом."),
+                    check("Автосинхронизация",state.auto,value=>setting("auto",value)),
+                    el("small","muted","Синхронизируются тексты, названия, правки, словарь и общие настройки. Аудио остаётся на устройстве. При включённой автосинхронизации корзина общая."),
                     link("Выйти",()=>native("logout"),null,true)
                 ] : [link("Войти в Audio2TXT",()=>native("login"),"cloud")]),
                 group(link("Словарь",()=>show("dictionary"),"text")),
                 group(selectSetting("Оформление",[["system","Системное"],["light","Светлое"],["dark","Тёмное"]],state.theme,
                     value=>setting("theme",value)),
+                selectSetting("Размер текста",[["small","Маленький"],["standard","Обычный"],["large","Крупный"]],
+                    state.textSize || "standard",value=>setting("textSize",value)),
+                check("Разделять по говорящим",state.diarize ?? true,value=>setting("diarize",value)),
                 selectSetting("Хранить аудио",[[1,"1 день"],[7,"7 дней"],[30,"30 дней"],[365,"365 дней"],[0,"Всегда"]],
                     state.retention,value=>setting("retention",Number(value)))),
                 el("small","muted","Срок отсчитывается после сохранения расшифровки.")
@@ -558,10 +576,10 @@ function drawSheet(force = false) {
                 return [el("h3",null,label),el("small",null,instructions),input];
             };
             content=[editor("dictationHints","Подсказки",
-                "Имена и термины, которые модели стоит искать в речи. По одной подсказке на строку."),
+                "Помогают модели распознать имена и термины. Пишите по одному на строку. Для нужного написания добавьте замену ниже."),
                 editor("dictationSpelling","Точное написание",
-                "Заменяет распознанные слова и фразы. По одной замене на строку, например: пул реквест = pull request."),
-                el("small",null,"Словарь применяется к диктовке на этом телефоне."),
+                "Заменяет целые слова и фразы без учёта регистра. Пишите по одной замене на строку, например «фипо = Fippo»."),
+                el("small",null,"Словарь работает при диктовке и расшифровке записей. При запуске облачной расшифровки он передаётся на сервер Audio2TXT."),
                 btn("К настройкам","quiet",()=>show("settings"),"left")];
             break;
         }
@@ -578,10 +596,13 @@ function drawSheet(force = false) {
             if (row.cloud) {
                 actions.push(link("Открыть в кабинете",cmd("editor"),"cloud"));
                 if (row.cloudAudio && !row.audio) actions.push(link("Скачать аудио",cmd("downloadAudio"),"download"));
-                actions.push(link("Удалить из кабинета…",()=>show("delete",{row,both:false}),"trash",true));
-                actions.push(link("Удалить с Android и из кабинета…",()=>show("delete",{row,both:true}),"trash",true));
-            } else if (row.hasLocal && state.account) actions.push(link("Отправить текст в кабинет",cmd("pushText"),"cloud"));
-            actions.push(link("Удалить с Android",cmd("trash"),"trash",true));
+                if (!state.auto) {
+                    actions.push(link("Удалить из кабинета…",()=>show("delete",{row,both:false}),"trash",true));
+                    actions.push(link("Удалить с Android и из кабинета…",()=>show("delete",{row,both:true}),"trash",true));
+                }
+            }
+            if (state.account) actions.push(link("Синхронизировать",cmd("sync"),"refresh"));
+            actions.push(link(trashLabel(row),cmd("trash"),"trash",true));
             content=[group(...actions)];
             break;
         }
@@ -602,8 +623,9 @@ function drawSheet(force = false) {
             title="Недавно удалённые";
             content=state.rows.filter(r=>r.deleted).map(row=>el("div","panel",el("h3",null,row.title),
                 el("small","muted",displayDate.format(new Date(row.deleted))),
+                conflictPanel(row),
                 el("div","row",call("restore",{id:row.id},"Восстановить"),
-                    btn("Удалить","quiet danger",()=>show("erase",{row})))));
+                    row.sharedTrash ? null : btn("Удалить","quiet danger",()=>show("erase",{row})))));
             if (!content.length) content=[el("p","muted","Корзина пуста")];
             else content.push(el("small","muted","Записи хранятся здесь 7 дней."));
             break;
@@ -629,7 +651,11 @@ function drawSheet(force = false) {
             const confirm = btn("Расшифровать","primary",()=>{
                 sheet=null; dialog.close(); native("pay",{id:price.row,speakers});
             });
-            content=[el("p",null,"Стоимость "+money.format(price.kopecks/100)+"."),confirm];
+            content=[el("p",null,"Стоимость "+money.format(price.kopecks/100)+".")];
+            if (state.dictationHints?.trim() || state.dictationSpelling?.trim()) {
+                content.push(el("small",null,"При запуске расшифровки Audio2TXT отправит ваш словарь на сервер."));
+            }
+            content.push(confirm);
             break;
         }
         case "dictation":
@@ -679,13 +705,22 @@ function drawAlert() {
 window.updateNative = value => {
     const previous = state;
     state=value;
+    document.documentElement.dataset.textSize = value.textSize || "standard";
     document.documentElement.classList.toggle("dark",!!value.dark);
     // Session and library transitions drive structural updates. A metering
     // tick must never steal focus from a search field or drag handle.
     const slim = JSON.stringify({...value,player:undefined,take:value.take && {paused:value.take.paused,dictation:value.take.dictation}});
     if (slim!==last) {
         last=slim;
-        if(previous.selected?.id!==state.selected?.id) { main.scrollTop=0; alternative=false; redo=false; transcriptQuery=""; }
+        if (previous.selected?.id !== state.selected?.id) {
+            main.scrollTop=0; redo=false; transcriptQuery="";
+            speakers = state.diarize ?? true;
+            alternative = !!state.selected?.preferCloud;
+        } else {
+            if (previous.diarize !== state.diarize) speakers = state.diarize ?? true;
+            if (previous.selected?.preferCloud !== state.selected?.preferCloud)
+                alternative = !!state.selected?.preferCloud;
+        }
         repaint();
         if (state.quote && !previous.quote) show("price");
         else if (state.dictation && !previous.dictation) show("dictation");

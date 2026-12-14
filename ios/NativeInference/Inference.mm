@@ -7,7 +7,7 @@
 #endif
 #import "Inference.h"
 #include "DictationVAD.hpp"
-#include <sherpa-onnx/c-api/c-api.h>
+#include "../../macos/NativeInference/SpeechHints.hpp"
 #include <onnxruntime_cxx_api.h>
 #include <string>
 #include <memory>
@@ -47,7 +47,7 @@ struct LocalGraph {
 #endif
 
 // Sherpa owns the transducer weights. A fresh stream per block preserves
-// the same greedy decoder boundary as the WebAssembly implementation.
+// the same decoder boundary as the WebAssembly implementation.
 struct Speech {
     const SherpaOnnxOfflineRecognizer *model = nullptr;
     ~Speech() { if (model) SherpaOnnxDestroyOfflineRecognizer(model); }
@@ -81,31 +81,7 @@ struct Speech {
             c.model_config.model_type = "nemo_transducer";
             c.model_config.num_threads = 3;
             c.model_config.provider = "cpu";
-            c.decoding_method = "greedy_search";
-            // The speech queue owns this file through model construction,
-            // even if Swift has cancelled the WebView job in the meantime.
-            struct HintFile {
-                NSURL *url = nil;
-                ~HintFile() { if (url) [NSFileManager.defaultManager removeItemAtURL:url error:nullptr]; }
-            } hints;
-            std::string vocabulary, hintPath;
-            if (hotwords.length) {
-                NSURL *file = [NSBundle.mainBundle URLForResource:@"bpe" withExtension:@"vocab" subdirectory:@"PortableEngine"];
-                if (!file) throw std::runtime_error("В сборке отсутствует словарь модели GigaAM.");
-                vocabulary = file.fileSystemRepresentation;
-                hints.url = [NSFileManager.defaultManager.temporaryDirectory
-                    URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
-                if (![[hotwords stringByAppendingString:@"\n"] writeToURL:hints.url atomically:YES
-                                                             encoding:NSUTF8StringEncoding error:nullptr])
-                    throw std::runtime_error("Не удалось подготовить подсказки для диктовки.");
-                hintPath = hints.url.fileSystemRepresentation;
-                c.model_config.modeling_unit = "bpe";
-                c.model_config.bpe_vocab = vocabulary.c_str();
-                c.hotwords_file = hintPath.c_str();
-                c.hotwords_score = 1.5;
-                c.decoding_method = "modified_beam_search";
-            }
-            model = SherpaOnnxCreateOfflineRecognizer(&c);
+            model = audio2txt::createRecognizer(c, hotwords, @"PortableEngine");
             if (!model) throw std::runtime_error("Ошибка загрузки GigaAM.");
         }
         auto stream = SherpaOnnxCreateOfflineStream(model);
@@ -276,7 +252,7 @@ void Audio2TXTInstallInferenceForJob(WKUserContentController *controller, NSURL 
     engine->_root = models;
     engine->_page = page;
     engine->_dictation = dictation;
-    engine->_hotwords = dictation ? hotwords : @"";
+    engine->_hotwords = hotwords;
     auto attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
     engine->_speechQueue = dispatch_queue_create("ru.audio2txt.gigaam", attr);
     engine->_modelQueue = dispatch_queue_create("ru.audio2txt.speakers", attr);

@@ -7,6 +7,7 @@ struct Audio2TXTApp: App {
     @State private var library: Library
     @State private var recordingLink: UUID?
     @AppStorage("appearance") private var appearance = "system"
+    @AppStorage("audioTextScale") private var textScale = "standard"
 
     init() {
         let library = Library()
@@ -19,6 +20,14 @@ struct Audio2TXTApp: App {
         WindowGroup {
             Home(library: library, recordingLink: $recordingLink)
                 .environment(\.locale, Locale(identifier: "ru"))
+                .transformEnvironment(\.dynamicTypeSize) { size in
+                    // Preserve accessibility sizes when a small text setting
+                    // arrives from a device with different screen dimensions.
+                    if !size.isAccessibilitySize {
+                        if textScale == "small" { size = .medium }
+                        if textScale == "large" { size = .xLarge }
+                    }
+                }
                 .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
                 .onOpenURL { url in
                     Task {
@@ -134,7 +143,7 @@ struct Home: View {
                         Text("Мои записи").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
                             .accessibilityActions {
                                 if let account = library.account {
-                                    Button("Синхронизировать тексты") {
+                                    Button("Синхронизировать") {
                                         Task { await library.sync(for: account.accountId) }
                                     }
                                 }
@@ -239,7 +248,7 @@ struct Home: View {
             Button("Отмена", role: .cancel) { library.confirmation = nil }
         } message: {
             if let quote = library.confirmation {
-                Text("Стоимость \(Double(quote.price) / 100, format: .currency(code: "RUB")).")
+                Text("Стоимость \(Double(quote.price) / 100, format: .currency(code: "RUB")).\(quote.dictionary.cloudNotice)")
             }
         }
         .sheet(isPresented: Binding(get: { library.dictation != nil }, set: { if !$0 { library.dictation = nil } })) {
@@ -350,8 +359,7 @@ struct Home: View {
     }
 
     private func removeButton(_ item: Recording) -> some View {
-        // Перемещение в локальную корзину не удаляет копию из кабинета.
-        Button("Удалить с iPhone", systemImage: "trash", role: .destructive) {
+        Button(library.usesSharedTrash(item) ? "В общую корзину" : "Удалить с iPhone", systemImage: "trash", role: .destructive) {
             library.removeFromPhone(item)
         }
     }
@@ -511,8 +519,8 @@ private struct RecordingDetail: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage("distinguishSpeakers") private var speakers = true
     @State private var preferCabinet = false
-    @State private var includeTimes = false
-    @State private var includeSpeakers = true
+    @AppStorage("exportTimes") private var includeTimes = false
+    @AppStorage("exportSpeakers") private var includeSpeakers = true
     @State private var search = ""
     @State private var removal: String?
     @State private var showExport = false
@@ -567,15 +575,17 @@ private struct RecordingDetail: View {
                         if copy.audio && item.audioFile == nil {
                             Button("Скачать аудио", systemImage: "arrow.down.circle") { Task { await library.downloadAudio(item) } }
                         }
-                        Button("Удалить из кабинета…", systemImage: "icloud.slash", role: .destructive) { removal = "cabinet" }
-                        Button("Удалить с iPhone и из кабинета…", systemImage: "trash", role: .destructive) { removal = "both" }
+                        if !library.automaticSyncEnabled {
+                            Button("Удалить из кабинета…", systemImage: "icloud.slash", role: .destructive) { removal = "cabinet" }
+                            Button("Удалить с iPhone и из кабинета…", systemImage: "trash", role: .destructive) { removal = "both" }
+                        }
                     }
-                    if let id = library.account?.accountId, item.localText != nil {
+                    if let id = library.account?.accountId, item.localText != nil, library.cabinetCopy(item) == nil {
                         Button("Отправить текст в кабинет", systemImage: "icloud.and.arrow.up") {
                             Task { await library.sendText(item, for: id) }
                         }
                     }
-                    Button("Удалить с iPhone", systemImage: "trash", role: .destructive) {
+                    Button(library.usesSharedTrash(item) ? "В общую корзину" : "Удалить с iPhone", systemImage: "trash", role: .destructive) {
                         // Pop only after the index has committed the move to Trash.
                         if library.removeFromPhone(item) { dismiss() }
                     }
@@ -595,6 +605,12 @@ private struct RecordingDetail: View {
         } message: {
             Text(removal == "both" ? "Из кабинета запись удалится. На iPhone она попадёт в «Недавно удалённые»." : "Расшифровка и аудио будут удалены из кабинета.")
         }
+        .onChange(of: library.cachedCopy(item)?.version, initial: true) {
+            if library.automaticSyncEnabled, let owner = library.account?.accountId {
+                preferCabinet = item.pendingEdits?[owner]?.document == nil
+            }
+        }
+        .onChange(of: item.localText) { preferCabinet = false }
         .sheet(isPresented: $showExport) {
             if let transcript = library.text(for: item, preferCabinet: preferCabinet) {
                 ExportSheet(exporter: TranscriptExport(transcript, title: item.title,
@@ -695,7 +711,7 @@ private struct RecordingDetail: View {
                 HStack(spacing: 9) { localButton; cloudButton }
                 VStack(spacing: 9) { localButton; cloudButton }
             }
-            Text("В облако отправится только звук. Стоимость покажем до запуска.")
+            Text("Для расчёта стоимости отправим только звук.")
                 .font(.footnote).foregroundStyle(Palette.secondary)
         }.padding(15)
             .background(Palette.card, in: RoundedRectangle(cornerRadius: 18))
@@ -829,12 +845,13 @@ private struct Settings: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @AppStorage("appearance") private var appearance = "system"
+    @AppStorage("audioTextScale") private var textScale = "standard"
     @AppStorage("retentionDays") private var retentionDays = AudioRetention.defaultDays
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    NavigationLink("Словарь") { DictionarySettings() }
+                    NavigationLink("Словарь") { DictionarySettings(dictionary: library.dictionary) }
                 }
                 Section("Распознавание на iPhone") {
                     if let state = library.modelActivity { HStack { ProgressView(); Text(state) } }
@@ -848,16 +865,16 @@ private struct Settings: View {
                     if let account = library.account {
                         Text(account.email)
                         Button("Открыть кабинет") { openURL(library.cabinetURL()) }
-                        Button("Синхронизировать тексты") {
+                        Button("Синхронизировать") {
                             Task { await library.sync(for: account.accountId) }
                         }.disabled(library.syncState != nil)
-                        Text("Потяните список записей вниз, чтобы синхронизировать тексты с личным кабинетом.")
+                        Text("Потяните список записей вниз, чтобы синхронизировать данные с личным кабинетом.")
                             .font(.footnote).foregroundStyle(Palette.secondary)
-                        Toggle("Автосинхронизация текстов", isOn: Binding(
+                        Toggle("Автосинхронизация", isOn: Binding(
                             get: { library.automaticSyncEnabled },
                             set: { library.setAutomaticSync($0, for: account.accountId) }
                         ))
-                        Text("Тексты синхронизируются при открытии и возвращении в приложение, затем каждые две минуты, пока оно активно. Аудио остаётся на iPhone.")
+                        Text("При открытии и каждые две минуты, пока приложение активно, синхронизируются тексты, названия, правки, словарь и общие настройки. Корзина общая для всех устройств. Аудио остаётся на iPhone.")
                             .font(.footnote).foregroundStyle(Palette.secondary)
                         Button("Выйти") { Task { await library.signOut() } }
                         Button("Удалить аккаунт", role: .destructive) {
@@ -874,8 +891,8 @@ private struct Settings: View {
                                 Text("По умолчанию аудио хранится семь дней после расшифровки. Срок можно изменить в настройках. Запись из «Недавно удалённых» можно восстановить в течение семи дней.")
                             }
                             Section("В облаке") {
-                                Text("При облачной расшифровке Audio2TXT сначала отправляет только звук на audio2txt.ru для расчёта стоимости. Обработка начинается после подтверждения цены. Отмена запуска не отзывает уже отправленный звук.")
-                                Text("Синхронизация передаёт названия, текст, метки говорящих и таймкоды. Её можно отключить в настройках. Для удаления из кабинета выберите удаление облачной копии в меню записи.")
+                                Text("При облачной расшифровке Audio2TXT сначала отправляет только звук на audio2txt.ru для расчёта стоимости. После подтверждения цены отправляется ваш словарь и начинается обработка. Отмена запуска не отзывает уже отправленный звук.")
+                                Text("Синхронизация передаёт названия, тексты с правками, метки говорящих, таймкоды, словарь и общие настройки. При включённой автосинхронизации удаление и восстановление действуют на всех устройствах.")
                             }
                             Section {
                                 Link("Обработка данных на audio2txt.ru", destination: URL(string: "https://audio2txt.ru/audio/conditions#service-privacy")!)
@@ -884,6 +901,11 @@ private struct Settings: View {
                     }
                     Picker("Тема", selection: $appearance) {
                         Text("Системная").tag("system"); Text("Светлая").tag("light"); Text("Тёмная").tag("dark")
+                    }
+                    Picker("Размер текста", selection: $textScale) {
+                        Text("Мелкий").tag("small")
+                        Text("Стандартный").tag("standard")
+                        Text("Крупный").tag("large")
                     }
                     Picker("Хранить аудио после расшифровки", selection: $retentionDays) {
                         Text("1 день").tag(1)
@@ -904,27 +926,26 @@ private struct Settings: View {
 }
 
 private struct DictionarySettings: View {
-    @AppStorage(DictationDictionary.hintsKey) private var hints = ""
-    @AppStorage(DictationDictionary.spellingKey) private var spelling = ""
+    @Bindable var dictionary: DictionarySync
 
     var body: some View {
         Form {
             Section {
-                editor("Подсказки", text: $hints)
+                editor("Подсказки", text: $dictionary.hints)
             } header: {
                 Text("Подсказки")
             } footer: {
-                Text("Имена и термины, которые модели стоит искать в речи. По одной подсказке на строку.")
+                Text("Помогают распознать имена и термины, но не гарантируют написание. По одной подсказке на строку.")
             }
             Section {
-                editor("Точное написание", text: $spelling)
+                editor("Точное написание", text: $dictionary.spelling)
             } header: {
                 Text("Точное написание")
             } footer: {
-                Text("Заменяет распознанные слова и фразы. По одной замене на строку, например: пул реквест = pull request.")
+                Text("По одной замене на строку. Например, ФИПО = Fippo заменит распознанное «ФИПО» на «Fippo».")
             }
             Section {
-                Text("Словарь применяется к диктовке на этом iPhone.")
+                Text("Словарь работает при диктовке и расшифровке записей. При синхронизации и запуске облачной расшифровки отправим его на audio2txt.ru.")
                     .font(.footnote).foregroundStyle(Palette.secondary)
             }
         }
@@ -1075,7 +1096,7 @@ private struct LibraryScroll<Heading: View, Content: View>: View {
                             .offset(y: (reveal - 1) * indicatorHeight / 2)
                             .opacity(reveal)
                             .accessibilityHidden(true)
-                        Text("Отпустите, чтобы синхронизировать тексты с личным кабинетом")
+                        Text("Отпустите, чтобы синхронизировать данные с личным кабинетом")
                             .font(.footnote)
                             .foregroundStyle(Palette.secondary)
                             .multilineTextAlignment(.center)

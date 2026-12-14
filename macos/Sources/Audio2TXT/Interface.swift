@@ -128,12 +128,12 @@ struct MainWindowView: View {
                presenting: model.quote) { quote in
             Button("Запустить") {
                 if let item = model.items.first(where: { $0.id == quote.id }) {
-                    Task { await model.cloudTranscribe(item, submit: true) }
+                    Task { await model.cloudTranscribe(item, confirmed: quote) }
                 }
             }
             Button("Позже", role: .cancel) {}
         } message: { quote in
-            Text(quote.title + "\nСтоимость по тарифу Audio2TXT — " + (Double(quote.price) / 100).formatted(.currency(code: "RUB")))
+            Text(quote.title + "\nСтоимость по тарифу Audio2TXT — " + (Double(quote.price) / 100).formatted(.currency(code: "RUB")) + quote.dictionary.cloudNotice)
         }
     }
 }
@@ -195,11 +195,18 @@ struct LibraryView: View {
         .foregroundStyle(ink)
         .tint(accent)
         .frame(minWidth: 820, minHeight: 540)
-        .onChange(of: model.selected) { _, selected in
+        .onChange(of: model.selected, initial: true) { _, selected in
             // A sidebar context menu can rename a different row. Its draft
             // belongs to the new selection and must survive the transition.
             if let edited, edited.id != selected { cancelRename() }
-            tab = model.activeItem?.localText == nil ? .cabinet : .local
+            tab = model.activeItem?.localText == nil || model.automaticSyncEnabled ? .cabinet : .local
+        }
+        .onChange(of: model.activeItem.flatMap { model.remote($0)?.version }) {
+            if model.automaticSyncEnabled { tab = .cabinet }
+        }
+        .onChange(of: model.activeItem?.localText, initial: true) {
+            guard let owner = model.account?.accountId else { return }
+            if model.activeItem?.pendingEdits?[owner]?.document != nil { tab = .local }
         }
         .alert(removal?.title ?? "Удалить запись?", isPresented: Binding(get: { removal != nil },
                set: { if !$0 { removal = nil } }), presenting: removal) { pending in
@@ -243,7 +250,7 @@ struct LibraryView: View {
                     HStack(spacing: 13) {
                         Brand()
                         Spacer(minLength: 0)
-                        syncButtons
+                        syncButton
                         accountMenu(account)
                         settingsButton
                     }
@@ -256,7 +263,7 @@ struct LibraryView: View {
                             accountMenu(account)
                             settingsButton
                         }
-                        HStack(spacing: 13) { syncButtons }
+                        HStack(spacing: 13) { syncButton }
                     }
                 }
             } else {
@@ -281,18 +288,14 @@ struct LibraryView: View {
             .onboardingTarget(.settings)
     }
 
-    @ViewBuilder private var syncButtons: some View {
-        Button("Загрузить из кабинета", systemImage: "arrow.down.to.line") { Task { await model.pull() } }
-            .buttonStyle(ActionButtonStyle(.secondary))
-            .fixedSize(horizontal: true, vertical: false)
-            .disabled(model.syncBusy)
-        Button("Загрузить в облако (\(model.pending.count))", systemImage: "arrow.trianglehead.clockwise") {
-            Task { await model.sendAllTexts() }
+    private var syncButton: some View {
+        Button("Синхронизировать", systemImage: "arrow.trianglehead.clockwise") {
+            Task { await model.synchronize() }
         }
         .buttonStyle(ActionButtonStyle(.secondary))
         .fixedSize(horizontal: true, vertical: false)
-        .disabled(model.pending.isEmpty || model.syncBusy)
-        .help("Отправить готовые локальные расшифровки в кабинет. Передаётся только текст с таймкодами и метками говорящих.")
+        .disabled(model.syncBusy)
+        .help("Синхронизировать тексты, названия, правки, словарь, настройки и корзину. Аудио останется на Mac.")
     }
 
     private func accountMenu(_ account: CloudAccount) -> some View {
@@ -472,9 +475,7 @@ struct LibraryView: View {
     }
 
     private func removeFromMacButton(_ item: Item) -> some View {
-        // Действие то же, что в меню. Доступно восстановление на Mac,
-        // удаление из кабинета остаётся отдельной командой.
-        Button("Удалить с Mac", systemImage: "trash", role: .destructive) { model.removeFromMac(item.id) }
+        Button(model.usesSharedTrash(item) ? "В общую корзину" : "Удалить с Mac", systemImage: "trash", role: .destructive) { model.removeFromMac(item.id) }
             .disabled(!model.canRemoveFromMac(item))
     }
 
@@ -485,7 +486,7 @@ struct LibraryView: View {
         }
         Divider()
         removeFromMacButton(item)
-        if let target = model.cabinetRemoval(for: item) {
+        if !model.automaticSyncEnabled, let target = model.cabinetRemoval(for: item) {
             Button("Удалить из кабинета…", role: .destructive) {
                 removal = PendingRemoval(item: item, target: target, includeMac: false)
             }.disabled(!model.canRemoveFromCabinet(item))
@@ -1090,7 +1091,7 @@ struct SettingsView: View {
                     .toggleStyle(.switch).disabled(model.account == nil)
                 Text(model.account == nil
                      ? "Войдите в Audio2TXT, чтобы включить синхронизацию."
-                     : "При открытии библиотеки и затем каждые две минуты, пока она активна, приложение синхронизирует расшифровки текущего аккаунта. Аудио остаётся на Mac.")
+                     : "При открытии библиотеки и затем каждые две минуты, пока она активна, синхронизируются тексты, названия, правки, словарь и общие настройки. Корзина общая для всех устройств. Аудио остаётся на Mac.")
                     .audioFont(.caption).foregroundStyle(secondary)
             }
             Divider()
@@ -1123,26 +1124,27 @@ struct SettingsView: View {
     }
 
     private var dictionarySettings: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        @Bindable var dictionary = model.dictionary
+        return VStack(alignment: .leading, spacing: 16) {
             dictionaryEditor("Подсказки",
-                             "Имена и термины, которые модели стоит искать в речи. По одной подсказке на строку.",
-                             value: $dictation.preferences.dictionaryHints)
+                             "Помогают распознать имена и термины, но не гарантируют написание. По одной подсказке на строку.",
+                             value: $dictionary.hints)
             Divider()
             dictionaryEditor("Точное написание",
-                             "Заменяет распознанные слова и фразы. По одной замене на строку, например: пул реквест = pull request.",
-                             value: $dictation.preferences.dictionarySpelling)
-            Text("Словарь применяется к диктовке на этом Mac.")
+                             "По одной замене на строку. Например, ФИПО = Fippo заменит распознанное «ФИПО» на «Fippo».",
+                             value: $dictionary.spelling)
+            Text("Словарь работает при диктовке и расшифровке записей. При синхронизации и запуске облачной расшифровки отправим его на audio2txt.ru.")
                 .audioFont(.caption).foregroundStyle(secondary)
         }
         .padding(22)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func dictionaryEditor(_ title: String, _ instructions: String, value: Binding<String?>) -> some View {
+    private func dictionaryEditor(_ title: String, _ instructions: String, value: Binding<String>) -> some View {
         VStack(alignment: .leading, spacing: 7) {
             Text(title).audioFont(.section, weight: .semibold).accessibilityAddTraits(.isHeader)
             Text(instructions).audioFont(.caption).foregroundStyle(secondary)
-            TextEditor(text: Binding(get: { value.wrappedValue ?? "" }, set: { value.wrappedValue = $0 }))
+            TextEditor(text: value)
                 .autocorrectionDisabled()
                 .accessibilityLabel(title)
                 .frame(minHeight: 105)

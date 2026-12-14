@@ -152,18 +152,6 @@ final class Cloud {
         return safe
     }
 
-    func saveText(id: UUID, title: String, duration: Int, recordedAt: Double?, document: Transcript,
-                  account: CloudAccount) async throws -> CloudEntry {
-        struct Payload: Encodable {
-            let title: String
-            let duration: Int
-            let recordedAt: Double?
-            let document: Transcript
-        }
-        let data = try JSONEncoder().encode(Payload(title: title, duration: duration,
-                                                    recordedAt: recordedAt, document: document))
-        return try await send("/api/v1/macos/library/\(id.uuidString.lowercased())", method: "PUT", data: data, account: account)
-    }
 
     // У старой записи мог измениться текст в веб-редакторе. Дополняем
     // только дату по идентификатору задания, без повторного PUT текста.
@@ -176,9 +164,10 @@ final class Cloud {
         try await send("/api/v1/jobs/\(id)", account: account)
     }
 
-    func start(_ id: String, account: CloudAccount) async throws {
+    func start(_ id: String, account: CloudAccount, dictionary: TranscriptionDictionary) async throws {
         struct Result: Decodable { let ok: Bool }
-        let _: Result = try await send("/api/v1/macos/jobs/\(id)/start", method: "POST", account: account)
+        let _: Result = try await send("/api/v1/macos/jobs/\(id)/start", method: "POST",
+                                       data: dictionary.cloudStartBody(), account: account)
     }
 
     func upload(_ file: URL, title: String, recordedAt: Double?, distinguishSpeakers: Bool,
@@ -244,7 +233,7 @@ final class Cloud {
 
     private func url(_ path: String) -> URL { URL(string: path, relativeTo: origin)!.absoluteURL }
 
-    private func send<T: Decodable>(_ path: String, method: String = "GET", data: Data? = nil,
+    func send<T: Decodable>(_ path: String, method: String = "GET", data: Data? = nil,
                                     account: CloudAccount? = nil) async throws -> T {
         var request = makeRequest(path, method: method, account: account)
         if let data {
