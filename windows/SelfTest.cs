@@ -137,8 +137,49 @@ internal static class SelfTest
         var body = payload.GetProperty("dictionary");
         if (body.GetProperty("hints").GetString() != "  ПУЛ:  реквест\nпул реквест\nФиппо\0 " ||
             body.GetProperty("spelling").GetString() != settings.DictationSpelling.ReplaceLineEndings("\n") ||
-            new TranscriptionDictionary(new Settings { DictationSpelling = "  \r\n" }).StartPayload() != null)
+            !body.GetProperty("builtinsEnabled").GetBoolean())
             throw new InvalidDataException("Проверьте словарь в запросе на запуск облачной расшифровки.");
+
+        // Профиль и база из предыдущей версии не содержат переключателя.
+        // Встроенную замену включаем, не добавляя её в пользовательские строки.
+        var old = JsonSerializer.Deserialize<Settings>("""
+            {"dictionaries":{"account":{"baseline":{"revision":1,"hints":"","spelling":""}}}}
+            """, Library.Json)!;
+        old.SwitchDictionary("account");
+        var profile = old.ActiveDictionary;
+        var defaults = new TranscriptionDictionary(old);
+        var sample = new Transcript(new(), [new(0, 100, null, "ФИПО, фипо! фипос подфипо фипо_1")]);
+        string Render(TranscriptionDictionary rules) => rules.Apply(sample, speakers: false).Cues.Single().Text;
+        var empty = JsonSerializer.SerializeToElement(defaults.StartPayload(), Library.Json).GetProperty("dictionary");
+        if (profile.Baseline is not { BuiltinsEnabled: true } || !empty.GetProperty("builtinsEnabled").GetBoolean() ||
+            empty.GetProperty("spelling").GetString() != "" || defaults.EffectiveSpelling != "фипо = Fippo" ||
+            Render(defaults) != "Fippo, Fippo! фипос подфипо фипо_1")
+            throw new InvalidDataException("Проверьте встроенный словарь и загрузку старых настроек.");
+
+        profile.BuiltinsEnabled = false;
+        var disabled = new TranscriptionDictionary(old);
+        var sent = JsonSerializer.SerializeToElement(disabled.StartPayload(), Library.Json).GetProperty("dictionary");
+        if (sent.GetProperty("builtinsEnabled").GetBoolean() || sent.GetProperty("spelling").GetString() != "" ||
+            sent.GetProperty("hints").GetString() != "" || disabled.EffectiveSpelling != "" ||
+            Render(disabled) != sample.Cues[0].Text || !Render(defaults).StartsWith("Fippo,"))
+            throw new InvalidDataException("Проверьте отключение встроенного словаря и снимок для облака.");
+
+        profile.BuiltinsEnabled = true;
+        profile.Spelling = "Фипо = Своё\nСвоё = каскад";
+        var custom = new TranscriptionDictionary(old);
+        if (custom.EffectiveSpelling != profile.Spelling + "\nфипо = Fippo" ||
+            Render(custom) != "Своё, Своё! фипос подфипо фипо_1")
+            throw new InvalidDataException("Личное написание должно применяться первым и только один раз.");
+
+        // Обе стороны поменяли одно написание по-разному. При построчном
+        // объединении сохраняются обе версии, первой идёт строка кабинета.
+        var common = new DictionaryRevision(1, "", "фипо = Первое");
+        var remote = common with { Revision = 2, Spelling = "фипо = Кабинет" };
+        var local = common with { Spelling = "фипо = Компьютер" };
+        profile.Spelling = remote.Merge(common, local).Spelling;
+        if (profile.Spelling != "фипо = Кабинет\nфипо = Компьютер" ||
+            Render(new TranscriptionDictionary(old)) != "Кабинет, Кабинет! фипос подфипо фипо_1")
+            throw new InvalidDataException("Проверьте порядок замен при конфликте двух устройств.");
 
         // Соседние замены, в том числе через границу фрагмента, не должны
         // смещать остальные реплики или объединять разных говорящих.
@@ -163,7 +204,7 @@ internal static class SelfTest
 
         var plain = doc with { Cues = doc.Cues.GetRange(5, 2) };
         if (!dictionary.Apply(plain, speakers: false).Cues.SequenceEqual([new Cue(500, 700, null, "pull request")]) ||
-            new TranscriptionDictionary(new Settings()).Apply(plain, speakers: false) != plain)
+            new TranscriptionDictionary(new Settings { DictationBuiltinsEnabled = false }).Apply(plain, speakers: false) != plain)
             throw new InvalidDataException("Проверьте замены без разделения голосов и пустой словарь.");
     }
 
@@ -189,6 +230,37 @@ internal static class SelfTest
             !rows.Select(row => row.Segment.Start).SequenceEqual(before.Take(1).Concat(before.Skip(3)).Select(c => c.Start)) ||
             !document.Cues.SequenceEqual(before))
             throw new InvalidDataException("Границы абзацев или исходные таймкоды не сохранились.");
+
+        // Старая машинная расшифровка может содержать имена, которые ни
+        // разу не встречаются в репликах. Учитываем только реальные метки.
+        var left = new Cue(1680, 2960, "1", "Поставь задачу");
+        var middle = new Cue(3560, 3600, null, "в");
+        var right = new Cue(4160, 4760, "1", "Fippo.");
+        var phrase = new Transcript(document.Speakers, [left, middle, right]);
+        if (ReadingParagraph.From(phrase).Single().Segment != new Cue(1680, 4760, "1", "Поставь задачу в Fippo.") ||
+            TranscriptExport.Plain(phrase, true, true) != "[00:00:01.680] Иван: Поставь задачу в Fippo.\n" ||
+            !ReadingParagraph.Segments(phrase, true).SequenceEqual([left, middle, right]) ||
+            !phrase.Cues.SequenceEqual([left, middle, right]))
+            throw new InvalidDataException("Проверьте предлог внутри фразы и сохранность исходного документа.");
+
+        var edge = phrase with { Cues = [left, middle with { Text = " В " }, right with { Start = 5960, End = 6560 }] };
+        if (ReadingParagraph.From(edge).Single().Text != "Поставь задачу В Fippo.")
+            throw new InvalidDataException("Проверьте регистр и паузу ровно в три секунды.");
+        foreach (var separate in new List<Cue>[]
+        {
+            [left with { Text = "Задача." }, middle, right],
+            [left, middle with { Text = "да" }, right],
+            [left, middle with { Text = "в офис" }, right],
+            [left, middle with { Text = "в." }, right],
+            [left, middle with { Start = 2959 }, right],
+            [left, middle with { End = 4161 }, right],
+            [left, middle, right with { Start = 5961, End = 6560 }],
+            [left, middle, right with { Speaker = "2" }],
+            [left, middle, right, new Cue(5000, 5200, "2", "Ответ.")],
+            [left with { Speaker = null }, middle, right with { Speaker = null }]
+        })
+            if (ReadingParagraph.From(phrase with { Cues = separate }).Count() != separate.Count)
+                throw new InvalidDataException("Предлог ошибочно объединил независимые реплики.");
 
         foreach (var ending in new[] { ".", "!", "?", "…", ".»", "?”", "!’", "…\"", ".'", "?)", "!»)] " })
         {

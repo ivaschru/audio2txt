@@ -2,7 +2,7 @@ using System.Text.Json.Serialization;
 
 namespace Audio2TXT;
 
-internal sealed record DictionaryRevision(long Revision, string Hints, string Spelling)
+internal sealed record DictionaryRevision(long Revision, string Hints, string Spelling, bool BuiltinsEnabled = true)
 {
     // Применяем независимые правки двух полей. Когда обе стороны меняли
     // одно поле, у общих строк учитываем удаление с любой стороны, у новых
@@ -21,17 +21,21 @@ internal sealed record DictionaryRevision(long Revision, string Hints, string Sp
 
     internal DictionaryRevision Merge(DictionaryRevision? baseline, DictionaryRevision local) =>
         new(Revision, MergeLines(baseline?.Hints ?? "", local.Hints, Hints),
-            MergeLines(baseline?.Spelling ?? "", local.Spelling, Spelling));
+            MergeLines(baseline?.Spelling ?? "", local.Spelling, Spelling),
+            // При первом обмене выключение с любой стороны важнее заводской
+            // настройки. Потом достаточно сравнить переключатель с общей базой.
+            local.BuiltinsEnabled != (baseline?.BuiltinsEnabled ?? true) ? local.BuiltinsEnabled : BuiltinsEnabled);
 }
 
 internal sealed class DictionaryProfile
 {
     public string Hints { get; set; } = "";
     public string Spelling { get; set; } = "";
+    public bool BuiltinsEnabled { get; set; } = true;
     public DictionaryRevision? Baseline { get; set; }
 
     internal DictionaryRevision Snapshot(long revision) =>
-        new(revision, Hints.ReplaceLineEndings("\n"), Spelling.ReplaceLineEndings("\n"));
+        new(revision, Hints.ReplaceLineEndings("\n"), Spelling.ReplaceLineEndings("\n"), BuiltinsEnabled);
 }
 
 internal sealed partial class Settings
@@ -43,6 +47,7 @@ internal sealed partial class Settings
     private DictionaryProfile? signedIn;
     public string DictationHints { get => guest.Hints; set => guest.Hints = value; }
     public string DictationSpelling { get => guest.Spelling; set => guest.Spelling = value; }
+    public bool DictationBuiltinsEnabled { get => guest.BuiltinsEnabled; set => guest.BuiltinsEnabled = value; }
     public Dictionary<string, DictionaryProfile> Dictionaries { get; set; } = [];
     [JsonIgnore] public DictionaryProfile ActiveDictionary => signedIn ?? guest;
 
@@ -109,6 +114,7 @@ internal sealed partial class Library
         if (profile.Baseline == merged && local == merged) return;
         profile.Hints = merged.Hints;
         profile.Spelling = merged.Spelling;
+        profile.BuiltinsEnabled = merged.BuiltinsEnabled;
         profile.Baseline = merged;
         SaveSettings();
     }

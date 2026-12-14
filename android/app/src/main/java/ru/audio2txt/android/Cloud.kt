@@ -204,10 +204,10 @@ class Api(private val origin: String = ORIGIN) {
         }?.let(CommonPreferences::read)
 
     internal fun start(user: Account, id: String, dictionary: DictationDictionary) {
-        // У задания собственный снимок словаря на момент запуска. Он
-        // работает и при выключенной синхронизации с личным кабинетом.
-        val body = if (dictionary.hints.isBlank() && dictionary.spelling.isBlank()) null else
-            obj("dictionary" to dictionary.json())
+        // Без снимка сервер подставит словарь кабинета. Передаём даже
+        // пустые поля, чтобы учитывался выбор на телефоне при отключённой
+        // синхронизации, включая отказ от встроенных замен.
+        val body = obj("dictionary" to dictionary.json())
         call("/api/v1/macos/jobs/$id/start",user,"POST",body)
     }
 

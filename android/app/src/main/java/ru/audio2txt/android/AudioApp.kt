@@ -134,6 +134,7 @@ class AudioApp : Application() {
 
     fun setting(name: String, data: JSONObject) {
         when (name) {
+            "builtinsEnabled" -> dictionaries.edit(account?.id,name,data.getBoolean("value").toString())
             "dictationHints","dictationSpelling" -> dictionaries.edit(account?.id,name,data.getString("value"))
             "theme","textSize","diarize","speakerExport","timeExport" -> {
                 val key = when (name) {
@@ -624,6 +625,7 @@ class AudioApp : Application() {
             "work" to w?.let { obj("label" to it.label,"percent" to it.percent,"row" to it.row,"cancel" to (ticket!=null)) },
             "player" to metrics.opt("player"),
             "alert" to alert, "dictation" to dictation,
+            "builtinsEnabled" to dictionary.builtinsEnabled,
             "dictationHints" to dictionary.hints, "dictationSpelling" to dictionary.spelling,
             "quote" to quote?.let { obj("row" to it.row,"kopecks" to it.kopecks) },
             "account" to me?.email,"auto" to autoEnabled(),"retention" to retention,

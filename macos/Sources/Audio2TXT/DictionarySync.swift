@@ -7,14 +7,25 @@ struct DictionaryRevision: Codable, Equatable {
     let revision: Int
     let hints: String
     let spelling: String
+    let builtinsEnabled: Bool
 
     init(_ dictionary: TranscriptionDictionary, revision: Int) {
         self.revision = revision
         hints = dictionary.hints
         spelling = dictionary.spelling
+        builtinsEnabled = dictionary.builtinsEnabled
     }
 
-    var value: TranscriptionDictionary { .init(hints: hints, spelling: spelling) }
+    // The API places the revision next to the dictionary fields. Reuse
+    // the same migration as local drafts when reading an older response.
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(TranscriptionDictionary(from: decoder), revision: fields.decode(Int.self, forKey: .revision))
+    }
+
+    var value: TranscriptionDictionary {
+        .init(hints: hints, spelling: spelling, builtinsEnabled: builtinsEnabled)
+    }
 }
 
 struct DictionaryConflict: Error {
@@ -42,8 +53,12 @@ extension TranscriptionDictionary {
             return (kept + mine.filter { !old.contains($0) }).filter { seen.insert($0).inserted }
                 .joined(separator: "\n")
         }
+        // Resolve the switch independently of the two text fields. On first
+        // sync the base is enabled, so either side's opt-out survives. Later
+        // either side can re-enable it relative to the shared revision.
         return Self(hints: merge(hints, remote.hints, base.hints),
-                    spelling: merge(spelling, remote.spelling, base.spelling))
+                    spelling: merge(spelling, remote.spelling, base.spelling),
+                    builtinsEnabled: builtinsEnabled == base.builtinsEnabled ? remote.builtinsEnabled : builtinsEnabled)
     }
 }
 
@@ -71,11 +86,15 @@ final class DictionarySync {
     var value: TranscriptionDictionary { snapshot.local }
     var hints: String {
         get { value.hints }
-        set { edit(.init(hints: newValue, spelling: value.spelling)) }
+        set { edit(.init(hints: newValue, spelling: value.spelling, builtinsEnabled: value.builtinsEnabled)) }
     }
     var spelling: String {
         get { value.spelling }
-        set { edit(.init(hints: value.hints, spelling: newValue)) }
+        set { edit(.init(hints: value.hints, spelling: newValue, builtinsEnabled: value.builtinsEnabled)) }
+    }
+    var builtinsEnabled: Bool {
+        get { value.builtinsEnabled }
+        set { edit(.init(hints: value.hints, spelling: value.spelling, builtinsEnabled: newValue)) }
     }
 
     private func key(_ id: String?) -> String {

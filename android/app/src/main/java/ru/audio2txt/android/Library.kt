@@ -31,6 +31,12 @@ data class Transcript(val speakers: Map<String, String>, val cues: List<Cue>) {
     // Сравниваем соседние исходные интервалы, а не конец всего абзаца.
     // При вложенных репликах конец субтитра должен покрывать их все.
     fun paragraphs(): Transcript {
+        // Даже если два соседа имеют одну метку, в диалоге короткое
+        // слово может принадлежать другому человеку. Проверяем весь
+        // документ по фактическим репликам, включая старые выгрузки
+        // кабинета с лишними записями в справочнике говорящих.
+        val soleSpeaker = cues.asSequence().mapNotNull { it.speaker?.takeIf(String::isNotBlank) }
+            .distinct().singleOrNull()
         val result = mutableListOf<Cue>()
         var first = 0
         while (first < cues.size) {
@@ -42,8 +48,16 @@ data class Transcript(val speakers: Map<String, String>, val cues: List<Cue>) {
                 val previous = cues[next - 1]
                 val part = cues[next]
                 val tail = previous.text.trimEnd().trimEnd('»','”','’','"','\'',')',']').trimEnd()
-                if (part.speaker != cue.speaker || part.start - previous.end > 3000 ||
-                    (tail.isNotEmpty() && tail.last() in ".!?…")) break
+                if (tail.isNotEmpty() && tail.last() in ".!?…") break
+                if (part.speaker != cue.speaker) {
+                    // Подхватываем только один предлог внутри непрерывной
+                    // фразы. Считаем весь промежуток между известными
+                    // соседями. Исходная реплика остаётся без метки.
+                    val right = cues.getOrNull(next + 1) ?: break
+                    if (soleSpeaker != cue.speaker || !part.speaker.isNullOrBlank() ||
+                        right.speaker != soleSpeaker || part.text.trim().lowercase() !in prepositions ||
+                        previous.end > part.start || part.end > right.start || right.start - previous.end > 3000) break
+                } else if (part.start - previous.end > 3000) break
                 text.append(' ').append(part.text.trim())
                 end = maxOf(end, part.end)
                 next++
@@ -55,6 +69,9 @@ data class Transcript(val speakers: Map<String, String>, val cues: List<Cue>) {
     }
 
     companion object {
+        private val prepositions = setOf("в", "во", "к", "ко", "с", "со", "у", "о", "об", "из", "на",
+            "по", "за", "от", "до", "для", "под", "при", "без", "про", "над", "через")
+
         fun read(value: JSONObject): Transcript {
             val names = value.optJSONObject("speakers")?.mapValues { o, k -> o.getString(k) }.orEmpty()
             val rows = value.getJSONArray("cues")

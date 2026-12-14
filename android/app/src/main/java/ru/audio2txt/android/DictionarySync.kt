@@ -5,7 +5,8 @@ import org.json.JSONObject
 /** Подсказки и правила передаём в исходном регистре. Нормализация для
  * Sherpa нужна только во время распознавания на конкретном устройстве. */
 internal fun DictationDictionary.json() = obj(
-    "hints" to hints.lines().joinToString("\n"), "spelling" to spelling.lines().joinToString("\n")
+    "hints" to hints.lines().joinToString("\n"), "spelling" to spelling.lines().joinToString("\n"),
+    "builtinsEnabled" to builtinsEnabled
 )
 
 internal data class DictionaryRevision(val revision: Long, val value: DictationDictionary) {
@@ -13,7 +14,8 @@ internal data class DictionaryRevision(val revision: Long, val value: DictationD
 
     companion object {
         fun read(data: JSONObject) = DictionaryRevision(data.getLong("revision"),
-            DictationDictionary(data.getString("hints"), data.getString("spelling")))
+            DictationDictionary(data.getString("hints"), data.getString("spelling"),
+                data.optBoolean("builtinsEnabled", true)))
     }
 }
 
@@ -35,11 +37,15 @@ internal fun DictationDictionary.merge(remote: DictationDictionary, base: Dictat
         val there = lines(server)
         return (there + here).filter { it !in before || (it in here && it in there) }.joinToString("\n")
     }
+    // До первого обмена общее исходное значение — «включено», поэтому
+    // отключение на любой стороне сохраняется. Затем учитываем изменение
+    // флага относительно базы независимо от правок подсказок и замен.
+    val enabled = if (builtinsEnabled != (base?.builtinsEnabled ?: true)) builtinsEnabled else remote.builtinsEnabled
     return DictationDictionary(combine(hints, remote.hints, base?.hints),
-        combine(spelling, remote.spelling, base?.spelling))
+        combine(spelling, remote.spelling, base?.spelling), enabled)
 }
 
-/** Два прежних ключа без суффикса остаются гостевыми. При входе переносим
+/** Ключи без суффикса остаются гостевыми. При входе переносим
  * их в профиль ровно один раз, включая обновление со старой версии Android.
  * Все изменения содержимого и общей базы попадают в одну запись настроек. */
 internal class DictionaryStore(
@@ -48,19 +54,21 @@ internal class DictionaryStore(
 ) {
     private fun key(field: String, id: String?) = if (id == null) field else "$field.$id"
     private fun fields(id: String?, value: DictationDictionary) = mapOf(
-        key("dictationHints", id) to value.hints, key("dictationSpelling", id) to value.spelling
+        key("dictationHints", id) to value.hints, key("dictationSpelling", id) to value.spelling,
+        key("builtinsEnabled", id) to value.builtinsEnabled.toString()
     )
 
     fun current(id: String?) = DictationDictionary(read(key("dictationHints", id)).orEmpty(),
-        read(key("dictationSpelling", id)).orEmpty())
+        read(key("dictationSpelling", id)).orEmpty(),
+        read(key("builtinsEnabled", id)) != "false")
 
     fun edit(id: String?, name: String, value: String) = write(mapOf(key(name, id) to value))
 
     fun signIn(id: String) {
         val guest = current(null)
-        if (guest.hints.isEmpty() && guest.spelling.isEmpty()) return
+        if (guest.hints.isEmpty() && guest.spelling.isEmpty() && guest.builtinsEnabled) return
         val merged = guest.merge(current(id), null)
-        write(fields(id, merged) + mapOf("dictationHints" to null, "dictationSpelling" to null))
+        write(fields(id, merged) + mapOf("dictationHints" to null, "dictationSpelling" to null, "builtinsEnabled" to null))
     }
 
     fun base(id: String) = read(key("dictionaryBase", id))?.let { DictionaryRevision.read(JSONObject(it)) }

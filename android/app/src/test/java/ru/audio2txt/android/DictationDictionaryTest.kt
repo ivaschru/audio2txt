@@ -4,6 +4,22 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class DictationDictionaryTest {
+    @Test fun builtinsMatchWholeWordsOnlyAndNeverOverridePersonalRulesOrCascade() {
+        val document = Transcript(emptyMap(), listOf(
+            Cue(0, 1000, null, "ФИПО, «Фипо» и фипо! Фипотест фипо2 дофипо фипо_а.")
+        ))
+        val dictionary = DictationDictionary("", "")
+        val expected = "Fippo, «Fippo» и Fippo! Фипотест фипо2 дофипо фипо_а."
+        assertEquals(expected, dictionary.apply(document, false).cues.single().text)
+        assertEquals(expected, dictionary.copy(spelling = "Fippo = повтор").apply(document, true).cues.single().text)
+        assertEquals(document, dictionary.copy(builtinsEnabled = false).apply(document, false))
+        val personal = dictionary.copy(spelling = "фипо = Моё")
+        for (enabled in listOf(true, false)) {
+            assertEquals("Моё, «Моё» и Моё! Фипотест фипо2 дофипо фипо_а.",
+                personal.copy(builtinsEnabled = enabled).apply(document, true).cues.single().text)
+        }
+    }
+
     @Test fun appliesTheLongestPhraseAcrossCuesWithoutCascading() {
         val document = Transcript(emptyMap(), listOf(
             Cue(0, 1000, null, "Открой «пул"), Cue(1100, 2000, null, "РЕКВЕСТ»."),

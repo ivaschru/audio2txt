@@ -18,11 +18,21 @@ internal sealed record ReadingParagraph(string Speaker, Cue Segment)
             yield break;
         }
         var cues = document.Cues;
+        // В справочнике старой записи могут оставаться неиспользуемые имена.
+        // Считаем только говорящих, которые встречаются в самих репликах.
+        var singleSpeaker = cues.Select(c => c.Speaker).Where(id => !string.IsNullOrWhiteSpace(id))
+            .Distinct().Take(2).Count() == 1;
         int first = 0;
         while (first < cues.Count)
         {
             int next = first + 1;
-            while (next < cues.Count && Continues(cues[next - 1], cues[next])) next++;
+            while (next < cues.Count)
+            {
+                if (Continues(cues[next - 1], cues[next])) next++;
+                else if (singleSpeaker && next + 1 < cues.Count &&
+                    JoinsPhrase(cues[next - 1], cues[next], cues[next + 1])) next += 2;
+                else break;
+            }
 
             var group = cues.GetRange(first, next - first);
             // При наложениях последний фрагмент может закончиться раньше
@@ -35,6 +45,15 @@ internal sealed record ReadingParagraph(string Speaker, Cue Segment)
             first = next;
         }
     }
+
+    // Короткий предлог порой остаётся без голоса посреди одной фразы.
+    // Проверяем всю паузу между известными фрагментами и отсутствие
+    // наложения на предлог. Его собственную метку в документе не меняем.
+    private static bool JoinsPhrase(Cue left, Cue middle, Cue right) =>
+        string.IsNullOrWhiteSpace(middle.Speaker) && left.End <= middle.Start && middle.End <= right.Start &&
+        Continues(left, right) && middle.Text.Trim().ToLowerInvariant() is
+            "в" or "во" or "к" or "ко" or "с" or "со" or "у" or "о" or "об" or "из" or "на" or "по" or
+            "за" or "от" or "до" or "для" or "под" or "при" or "без" or "про" or "над" or "через";
 
     private static bool Continues(Cue previous, Cue next)
     {

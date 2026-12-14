@@ -575,10 +575,12 @@ function drawSheet(force = false) {
                 input.addEventListener("input",()=>setting(name,input.value));
                 return [el("h3",null,label),el("small",null,instructions),input];
             };
-            content=[editor("dictationHints","Подсказки",
+            content=[group(check("Встроенный словарь",state.builtinsEnabled ?? true,value=>setting("builtinsEnabled",value)),
+                el("small","muted","Заменяет «фипо» на Fippo. Ваши правила имеют приоритет.")),
+                editor("dictationHints","Подсказки",
                 "Помогают модели распознать имена и термины. Пишите по одному на строку. Для нужного написания добавьте замену ниже."),
                 editor("dictationSpelling","Точное написание",
-                "Заменяет целые слова и фразы без учёта регистра. Пишите по одной замене на строку, например «фипо = Fippo»."),
+                "Заменяет целые слова и фразы без учёта регистра. Пишите по одной замене на строку, например «пул реквест = pull request»."),
                 el("small",null,"Словарь работает при диктовке и расшифровке записей. При запуске облачной расшифровки он передаётся на сервер Audio2TXT."),
                 btn("К настройкам","quiet",()=>show("settings"),"left")];
             break;
@@ -651,11 +653,7 @@ function drawSheet(force = false) {
             const confirm = btn("Расшифровать","primary",()=>{
                 sheet=null; dialog.close(); native("pay",{id:price.row,speakers});
             });
-            content=[el("p",null,"Стоимость "+money.format(price.kopecks/100)+".")];
-            if (state.dictationHints?.trim() || state.dictationSpelling?.trim()) {
-                content.push(el("small",null,"При запуске расшифровки Audio2TXT отправит ваш словарь на сервер."));
-            }
-            content.push(confirm);
+            content=[el("p",null,"Стоимость "+money.format(price.kopecks/100)+"."),confirm];
             break;
         }
         case "dictation":

@@ -245,8 +245,9 @@ final class Dictation: ObservableObject {
         }
         undelivered = nil
         let session = Session(mode: preferences.insertion)
-        let hints = dictionary.hints
-        let spelling = dictionary.spelling
+        // Freeze both fields before asking for microphone access. In this
+        // path the worker performs the only spelling pass on stable text.
+        let terms = dictionary.value
         self.session = session
         unloadTask?.cancel()
         unloadTask = nil
@@ -266,7 +267,7 @@ final class Dictation: ObservableObject {
                 try capture.start()
                 session.capture = capture
                 self.phase = .listening
-                worker.warm(hints: hints, spelling: spelling) { [weak self, weak session] result in
+                worker.warm(hints: terms.hints, spelling: terms.effectiveSpelling) { [weak self, weak session] result in
                     guard let self, let session, self.session === session else { return }
                     if case .failure(let error) = result { self.fail(error.localizedDescription) }
                 }

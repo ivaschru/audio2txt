@@ -214,16 +214,21 @@ class CloudTest {
         assertEquals(43,url.queryParameter("code_challenge")!!.length)
     }
 
-    @Test fun startWithoutDictionaryKeepsOriginalRequest() {
+    @Test fun startAlwaysSendsTheDeviceSnapshotEvenWithEmptyPersonalRules() {
         MockWebServer().use { server ->
             val api = Api(server.url("/").toString().trimEnd('/'))
-            server.enqueue(MockResponse().setBody("{}"))
-            api.start(Account("a","test@example.invalid","test-only",Long.MAX_VALUE),
-                "job", DictationDictionary("  ", "\n"))
-            val request = server.takeRequest()
-            assertEquals("POST", request.method)
-            assertEquals("/api/v1/macos/jobs/job/start", request.path)
-            assertEquals("{}", request.body.readUtf8())
+            for (enabled in listOf(true, false)) {
+                server.enqueue(MockResponse().setBody("{}"))
+                api.start(Account("a","test@example.invalid","test-only",Long.MAX_VALUE),
+                    "job", DictationDictionary("", "", enabled))
+                val request = server.takeRequest()
+                assertEquals("POST", request.method)
+                assertEquals("/api/v1/macos/jobs/job/start", request.path)
+                val sent = JSONObject(request.body.readUtf8()).getJSONObject("dictionary")
+                assertEquals("",sent.getString("hints"))
+                assertEquals("",sent.getString("spelling"))
+                assertEquals(enabled,sent.getBoolean("builtinsEnabled"))
+            }
         }
     }
 
@@ -294,6 +299,7 @@ class CloudTest {
             assertEquals("/api/v1/macos/jobs/job/start", path)
             assertEquals("Фиппо\nFippo", payload.getString("hints"))
             assertEquals(dictionary.spelling, payload.getString("spelling"))
+            assertTrue(payload.getBoolean("builtinsEnabled"))
             assertEquals(1,starts.get())
             assertEquals(1,uploads.get())
             assertEquals(doc,db.require(row.id).text("a"))

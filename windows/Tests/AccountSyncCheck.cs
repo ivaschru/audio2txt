@@ -90,12 +90,27 @@ internal sealed class AccountSyncCheck : IRecordCloud, IPreferenceCloud, IDictio
         var a = new Library(root);
         var b = new Library(Path.Combine(root, "b"));
         a.Preferences.DictationHints = "ПК";
+        a.Preferences.DictationBuiltinsEnabled = false;
         a.SwitchAccount(user.AccountId);
         b.SwitchAccount(user.AccountId);
         await a.SyncDictionaryAsync(remote, user, () => true);
-        Check(remote.dictionary is { Hints: "телефон\nПК", Spelling: "ФИПО = Fippo" }, "dictionary merge after conflict");
+        Check(remote.dictionary is { Hints: "телефон\nПК", Spelling: "ФИПО = Fippo", BuiltinsEnabled: false }, "dictionary merge after conflict");
         await b.SyncDictionaryAsync(remote, user, () => true);
-        Check(b.Preferences.ActiveDictionary.Spelling == remote.dictionary.Spelling, "dictionary pull without local recordings");
+        Check(b.Preferences.ActiveDictionary.Spelling == remote.dictionary.Spelling &&
+            !b.Preferences.ActiveDictionary.BuiltinsEnabled, "dictionary pull without local recordings");
+        var restarted = new Library(root);
+        restarted.SwitchAccount(user.AccountId);
+        Check(restarted.Preferences.ActiveDictionary is { BuiltinsEnabled: false, Baseline.BuiltinsEnabled: false },
+            "dictionary switch and baseline after restart");
+
+        // На втором ПК включили встроенный словарь, на первом независимо
+        // изменили личное написание. Обе правки должны пережить обмен.
+        b.Preferences.ActiveDictionary.BuiltinsEnabled = true;
+        a.Preferences.ActiveDictionary.Spelling = "фипо = Свой вариант";
+        await b.SyncDictionaryAsync(remote, user, () => true);
+        await a.SyncDictionaryAsync(remote, user, () => true);
+        Check(a.Preferences.ActiveDictionary.BuiltinsEnabled &&
+            remote.dictionary is { BuiltinsEnabled: true, Spelling: "фипо = Свой вариант" }, "dictionary re-enable");
         await a.SyncPreferencesAsync(remote, user, () => true);
         Check(a.Preferences is { Theme: "Тёмная", TextSize: 18, Speakers: false, ExportNames: false }, "preferences pull");
         a.Preferences.ExportTimes = true;

@@ -5,6 +5,22 @@ import Foundation
 struct TranscriptionDictionary: Codable, Sendable, Equatable {
     let hints: String
     let spelling: String
+    let builtinsEnabled: Bool
+
+    init(hints: String, spelling: String, builtinsEnabled: Bool = true) {
+        self.hints = hints
+        self.spelling = spelling
+        self.builtinsEnabled = builtinsEnabled
+    }
+
+    // Both the local draft and its last synced revision can predate the
+    // switch. A missing flag must preserve all existing personal entries.
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(hints: try fields.decode(String.self, forKey: .hints),
+                  spelling: try fields.decode(String.self, forKey: .spelling),
+                  builtinsEnabled: try fields.decodeIfPresent(Bool.self, forKey: .builtinsEnabled) ?? true)
+    }
 
     #if os(iOS)
     static let hintsKey = "dictationHints"
@@ -18,19 +34,20 @@ struct TranscriptionDictionary: Codable, Sendable, Equatable {
 
     static let empty = Self(hints: "", spelling: "")
 
-    var isEmpty: Bool {
-        hints.allSatisfy(\.isWhitespace) && spelling.allSatisfy(\.isWhitespace)
+    // Only the local matcher and desktop dictation worker see the combined
+    // list. Both match once, longest phrase first and then in input order,
+    // so a personal rule wins even when its spelling differs only in case.
+    var effectiveSpelling: String {
+        guard builtinsEnabled else { return spelling }
+        let builtin = "фипо = Fippo"
+        return spelling.isEmpty ? builtin : spelling + "\n" + builtin
     }
 
-    var cloudNotice: String {
-        isEmpty ? "" : "\nПри запуске отправим словарь на audio2txt.ru."
-    }
-
-    func cloudStartBody() throws -> Data? {
-        // Never send the dictionary while pricing, polling or syncing a text.
-        // The server needs the original spelling, not normalized Sherpa input.
-        if isEmpty { return nil }
-        return try JSONEncoder().encode(["dictionary": self])
+    func cloudStartBody() throws -> Data {
+        // A missing snapshot falls back to the account dictionary, which
+        // may differ when sync is off. Send even empty personal fields and
+        // the explicit switch at job start. The server adds its own defaults.
+        try JSONEncoder().encode(["dictionary": self])
     }
 
     var hotwords: String {
@@ -46,7 +63,7 @@ struct TranscriptionDictionary: Codable, Sendable, Equatable {
     }
 
     func apply(to transcript: Transcript, distinguishSpeakers: Bool) -> Transcript {
-        let pairs = spelling.split(whereSeparator: \.isNewline).enumerated().compactMap { index, line
+        let pairs = effectiveSpelling.split(whereSeparator: \.isNewline).enumerated().compactMap { index, line
             -> (index: Int, source: String, target: String)? in
             guard let separator = line.firstIndex(where: { $0 == "=" || $0 == "→" }) else { return nil }
             let source = line[..<separator].split(whereSeparator: \.isWhitespace).joined(separator: " ")

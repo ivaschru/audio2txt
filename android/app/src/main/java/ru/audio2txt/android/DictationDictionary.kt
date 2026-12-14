@@ -3,7 +3,9 @@ package ru.audio2txt.android
 import java.util.Locale
 import java.util.regex.Pattern
 
-internal data class DictationDictionary(val hints: String, val spelling: String) {
+internal data class DictationDictionary(
+    val hints: String, val spelling: String, val builtinsEnabled: Boolean = true
+) {
     val hotwords: String
         get() = hints.lowercase(Locale.ROOT).replace(':', ' ').replace('\u0000', ' ')
             .lineSequence()
@@ -17,7 +19,11 @@ internal data class DictationDictionary(val hints: String, val spelling: String)
             val source = line.substring(0, separator).trim().split(whitespace).filter(String::isNotEmpty)
             val target = line.substring(separator + 1).trim()
             if (source.isEmpty() || target.isEmpty()) null else source to target
-        }.sortedByDescending { (source, _) -> source.joinToString(" ").length }.toList()
+        }.sortedByDescending { (source, _) -> source.joinToString(" ").length }.toMutableList()
+        // Встроенную замену ставим последней в том же шаблоне. Так при
+        // совпадении первым сработает личное правило, а его результат
+        // не станет входом следующей замены. Подсказки Sherpa не меняем.
+        if (builtinsEnabled) pairs += listOf("фипо") to "Fippo"
         if (pairs.isEmpty() || transcript.cues.isEmpty()) return transcript
         val alternatives = pairs.joinToString("|") { (source, _) ->
             source.joinToString("\\s+", prefix = "(", postfix = ")", transform = Pattern::quote)

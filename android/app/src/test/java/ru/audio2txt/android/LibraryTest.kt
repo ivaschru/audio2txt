@@ -102,6 +102,41 @@ class LibraryTest {
         assertEquals(raw,Recording.read(row.copy(localEdited=true).json()).readingText(null))
     }
 
+    @Test fun lonePrepositionInsideAnUneditedMonologueKeepsOneParagraph() {
+        val left = Cue(1680,2960,"a","Поставь задачу")
+        val prep = Cue(3560,3600,null,"в")
+        val right = Cue(4160,4760,"a","Fippo.")
+        val raw = Transcript(mapOf("a" to "Анна", "unused" to "Борис"),listOf(left,prep,right))
+        val expected = raw.copy(cues=listOf(Cue(1680,4760,"a","Поставь задачу в Fippo.")))
+        val machine = CabinetCopy("job",0,false,raw)
+        val row = Recording("Тест",local=raw,cabinet=mapOf("user" to machine))
+        assertEquals(expected,row.readingText(null))
+        assertEquals(expected,row.readingText("user",true))
+        assertEquals(raw,row.text("user",true))
+        assertEquals(raw,row.copy(localEdited=true).readingText(null))
+        val edited = machine.copy(documentVersion=1)
+        assertEquals(raw,row.copy(cabinet=mapOf("user" to edited)).readingText("user",true))
+        val boundary = raw.copy(cues=listOf(left,prep.copy(text="ЧЕРЕЗ"),right.copy(start=5960,end=6500)))
+        assertEquals("Поставь задачу ЧЕРЕЗ Fippo.",boundary.paragraphs().cues.single().text)
+
+        fun unchanged(vararg parts: Cue) {
+            val separate = raw.copy(cues=parts.toList())
+            assertEquals(separate,separate.paragraphs())
+        }
+        unchanged(left,prep,right,Cue(5100,5500,"b","Да."))
+        unchanged(left,prep,right.copy(speaker="b"))
+        unchanged(left.copy(text="«Поставь задачу!»"),prep,right)
+        unchanged(left,prep.copy(text="да"),right)
+        unchanged(left,prep.copy(text="в."),right)
+        unchanged(left,prep,prep.copy(start=3650,end=3700),right)
+        unchanged(left,prep.copy(start=2959),right)
+        unchanged(left,prep.copy(end=4161),right)
+        unchanged(left,prep,right.copy(start=5961,end=6500))
+        unchanged(left,prep)
+        unchanged(prep,right)
+        unchanged(left.copy(speaker=null),prep,right.copy(speaker=null))
+    }
+
     @Test fun paragraphBoundariesRespectTimingSpeakerIdentityAndPunctuation() {
         val raw = Transcript(mapOf("a" to "Анна", "b" to "Анна"), listOf(
             Cue(0,100,"a","Начало"), Cue(3100,3200,"a","продолжение"),
