@@ -4,6 +4,7 @@ const header = $("top"), main = $("main"), bottom = $("bottom"), dialog = $("dia
 const assets = {
     settings:'<circle cx="12" cy="12" r="3"/><path d="M10 3h4l.6 2.7 2 .9 2.4-1.3 2 3.4-2 1.8v3l2 1.8-2 3.4-2.4-1.3-2 .9L14 21h-4l-.6-2.7-2-.9L5 18.7l-2-3.4 2-1.8v-3L3 8.7l2-3.4 2.4 1.3 2-.9Z"/>',
     mic:'<rect x="9" y="2.5" width="6" height="13" rx="3" fill="currentColor"/><path d="M5 10.5v1a7 7 0 0 0 14 0v-1M12 19v3m-3 0h6"/>',
+    refresh:'<path d="M20 5v6h-6M20 11a8 8 0 1 0-1.6 6" stroke-width="2.2"/>',
     plus:'<path d="M12 5v14M5 12h14"/>',
     wave:'<path d="M2 12h2l2-5 2 10 3-14 3 18 2-13 2 8 2-4h2"/>',
     more:'<circle cx="5" cy="12" r="1" fill="currentColor"/><circle cx="12" cy="12" r="1" fill="currentColor"/><circle cx="19" cy="12" r="1" fill="currentColor"/>',
@@ -155,10 +156,10 @@ function home() {
 }
 // Ручное обновление не зависит от автосинхронизации. Перехватываем только
 // движение вниз от самого верха библиотеки, оставляя обычную прокрутку списку.
-let pull = null;
+let pull = null, syncIndicator = null;
 const pullDistance = 72;
 function canPull() {
-    return state.account && !state.selected && !sheet && !state.work && main.scrollTop <= 0;
+    return state.account && !state.selected && !sheet && !state.work && !syncIndicator && main.scrollTop <= 0;
 }
 function clearPull() {
     pull?.hint.remove();
@@ -168,7 +169,10 @@ main.addEventListener("touchstart",event=>{
     clearPull();
     if (!canPull() || event.touches.length !== 1 || event.target.closest("input")) return;
     const touch = event.touches[0];
-    pull = {x:touch.clientX,y:touch.clientY,hint:el("div","refresh-hint"),ready:false};
+    const arrow = icon("refresh"), label = el("span");
+    const content = el("div","refresh-content",arrow,label);
+    const hint = el("div","refresh-hint",content);
+    pull = {x:touch.clientX,y:touch.clientY,hint,content,arrow,label,ready:false};
 },{passive:true});
 main.addEventListener("touchmove",event=>{
     if (!pull) return;
@@ -178,14 +182,27 @@ main.addEventListener("touchmove",event=>{
     if (distance <= 0 || Math.abs(touch.clientX-pull.x) > distance) return clearPull();
     if (event.cancelable) event.preventDefault();
     pull.ready = distance >= pullDistance;
-    pull.hint.textContent = pull.ready
+    pull.label.textContent = pull.ready
         ? "Отпустите, чтобы синхронизировать тексты с личным кабинетом"
         : "Потяните, чтобы синхронизировать тексты с личным кабинетом";
     if (!pull.hint.isConnected) main.prepend(pull.hint);
+    // Раскрываем только зазор в начале списка. Высоту берём по фактическим
+    // строкам подсказки, чтобы крупный системный шрифт тоже поместился.
+    const fraction = Math.min(1,distance/pullDistance);
+    pull.hint.style.height = (pull.content.offsetHeight*fraction)+"px";
+    pull.arrow.style.transform = "rotate("+(fraction*270-270)+"deg)";
 },{passive:false});
 main.addEventListener("touchend",()=>{
-    if (pull?.ready && canPull()) native("sync");
+    const ready = pull?.ready && canPull();
     clearPull();
+    if (!ready) return;
+    // Показываем вращение сразу, ещё до первого ответа Android. Один и тот
+    // же узел служит признаком уже отправленного свайпа до окончания работы.
+    syncIndicator = el("div","refresh-progress",icon("refresh"));
+    syncIndicator.setAttribute("role","progressbar");
+    syncIndicator.setAttribute("aria-label","Синхронизация текстов");
+    main.prepend(syncIndicator);
+    native("sync");
 });
 main.addEventListener("touchcancel",clearPull);
 function drawBottom(row) {
@@ -377,7 +394,12 @@ function repaint() {
     }
     drawHead(row);
     main.replaceChildren(row ? detail(row) : home());
-    if (state.work && !state.work.row && sheet?.kind !== "settings") main.prepend(progressCard(state.work));
+    // Android снимает work при завершении, отмене или ошибке. Загрузка
+    // моделей и синхронизация из настроек сохраняют свои карточки прогресса.
+    if (!state.work || row || state.work.row) syncIndicator = null;
+    if (state.work && !state.work.row && sheet?.kind !== "settings") {
+        main.prepend(syncIndicator ?? progressCard(state.work));
+    }
     drawBottom(row);
     drawMeters();
 }
