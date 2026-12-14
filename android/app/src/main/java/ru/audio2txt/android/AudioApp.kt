@@ -39,7 +39,7 @@ class AudioApp : Application() {
     private val models by lazy { Models(File(noBackupFilesDir,"models")) }
     private val engine by lazy { LocalEngine(this,models) }
     private val api = Api()
-    private val sync by lazy { Sync(library,api) }
+    private val sync by lazy { Sync(library,api,UploadAudio(cacheDir,engine::extractAudio)) }
     private val vault by lazy { Vault(this) }
     private val prefs by lazy { getSharedPreferences("audio2txt",MODE_PRIVATE) }
     private var ready = false
@@ -79,7 +79,13 @@ class AudioApp : Application() {
         else metered?.invoke()
     }
     fun progress(state: Work?) { working = state; update() }
-    fun open(id: String?) { selected = id; update() }
+    fun open(id: String?) {
+        selected = id
+        // Плеер принадлежит открытой карточке. Освобождаем его и во время
+        // подготовки или перемотки. Поздние ответы от старого MediaPlayer
+        // отсекаются по экземпляру в обработчиках onPrepared и onSeekComplete.
+        if (nowPlaying != null && nowPlaying != id) stopPlayer() else update()
+    }
 
     suspend fun initialize() {
         if (ready || attaching) return
@@ -132,6 +138,9 @@ class AudioApp : Application() {
     }
 
     fun foreground() {
+        // Инициализация библиотеки и вход могут завершиться, пока окно
+        // свёрнуто. В таком случае запуск отложен до следующего onResume.
+        if (!ready || changed == null) return
         maintenance()
         pendingDictation?.let { id ->
             if (ticket == null) {
@@ -141,9 +150,11 @@ class AudioApp : Application() {
         }
         auto?.cancel()
         if (autoEnabled()) auto = scope.launch {
+            // Первый запрос сразу при возврате. work() принимает лишь одно
+            // задание, поэтому очередной тик не дублирует ручное обновление.
             while (true) {
+                synchronize(quiet=true)
                 delay(120000)
-                if (ticket == null && !inlineJob) synchronize(quiet=true)
             }
         }
     }
@@ -252,8 +263,7 @@ class AudioApp : Application() {
                 try {
                     val entry = withContext(Dispatchers.IO) { importFile(source) }
                     imported++
-                    selected = entry.id
-                    update()
+                    open(entry.id)
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     issue = e.localizedMessage ?: "Не удалось прочитать аудиофайл."
@@ -316,6 +326,9 @@ class AudioApp : Application() {
     }
 
     private fun playbackFor(id: String): Playback? {
+        // Отпускание ползунка может прийти из WebView после команды «Назад».
+        // Такое событие не должно заново открывать уже закрытый файл.
+        if (selected != id) return null
         val file = library.audio(active(id)) ?: return null
         if (nowPlaying == id) return playback
         stopPlayer()
@@ -385,7 +398,7 @@ class AudioApp : Application() {
         work(Work("Подготовка аудио",id,0),inference=true) { report ->
             val result = engine.run(file,speakers,dictated,report)
             withContext(Dispatchers.IO) {
-                library.change(id) { it.copy(local=result.document,duration=result.duration,saved=System.currentTimeMillis()) }
+                library.change(id) { it.copy(local=result.document,localEdited=false,duration=result.duration,saved=System.currentTimeMillis()) }
             }
             if (dictated) dictation = result.document.cues.joinToString(" ") { it.text }
             open(id)
@@ -479,7 +492,7 @@ class AudioApp : Application() {
 
     fun exporter(id: String, preferCloud: Boolean): TranscriptExport {
         val row = active(id)
-        val doc = row.text(account?.id,preferCloud) ?: throw IOException("Расшифровки пока нет.")
+        val doc = row.readingText(account?.id,preferCloud) ?: throw IOException("Расшифровки пока нет.")
         return TranscriptExport(row.title,doc,prefs.getBoolean("speakerExport",true),prefs.getBoolean("timeExport",false))
     }
 

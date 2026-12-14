@@ -16,6 +16,7 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import kotlin.math.roundToLong
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -122,7 +123,7 @@ class Api(private val origin: String = ORIGIN) {
                      block: ByteArray? = null, offset: Long = 0): JSONObject {
         val body = when {
             block != null -> block.toRequestBody(binary)
-            method == "POST" || method == "PUT" -> (data ?: JSONObject()).toString().toRequestBody(jsonType)
+            method == "POST" || method == "PUT" || method == "PATCH" -> (data ?: JSONObject()).toString().toRequestBody(jsonType)
             else -> null
         }
         val req = request(path, user).apply {
@@ -147,8 +148,13 @@ class Api(private val origin: String = ORIGIN) {
     fun entries(user: Account, after: String?) = call(library + (after?.let { "?after=$it" } ?: ""),user)
         .getJSONArray("entries")
     fun get(user: Account, id: String) = call("$library/$id",user)
+    // JSONObject.put с null оставляет поле за пределами запроса. Для старой
+    // облачной копии это сохраняет различие между датой записи и загрузки.
     fun put(user: Account, row: Recording) = call(library + "/" + row.id,user,"PUT",obj(
-        "title" to row.title,"duration" to row.duration,"document" to checkNotNull(row.local).json())).getString("id")
+        "title" to row.title,"duration" to row.duration,"document" to checkNotNull(row.local).json())
+        .put("recordedAt", row.recordedAt)).getString("id")
+    fun setRecordedAt(user: Account, id: String, seconds: Double) =
+        call("$library/$id/recorded-at", user, "PATCH", obj("recordedAt" to seconds))
     fun remove(user: Account, id: String) {
         if (!call("$library/$id",user,"DELETE").getBoolean("ok")) throw IOException("Кабинет не подтвердил удаление.")
     }
@@ -184,7 +190,7 @@ class Api(private val origin: String = ORIGIN) {
         val fingerprint = file.sha256()
         context.ensureActive()
         val upload = call("/api/v1/uploads",user,"POST",obj("name" to (row.title.take(140) + "." + file.extension),
-            "size" to size, "fingerprint" to fingerprint,"speakers" to speakers))
+            "size" to size, "fingerprint" to fingerprint,"speakers" to speakers).put("recordedAt", row.recordedAt))
         val url = "/api/v1/uploads/" + upload.getString("uploadId")
         var offset = upload.getLong("offset")
         val chunk = upload.getLong("chunkSize")
@@ -209,7 +215,16 @@ data class Price(val row: String, val account: String, val job: String, val kope
 
 /** Network work runs sequentially in the foreground service. The UI can
  * still rename unrelated records; read the latest row at each commit. */
-class Sync(private val db: Library, private val api: Api) {
+class Sync(private val db: Library, private val api: Api, private val audio: UploadAudio) {
+    // Сохраняем дату оригинала на устройстве. Для записей из кабинета
+    // заменяем прежнее время загрузки, только когда источник сообщил дату.
+    private fun Recording.withRecordedAt(entry: JSONObject): Recording {
+        if (owner == null || entry.isNull("recordedAt")) return this
+        val seconds = entry.getDouble("recordedAt")
+        if (cloudRecordedAt == seconds) return this
+        return copy(created = (seconds * 1000).roundToLong(), cloudRecordedAt = seconds)
+    }
+
     private fun accept(user: Account, result: JSONObject, match: String? = null) {
         val entry = result.getJSONObject("entry")
         val text = Transcript.read(result.getJSONObject("document"))
@@ -221,15 +236,15 @@ class Sync(private val db: Library, private val api: Api) {
             if (row?.deleted != null) return
             if (row != null) {
                 db.change(row.id) {
-                    it.copy(cabinet=it.cabinet + (user.id to copy),suppressed=it.suppressed - user.id,
+                    it.withRecordedAt(entry).copy(cabinet=it.cabinet + (user.id to copy),suppressed=it.suppressed - user.id,
                         saved=it.saved ?: System.currentTimeMillis().takeIf { text.cues.isNotEmpty() })
                 }
             } else {
                 // A server localId may refer to a different account's cached
                 // row. Never use it to reveal or overwrite that user's audio.
                 val id = local?.takeIf { db.get(it) == null } ?: UUID.randomUUID().toString()
-                db.add(Recording(entry.getString("title"),id=id,created=(entry.getDouble("created")*1000).toLong(),
-                    duration=entry.getLong("duration"),owner=user.id,cabinet=mapOf(user.id to copy)))
+                db.add(Recording(entry.getString("title"),id=id,created=(entry.getDouble("created")*1000).roundToLong(),
+                    duration=entry.getLong("duration"),owner=user.id,cabinet=mapOf(user.id to copy)).withRecordedAt(entry))
             }
         }
     }
@@ -252,13 +267,26 @@ class Sync(private val db: Library, private val api: Api) {
             if (page.length() == 0) break
             for (i in 0 until page.length()) {
                 context.ensureActive()
-                val entry = page.getJSONObject(i)
+                var entry = page.getJSONObject(i)
                 val id = entry.getString("id")
                 val match = db.items.firstOrNull { it.visible(user.id) &&
                     (it.cloud(user.id)?.id == id || it.id == entry.stringOrNull("localId") || it.jobs[user.id] == id) }
-                if (match?.deleted != null || match?.cloud(user.id)?.let {
-                        it.id == id && it.version == entry.getLong("version") && it.audio == entry.getBoolean("audio")
-                    } == true) continue
+                if (match?.deleted != null) continue
+                // Только новый сервер запрашивает дозаполнение. Скачанное аудио
+                // и локальная расшифровка копии не превращают её в оригинал.
+                if (match != null && match.owner == null && entry.optBoolean("needsRecordedAt")) {
+                    entry = api.setRecordedAt(user, id, match.created / 1000.0)
+                }
+                val cached = match?.cloud(user.id)
+                if (cached != null && cached.id == id && cached.version == entry.getLong("version")
+                    && cached.audio == entry.getBoolean("audio")) {
+                    // Дата не меняет версию текста. Обновляем её из списка,
+                    // не скачивая документ заново и не затирая переименование.
+                    if (match.withRecordedAt(entry) !== match) {
+                        db.change(match.id) { it.withRecordedAt(entry) }
+                    }
+                    continue
+                }
                 accept(user,api.get(user,id), match?.id)
                 if (match?.jobs?.get(user.id) == id) db.change(match.id) { it.copy(jobs=it.jobs - user.id) }
             }
@@ -291,7 +319,8 @@ class Sync(private val db: Library, private val api: Api) {
         // deleted remote document on the next automatic text sync.
         db.change(row.id) {
             it.copy(cabinet=it.cabinet - user.id, suppressed=it.suppressed + user.id,
-                local=it.local ?: copy.text, deleted=if (both) System.currentTimeMillis() else it.deleted)
+                local=it.local ?: copy.text, localEdited=if (it.local == null) copy.version > 0 else it.localEdited,
+                deleted=if (both) System.currentTimeMillis() else it.deleted)
         }
     }
 
@@ -300,7 +329,11 @@ class Sync(private val db: Library, private val api: Api) {
         if (approved != null) check(approved.account == user.id && approved.job == existing && approved.row == row.id) {
             "Задание изменилось. Снова проверьте стоимость."
         }
-        val id = existing ?: api.upload(user,row,checkNotNull(db.audio(row)),speakers,report).also { job ->
+        // Проверка цены и повторный опрос уже созданного задания не требуют
+        // повторного чтения файла или извлечения звука.
+        val id = existing ?: audio.withAudio(checkNotNull(db.audio(row)), report) { file ->
+            api.upload(user, row, file, speakers, report)
+        }.also { job ->
             // Persist first, before any status read, charge or cancellation.
             db.change(row.id) { it.copy(jobs=it.jobs + (user.id to job)) }
         }

@@ -222,7 +222,7 @@ struct LibraryView: View {
             ContentUnavailableView {
                 Label("Пока нет записей", systemImage: "waveform")
             } description: {
-                Text("Запишите звук Mac и микрофона или добавьте аудиофайл.")
+                Text("Запишите звук Mac и микрофона или добавьте аудио- или видеофайл.")
             } actions: {
                 Button(model.isRecording ? "Остановить запись" : "Старт записи") {
                     Task {
@@ -683,35 +683,22 @@ private struct TranscriptParagraphRow: View {
                         .audioFont(.caption, weight: .semibold).foregroundStyle(positive)
                         .lineLimit(1)
                 }
-                // Все исходные позиции доступны и в длинном монологе. Прокрутка
-                // нужна только когда метки шире панели, например при крупном шрифте.
-                ViewThatFits(in: .horizontal) {
-                    timestamps
-                    ScrollView(.horizontal) { timestamps }
+                // В заголовке показываем только начало абзаца. При переходе
+                // используем точное время, даже если на экране целые секунды.
+                let time = Double(paragraph.start) / 1000
+                if hasAudio {
+                    Button(clockLabel(time)) { seek(time) }
+                        .buttonStyle(ActionButtonStyle(.timestamp)).help("Слушать с начала абзаца")
+                        .monospacedDigit().fixedSize()
+                } else {
+                    Text(clockLabel(time)).audioFont(.callout).foregroundStyle(secondary)
+                        .monospacedDigit().fixedSize().padding(.horizontal, 5)
                 }
             }
             Text(paragraph.text).audioFont(.body).textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 19).padding(.vertical, 11)
-    }
-
-    private var timestamps: some View {
-        HStack(spacing: 4) {
-            // Индексы среза принадлежат исходной расшифровке. Позиции для
-            // прослушивания сохраняют миллисекунды даже при одинаковых подписях.
-            ForEach(paragraph.cues.indices, id: \.self) { index in
-                let time = Double(paragraph.cues[index].start) / 1000
-                if hasAudio {
-                    Button(clockLabel(time)) { seek(time) }
-                        .buttonStyle(ActionButtonStyle(.timestamp)).help("Слушать с этого места")
-                } else {
-                    Text(clockLabel(time)).audioFont(.callout).foregroundStyle(secondary)
-                        .padding(.horizontal, 5)
-                }
-            }
-        }
-        .monospacedDigit().fixedSize()
     }
 }
 
@@ -1085,7 +1072,7 @@ struct SettingsView: View {
                     .toggleStyle(.switch).disabled(model.account == nil)
                 Text(model.account == nil
                      ? "Войдите в Audio2TXT, чтобы включить синхронизацию."
-                     : "Раз в две минуты приложение получает и отправляет расшифровки с таймкодами и говорящими для текущего аккаунта. Аудио остаётся на Mac.")
+                     : "При открытии библиотеки и затем каждые две минуты, пока она активна, приложение синхронизирует расшифровки текущего аккаунта. Аудио остаётся на Mac.")
                     .audioFont(.caption).foregroundStyle(secondary)
             }
             Divider()

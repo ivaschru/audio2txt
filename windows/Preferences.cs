@@ -238,10 +238,10 @@ public partial class MainWindow
                 if (owner == null || owner != account?.AccountId) return;
                 if (enabled) prefs.AutoSyncAccounts.Add(owner);
                 else prefs.AutoSyncAccounts.Remove(owner);
-                previousSync = default;
+                _ = CheckAutoSync();
             }).IsEnabled = owner != null;
             Line(owner == null ? "Войдите в Audio2TXT, чтобы включить синхронизацию." :
-                "Раз в две минуты приложение получает и отправляет тексты текущего аккаунта. Аудио остаётся на компьютере.", true);
+                "При открытии библиотеки и каждые две минуты, пока она открыта, приложение получает и отправляет тексты текущего аккаунта. Аудио остаётся на компьютере.", true);
             int[] days = [0, 1, 7, 30, 365];
             Options("Хранить аудио после расшифровки", ["Бессрочно", "1 день", "7 дней", "30 дней", "365 дней"],
                 Array.IndexOf(days, prefs.Retention), i => { prefs.Retention = days[i]; Maintenance(); Refresh(true); });

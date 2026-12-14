@@ -1,11 +1,22 @@
 namespace Audio2TXT;
 
-// Абзац существует только в окне чтения. Храним ссылки на исходные реплики,
-// чтобы любой таймкод в заголовке вёл к своей позиции с точностью до миллисекунды.
-internal sealed record ReadingParagraph(string Speaker, string Text, IReadOnlyList<Cue> Cues)
+// Для чтения, копирования и экспорта строим одни и те же интервалы.
+// В библиотеке и протоколе синхронизации остаётся исходный документ.
+internal sealed record ReadingParagraph(string Speaker, Cue Segment)
 {
-    public static IEnumerable<ReadingParagraph> From(Transcript document)
+    public string Text => Segment.Text;
+
+    public static IEnumerable<ReadingParagraph> From(Transcript document, bool edited = false) =>
+        Segments(document, edited).Select(cue => new ReadingParagraph(document.SpeakerName(cue), cue));
+
+    public static IEnumerable<Cue> Segments(Transcript document, bool edited)
     {
+        // После сохранения в редакторе границы считаются авторскими.
+        if (edited)
+        {
+            foreach (var cue in document.Cues) yield return cue;
+            yield break;
+        }
         var cues = document.Cues;
         int first = 0;
         while (first < cues.Count)
@@ -14,8 +25,13 @@ internal sealed record ReadingParagraph(string Speaker, string Text, IReadOnlyLi
             while (next < cues.Count && Continues(cues[next - 1], cues[next])) next++;
 
             var group = cues.GetRange(first, next - first);
-            yield return new ReadingParagraph(document.SpeakerName(group[0]),
-                string.Join(" ", group.Select(c => c.Text.Trim())), group);
+            // При наложениях последний фрагмент может закончиться раньше
+            // предыдущего. Для субтитров нужен конец всего интервала.
+            yield return group[0] with
+            {
+                End = group.Max(cue => cue.End),
+                Text = string.Join(" ", group.Select(cue => cue.Text.Trim()))
+            };
             first = next;
         }
     }

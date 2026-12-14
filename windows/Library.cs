@@ -20,6 +20,16 @@ internal sealed record Transcript(Dictionary<string, string> Speakers, List<Cue>
         cue.Speaker is { Length: > 0 } key ? Speakers.GetValueOrDefault(key, key) : "";
 }
 
+// В старом API Created — время загрузки. Уточнить дату можно только на
+// серверах, которые явно запрашивают её через NeedsRecordedAt.
+internal sealed record CloudEntry(string Id, string Title, int Duration, double Created, int Version,
+    bool Audio, Guid? LocalId, double? RecordedAt = null, bool? NeedsRecordedAt = null);
+
+internal sealed record DocumentPayload(string Title, int Duration, Transcript? Document,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? RecordedAt);
+internal sealed record UploadPayload(string Name, long Size, string Fingerprint, bool Speakers,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? RecordedAt);
+
 // The text cache must survive logout and remote deletion. A recording
 // imported on this PC can have an independent link for each signed-in user.
 internal sealed class CabinetCopy
@@ -36,7 +46,26 @@ internal sealed class Recording
 {
     public Guid Id { get; set; } = Guid.NewGuid();
     public string Title { get; set; } = "";
-    public DateTimeOffset Created { get; set; } = DateTimeOffset.Now;
+    // Старый индекс может не содержать дату. Текущее время назначаем
+    // при записи или импорте, чтобы чтение индекса не подменяло её.
+    public DateTimeOffset? Created { get; set; }
+    public double? CabinetRecordedAt { get; set; }
+
+    // Копия из кабинета остаётся копией даже после локальной расшифровки.
+    // Имя файла для этого не годится: на исходном ПК тоже можно заново
+    // скачать Cabinet.mp3 после очистки локальной звуковой дорожки.
+    private bool FromCabinet => AccountScope != null;
+    internal double? RecordedAt => FromCabinet ? CabinetRecordedAt : (Created - DateTimeOffset.UnixEpoch)?.TotalSeconds;
+    internal double? MissingDate(CloudEntry entry) =>
+        !FromCabinet && entry.NeedsRecordedAt == true && entry.RecordedAt == null ? RecordedAt : null;
+
+    internal void ApplyRecordedAt(CloudEntry entry)
+    {
+        if (!FromCabinet || entry.RecordedAt is not double date) return;
+        CabinetRecordedAt = date;
+        Created = DateTimeOffset.UnixEpoch.AddSeconds(date);
+    }
+
     public string? AudioName { get; set; }
     public int Duration { get; set; }
     public DateTimeOffset? Transcribed { get; set; }
@@ -64,7 +93,8 @@ internal sealed class Recording
     {
         // A missing server copy never authorizes deleting a downloaded one.
         ServerId = null;
-        ServerVersion = null;
+        // Сохраняем версию с кэшем: ручное деление остаётся и после
+        // удаления серверной копии. При синхронизации сверяется и ServerId.
         CloudDeleted = true;
         CloudAudio = false;
     }
@@ -74,8 +104,24 @@ internal sealed class Recording
     [JsonIgnore] public string TrashLabel => $"{Title}  ·  до {Expires:dd.MM.yyyy HH:mm}";
     [JsonIgnore] public string CloudMark => ServerId is null ? "" : "☁";
     [JsonIgnore] public bool HasTranscript => Local is not null || Cabinet is not null;
-    [JsonIgnore] public string Subtitle => $"{Created:dd.MM.yyyy HH:mm}  ·  {TimeSpan.FromMilliseconds(Duration):hh\\:mm\\:ss}";
+    [JsonIgnore] public string Subtitle => (Created is { } date ? $"{date.ToLocalTime():dd.MM.yyyy HH:mm}  ·  " : "")
+        + TimeSpan.FromMilliseconds(Duration).ToString(@"hh\:mm\:ss");
     [JsonIgnore] public string State => JobId is not null ? "Обработка в облаке" : HasTranscript ? "Готово" : "Аудио";
+}
+
+// Скрытое окно не синхронизирует библиотеку. Сброс расписания позволяет
+// при возвращении проверить её сразу, даже если двух минут ещё не прошло.
+internal sealed class AutoSyncSchedule
+{
+    private DateTimeOffset next;
+
+    public bool TryStart(DateTimeOffset now, bool enabledAndVisible, bool busy)
+    {
+        if (!enabledAndVisible) { next = default; return false; }
+        if (busy || now < next) return false;
+        next = now.AddMinutes(2);
+        return true;
+    }
 }
 
 internal sealed class Settings
@@ -186,6 +232,7 @@ internal sealed class Library
         }
         var item = new Recording
         {
+            Created = DateTimeOffset.Now,
             Title = Path.GetFileNameWithoutExtension(source),
             AudioName = "audio" + extension
         };

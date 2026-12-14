@@ -6,7 +6,12 @@ struct CloudEntry: Codable {
     let id: String
     let title: String
     let duration: Int
+    // created есть и у старых записей, где это время загрузки. Только
+    // recordedAt подтверждает дату записи. Без needsRecordedAt старый
+    // сервер не объявлял поддержку дополнения даты через PATCH.
     let created: Double
+    let recordedAt: Double?
+    let needsRecordedAt: Bool?
     let version: Int
     let audio: Bool
     // Present only when this account previously uploaded a native document.
@@ -165,11 +170,24 @@ final class Cloud {
         return safe
     }
 
-    func saveText(id: UUID, title: String, duration: Int, document: Transcript,
+    func saveText(id: UUID, title: String, duration: Int, recordedAt: Double?, document: Transcript,
                   account: CloudAccount) async throws -> CloudEntry {
-        struct Payload: Encodable { let title: String; let duration: Int; let document: Transcript }
-        let data = try JSONEncoder().encode(Payload(title: title, duration: duration, document: document))
+        struct Payload: Encodable {
+            let title: String
+            let duration: Int
+            let recordedAt: Double?
+            let document: Transcript
+        }
+        let data = try JSONEncoder().encode(Payload(title: title, duration: duration,
+                                                    recordedAt: recordedAt, document: document))
         return try await send("/api/v1/macos/library/\(id.uuidString.lowercased())", method: "PUT", data: data, account: account)
+    }
+
+    // У старой записи мог измениться текст в веб-редакторе. Дополняем
+    // только дату по идентификатору задания, без повторного PUT текста.
+    func setRecordedAt(_ recordedAt: Double, for id: String, account: CloudAccount) async throws -> CloudEntry {
+        let data = try JSONEncoder().encode(["recordedAt": recordedAt])
+        return try await send("/api/v1/macos/library/\(id)/recorded-at", method: "PATCH", data: data, account: account)
     }
 
     func job(_ id: String, account: CloudAccount) async throws -> CloudJob {
@@ -181,7 +199,8 @@ final class Cloud {
         let _: Result = try await send("/api/v1/macos/jobs/\(id)/start", method: "POST", account: account)
     }
 
-    func upload(_ file: URL, title: String, distinguishSpeakers: Bool, account: CloudAccount, progress: (Double) -> Void) async throws -> String {
+    func upload(_ file: URL, title: String, recordedAt: Double?, distinguishSpeakers: Bool,
+                account: CloudAccount, progress: (Double) -> Void) async throws -> String {
         struct Upload: Decodable { let uploadId: String; let offset: Int; let chunkSize: Int }
         struct Offset: Decodable { let offset: Int }
         struct Finished: Decodable { let jobId: String }
@@ -193,10 +212,12 @@ final class Cloud {
             while let block = try handle.read(upToCount: 1024 * 1024), !block.isEmpty { hash.update(data: block) }
             return hash.finalize().map { String(format: "%02x", $0) }.joined()
         }.value
-        let fields = try JSONSerialization.data(withJSONObject: [
+        var metadata: [String: Any] = [
             "name": String(title.prefix(140)) + "." + file.pathExtension,
             "size": size, "fingerprint": fingerprint, "speakers": distinguishSpeakers
-        ])
+        ]
+        if let recordedAt { metadata["recordedAt"] = recordedAt }
+        let fields = try JSONSerialization.data(withJSONObject: metadata)
         let upload: Upload = try await send("/api/v1/uploads", method: "POST", data: fields, account: account)
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }

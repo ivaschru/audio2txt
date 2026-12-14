@@ -27,6 +27,33 @@ private fun <T> JSONArray.list(read: (Int) -> T): List<T> = List(length(), read)
 
 data class Transcript(val speakers: Map<String, String>, val cues: List<Cue>) {
     fun json() = obj("speakers" to JSONObject(speakers), "cues" to JSONArray(cues.map { it.json() }))
+    // Одинаковая проекция для карточки, поиска, буфера и всех экспортов.
+    // Сравниваем соседние исходные интервалы, а не конец всего абзаца.
+    // При вложенных репликах конец субтитра должен покрывать их все.
+    fun paragraphs(): Transcript {
+        val result = mutableListOf<Cue>()
+        var first = 0
+        while (first < cues.size) {
+            val cue = cues[first]
+            var next = first + 1
+            var end = cue.end
+            val text = StringBuilder(cue.text.trim())
+            while (next < cues.size && !cue.speaker.isNullOrBlank()) {
+                val previous = cues[next - 1]
+                val part = cues[next]
+                val tail = previous.text.trimEnd().trimEnd('»','”','’','"','\'',')',']').trimEnd()
+                if (part.speaker != cue.speaker || part.start - previous.end > 3000 ||
+                    (tail.isNotEmpty() && tail.last() in ".!?…")) break
+                text.append(' ').append(part.text.trim())
+                end = maxOf(end, part.end)
+                next++
+            }
+            result += cue.copy(text=text.toString(),end=end)
+            first = next
+        }
+        return copy(cues=result)
+    }
+
     companion object {
         fun read(value: JSONObject): Transcript {
             val names = value.optJSONObject("speakers")?.mapValues { o, k -> o.getString(k) }.orEmpty()
@@ -62,13 +89,30 @@ data class Recording(
     val owner: String? = null,
     val cabinet: Map<String,CabinetCopy> = emptyMap(),
     val jobs: Map<String,String> = emptyMap(),
-    val suppressed: Set<String> = emptySet()
+    val suppressed: Set<String> = emptySet(),
+    // Для копии из кабинета created мог означать момент загрузки. Только явная
+    // дата от сервера разрешает передавать её при повторной отправке. Храним
+    // исходные секунды отдельно, чтобы не терять дробную часть при пересылке.
+    val cloudRecordedAt: Double? = null,
+    // При удалении из кабинета его единственный текст может перейти в local.
+    // Тогда у нас уже не будет версии документа, сохраняем признак отдельно.
+    val localEdited: Boolean = false
 ) {
+    val recordedAt: Double? get() = if (owner == null) created / 1000.0 else cloudRecordedAt
     fun visible(account: String?) = owner == null || owner == account
     fun cloud(account: String?) = account?.let { cabinet[it] }
     fun text(account: String?, preferCloud: Boolean = false): Transcript? {
         val remote = cloud(account)?.text
         return if (preferCloud) remote ?: local else local ?: remote
+    }
+
+    fun readingText(account: String?, preferCloud: Boolean = false): Transcript? {
+        val remote = cloud(account)
+        val selected = text(account, preferCloud) ?: return null
+        // Ненулевая версия кабинета означает правку в редакторе. Уважать
+        // её надо только на вкладке этого документа, независимо от локального.
+        val edited = if (remote != null && (preferCloud || local == null)) remote.version > 0 else localEdited
+        return if (edited) selected else selected.paragraphs()
     }
 
     /** This projection is also the boundary for the UI. Never send another
@@ -80,8 +124,12 @@ data class Recording(
             "cloud" to (remote != null), "hasLocal" to (local != null),
             "cloudAudio" to (remote?.audio == true), "job" to (account != null && account in jobs))
         if (detail) {
-            result.put("document", text(account)?.json())
-            if (remote != null && local != null && remote.text != local) result.put("alternative", remote.text.json())
+            val primary = readingText(account)
+            result.put("document", primary?.json())
+            if (remote != null && local != null) {
+                val alternative = readingText(account, preferCloud=true)
+                if (alternative != primary) result.put("alternative", alternative?.json())
+            }
         }
         return result
     }
@@ -89,7 +137,8 @@ data class Recording(
     fun json() = obj("id" to id, "title" to title, "created" to created, "duration" to duration,
         "file" to file, "local" to local?.json(), "saved" to saved, "deleted" to deleted,
         "owner" to owner, "cabinet" to JSONObject(cabinet.mapValues { it.value.json() }),
-        "jobs" to JSONObject(jobs), "suppressed" to JSONArray(suppressed))
+        "jobs" to JSONObject(jobs), "suppressed" to JSONArray(suppressed), "cloudRecordedAt" to cloudRecordedAt,
+        "localEdited" to localEdited)
 
     companion object {
         fun read(o: JSONObject): Recording {
@@ -99,7 +148,8 @@ data class Recording(
                 o.longOrNull("saved"), o.longOrNull("deleted"), o.stringOrNull("owner"),
                 o.optJSONObject("cabinet")?.mapValues { v,k -> CabinetCopy.read(v.getJSONObject(k)) }.orEmpty(),
                 o.optJSONObject("jobs")?.mapValues { v,k -> v.getString(k) }.orEmpty(),
-                skipped.list { skipped.getString(it) }.toSet())
+                skipped.list { skipped.getString(it) }.toSet(),
+                if (o.isNull("cloudRecordedAt")) null else o.getDouble("cloudRecordedAt"), o.optBoolean("localEdited"))
         }
     }
 }

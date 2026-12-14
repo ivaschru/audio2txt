@@ -90,6 +90,10 @@ internal sealed class LocalEngine(string root)
         }
     }
 
+    // Для облака нужен только декодер из дистрибутива, без загрузки моделей.
+    public Task ExtractAudioAsync(string audio, NAudio.Wave.WaveFileWriter wave) =>
+        PortableTranscriber.ExtractAudioAsync(Resources, root, audio, wave);
+
     public async Task<Transcript> RecognizeAsync(string audio, bool speakers)
     {
         await EnsureReadyAsync();

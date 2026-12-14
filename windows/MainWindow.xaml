@@ -111,22 +111,10 @@
                                     <DockPanel Margin="0,0,0,5">
                                         <TextBlock Text="{Binding Speaker}" FontWeight="SemiBold" Opacity="0.8"
                                                    MaxWidth="180" TextWrapping="Wrap" VerticalAlignment="Center"/>
-                                        <!-- Длинная цепочка таймкодов прокручивается отдельно от текста. -->
-                                        <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled"
-                                                      Focusable="False">
-                                            <ItemsControl ItemsSource="{Binding Cues}">
-                                                <ItemsControl.ItemsPanel>
-                                                    <ItemsPanelTemplate><StackPanel Orientation="Horizontal"/></ItemsPanelTemplate>
-                                                </ItemsControl.ItemsPanel>
-                                                <ItemsControl.ItemTemplate>
-                                                    <DataTemplate>
-                                                        <Button Content="{Binding Time}" Click="TimeClick" Padding="6,3" Margin="6,0,0,0"
-                                                                FontSize="{DynamicResource SmallSize}" Foreground="{DynamicResource Accent}"
-                                                                ToolTip="Воспроизвести с этой реплики"/>
-                                                    </DataTemplate>
-                                                </ItemsControl.ItemTemplate>
-                                            </ItemsControl>
-                                        </ScrollViewer>
+                                        <Button DataContext="{Binding Segment}" Content="{Binding Time}" Click="TimeClick"
+                                                Padding="6,3" Margin="6,0,0,0" HorizontalAlignment="Left"
+                                                FontSize="{DynamicResource SmallSize}" Foreground="{DynamicResource Accent}"
+                                                ToolTip="Воспроизвести с начала абзаца"/>
                                     </DockPanel>
                                     <TextBlock Text="{Binding Text}" TextWrapping="Wrap"/>
                                 </StackPanel>

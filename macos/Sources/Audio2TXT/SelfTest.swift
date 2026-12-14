@@ -83,6 +83,7 @@ enum SelfTest {
         try checkExport(input)
         try checkCopyTranscriptPath(input, in: directory)
         try checkRemoval(input, in: directory)
+        try checkRecordingDates(input, in: directory)
         try checkRetention(input, in: directory)
         try checkTrashRetention(input, in: directory)
         try checkMeterCadence()
@@ -467,6 +468,44 @@ enum SelfTest {
         }
     }
 
+    private static func checkRecordingDates(_ text: Transcript, in directory: URL) throws {
+        let root = directory.appendingPathComponent("recording-dates")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        let owner = "test"
+        let link = Item.Remote(id: "old", version: 3, audio: true)
+        let original = Item(title: "На Mac", created: Date(timeIntervalSince1970: 1_700_000_000.25),
+                            duration: 10, localText: text)
+        let cache = Item(title: "Из кабинета", created: Date(timeIntervalSince1970: 1_800_000_000),
+                         duration: 10, audioFile: "cabinet.mp3", cabinetTexts: [owner: text],
+                         accountScope: owner, links: [owner: link])
+        let payload = #"{"id":"old","title":"Тест","duration":10000,"created":1800000000,"version":3,"audio":true"#
+        func decode(_ suffix: String) throws -> CloudEntry {
+            try JSONDecoder().decode(CloudEntry.self, from: Data((payload + suffix + "}").utf8))
+        }
+        let legacy = try decode("")
+        let missing = try decode(#","needsRecordedAt":true"#)
+        let restored = try decode(#","recordedAt":1600000000.75,"needsRecordedAt":false"#)
+        guard original.missingDate(for: legacy) == nil, original.missingDate(for: restored) == nil,
+              original.missingDate(for: missing) == 1_700_000_000.25,
+              cache.recordedAt == nil, cache.missingDate(for: missing) == nil else {
+            throw AppError.message("Неверно выбран источник даты старой записи.")
+        }
+
+        // Старую копию с тем же номером версии нужно переместить по дате
+        // без изменения текста. Проверяем и сохранённый порядок после запуска.
+        try JSONEncoder().encode([cache, original]).write(to: root.appendingPathComponent("library.json"))
+        let library = Library(libraryRoot: root, restoreAccount: false)
+        try library.refreshMetadata(for: cache, from: restored, owner: owner)
+        let saved = Library(libraryRoot: root, restoreAccount: false)
+        guard saved.items.map(\.id) == [original.id, cache.id], let copy = saved.items.last,
+              copy.created.timeIntervalSince1970 == 1_600_000_000.75, copy.recordedAt == restored.recordedAt,
+              copy.missingDate(for: missing) == nil, copy.cabinetTexts[owner] == text,
+              copy.links[owner]?.version == link.version,
+              saved.cabinetText(for: copy) == text.withCabinetVersion(link.version) else {
+            throw AppError.message("Не обновилась дата копии без изменения версии расшифровки.")
+        }
+    }
+
     private static func checkRetention(_ text: Transcript, in directory: URL) throws {
         let root = directory.appendingPathComponent("retention")
         let now = Date()
@@ -669,6 +708,16 @@ enum SelfTest {
         guard player.isPlaying, player.currentTime == 24 else {
             throw AppError.message("Не сработал переход по таймкоду.")
         }
+        // Изменение выделения в списке и его снятие должны остановить
+        // активный плеер, даже если пользователь не трогал ползунок.
+        for next: UUID? in [UUID(), nil] {
+            library.selected = next
+            guard !player.isPlaying, !library.playing, library.position == 0 else {
+                throw AppError.message("При выходе из записи продолжает играть звук.")
+            }
+            library.selected = item.id
+            library.seek(item, time: 24, autoplay: true)
+        }
         library.editPlaybackPosition(item, editing: true)
         library.setPlaybackPosition(item, time: 28)
         library.selected = nil
@@ -694,19 +743,43 @@ enum SelfTest {
         ])
         let rows = document.readingParagraphs
         guard rows.map(\.text) == ["Говорил с ним.", "«Закончил?»", "Ещё слово", "После паузы", "Ответ", "Раз", "Два"],
+              rows.map(\.start) == [0, 18_000, 19_000, 27_001, 28_000, 29_000, 30_000],
               rows.flatMap(\.cues) == document.cues,
               rows[0].cues.map(\.start) == [0, 15_021],
               rows[2].cues.map(\.start) == [19_000, 23_000] else {
             throw AppError.message("Неверные границы абзацев или потеряны таймкоды.")
         }
 
-        // В субтитрах остаются отдельные интервалы даже для одной фразы.
-        let export = TranscriptExport(document, title: "Тест", includeSpeakers: false, includeTimes: false)
+        // У ручной версии должны сохраниться оба интервала даже при
+        // совпадении текста с автоматически полученной расшифровкой.
+        let edited = document.withCabinetVersion(1)
+        let manualExport = TranscriptExport(edited, title: "Тест", includeSpeakers: false, includeTimes: true)
+        guard edited.readingParagraphs.map(\.start) == document.cues.map(\.start),
+              edited.joinedCues == document.cues, manualExport.plainText.contains("[00:00:15.021]"),
+              document.withCabinetVersion(0).joinedCues == document.joinedCues else {
+            throw AppError.message("Не сохранилась ручная разбивка из кабинета.")
+        }
+
+        // Объединяем по идентификатору до применения настройки показа имён.
+        // Вложенный интервал не должен сокращать длительность всей фразы.
+        let overlap = Transcript(speakers: document.speakers, cues: [
+            .init(start: 500, end: 4_000, speaker: "a", text: "Длинная"),
+            .init(start: 2_000, end: 3_000, speaker: "a", text: "фраза.")
+        ])
+        guard overlap.joinedCues == [.init(start: 500, end: 4_000, speaker: "a", text: "Длинная фраза.")],
+              document.joinedCues.map(\.start) == rows.map(\.start) else {
+            throw AppError.message("Неверные границы объединённых фраз.")
+        }
+        let export = TranscriptExport(document, title: "Тест", includeSpeakers: false, includeTimes: true)
         let srt = String(decoding: try export.data(for: .srt), as: UTF8.self)
         let vtt = String(decoding: try export.data(for: .vtt), as: UTF8.self)
-        guard srt.contains("\n2\n00:00:15,021 --> 00:00:18,000"),
-              vtt.contains("\n2\n00:00:15.021 --> 00:00:18.000") else {
-            throw AppError.message("Группировка на экране изменила интервалы субтитров.")
+        let json = try JSONSerialization.jsonObject(with: export.data(for: .json)) as? [String: Any]
+        let cues = json?["cues"] as? [[String: Any]]
+        guard srt.hasPrefix("1\n00:00:00,000 --> 00:00:18,000\nГоворил с ним.\n\n2\n00:00:18,000"),
+              vtt.hasPrefix("WEBVTT\n\n1\n00:00:00.000 --> 00:00:18.000\nГоворил с ним.\n\n2\n00:00:18.000"),
+              export.plainText.hasPrefix("[00:00:00.000] Говорил с ним.\n\n[00:00:18.000]"),
+              cues?.count == rows.count, cues?.first?["end_ms"] as? Int == 18_000 else {
+            throw AppError.message("В экспорт вернулись технические разрывы фразы.")
         }
     }
 

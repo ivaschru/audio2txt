@@ -72,6 +72,7 @@ i { font-style:normal; }
 .spread { justify-content:space-between; }
 .stack { display:grid; gap:13px; }
 .home { gap:21px; }
+.refresh-hint { color:var(--accent); text-align:center; font-size:14px; padding:6px 0 15px; }
 .panel {
     background:var(--card); border:1px solid var(--stroke); border-radius:var(--round);
     padding:17px; display:grid; gap:13px;
@@ -117,8 +118,6 @@ details summary { cursor:pointer; min-height:42px; padding:9px 0; font-weight:65
 .cue { display:grid; min-width:0; gap:4px; }
 .cue-meta { min-height:26px; gap:10px; color:var(--accent); font-size:13px; }
 .cue-meta b { flex:none; max-width:50%; overflow-wrap:anywhere; }
-.cue-times { overflow-x:auto; }
-.cue-times > * { flex:none; }
 .cue .stamp { min-height:32px; min-width:0; color:inherit; padding-right:4px; font-weight:650; }
 .cue p { user-select:text; line-height:1.5; }
 .segment { background:var(--card); display:grid; grid-template-columns:repeat(2,1fr); gap:3px; border-radius:12px; padding:3px; }

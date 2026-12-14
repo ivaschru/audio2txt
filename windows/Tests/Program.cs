@@ -24,6 +24,47 @@ if (args is ["serve", string resources, string models, string audio])
     return;
 }
 
+if (args is ["extract", string assets, string sourcePath, string destination])
+{
+    // Tests/parity.cjs подменяет только транспорт WebView2 и сеть. Обычный
+    // клиент получает те же сообщения от комплектного декодера.
+    using var origin = new EngineOrigin(assets, assets, sourcePath);
+    Console.WriteLine(origin.Page.AbsoluteUri);
+    string? temporaryPath = null;
+    try
+    {
+        await CloudAudio.UploadAsync(sourcePath, async wave =>
+        {
+            while (await Console.In.ReadLineAsync() is { Length: > 0 } line)
+            {
+                using var request = JsonDocument.Parse(line);
+                var msg = request.RootElement;
+                if (msg.GetProperty("type").GetString() == "extracted") return;
+                var bytes = msg.GetProperty("bytes").GetBytesFromBase64();
+                wave.Write(bytes, 0, bytes.Length);
+                Console.WriteLine(JsonSerializer.Serialize(new { id = msg.GetProperty("id") }));
+            }
+            throw new EndOfStreamException();
+        }, path =>
+        {
+            Require(path != sourcePath && Path.GetExtension(path) == ".wav", "video reached upload");
+            temporaryPath = path;
+            File.Copy(path, destination);
+            return Task.FromResult("job");
+        });
+    }
+    catch (EndOfStreamException)
+    {
+        // При ошибке декодера тест закрывает канал вместо сообщения
+        // extracted. Даже непустой, но незавершённый WAV отправлять нельзя.
+        Environment.ExitCode = 1;
+        return;
+    }
+    Require(!File.Exists(temporaryPath) && File.Exists(sourcePath), "cloud extraction cleanup");
+    Console.WriteLine("""{"type":"saved"}""");
+    return;
+}
+
 if (args is ["models", string resourcesPath, string modelPath])
 {
     // Match against an existing read-only Mac cache without creating markers.
@@ -39,6 +80,7 @@ var temporary = Directory.CreateTempSubdirectory("Audio2TXT-tests-");
 try
 {
     SelfTest.Run(null);
+    Console.WriteLine("OK visible library sync, recording date, legacy API, payloads, paragraph and subtitle boundaries");
     Console.WriteLine("OK playback scrub, paused seek, cancellation, keyboard and source reset");
     Console.WriteLine("OK 120 cues TXT, CSV, JSON, SRT, VTT, DOCX");
     var dir = temporary.FullName;
@@ -150,6 +192,39 @@ try
     Require(saves.Values[^1] == 100 && saves.Values.SequenceEqual(saves.Values.Order()), "save progress");
     Console.WriteLine("OK 3s WAV, 44.1/48/32 kHz, two app tones, mic, gap, device change and progress");
 
+
+    var original = Path.Combine(dir, "Audio.wav");
+    Require(await CloudAudio.UploadAsync(original, _ => throw new Exception("WAV recoded"),
+        path => Task.FromResult(path)) == original && File.Exists(original), "WAV unchanged");
+    // У переименованного MP4 проверяем обе ветви отказа: без дорожки
+    // загрузка не вызывается, при сетевой ошибке временный WAV удаляется.
+    var disguised = Path.Combine(dir, "video.mp3");
+    File.WriteAllBytes(disguised, [0, 0, 0, 20, 102, 116, 121, 112, 105, 115, 111, 109]);
+    string? sent = null;
+    try
+    {
+        await CloudAudio.UploadAsync(disguised, _ => Task.CompletedTask, path => Task.FromResult(sent = path));
+        throw new Exception("empty WAV accepted");
+    }
+    catch (InvalidDataException) { }
+    Require(sent == null && File.Exists(disguised), "empty extraction must not upload video");
+    try
+    {
+        await CloudAudio.UploadAsync(disguised, wave =>
+        {
+            wave.Write([1, 0, 2, 0], 0, 4);
+            return Task.CompletedTask;
+        }, path =>
+        {
+            sent = path;
+            using var wav = new NAudio.Wave.WaveFileReader(path);
+            Require(wav.WaveFormat.SampleRate == 16000 && wav.Length == 4, "complete mono WAV");
+            throw new HttpRequestException();
+        });
+    }
+    catch (HttpRequestException) { }
+    Require(sent != null && !File.Exists(sent) && File.Exists(disguised), "upload failure cleanup");
+    Console.WriteLine("OK direct WAV, disguised video, empty track and failed upload cleanup");
 
     // Upgrade the previous single-account format in isolation. Expiry must
     // preserve cached cloud content and must never follow the import source.

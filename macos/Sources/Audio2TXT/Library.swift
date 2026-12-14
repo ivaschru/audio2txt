@@ -12,6 +12,10 @@ struct Item: Codable, Identifiable {
     var localText: Transcript?
     var cabinetTexts: [String: Transcript] = [:]
     var accountScope: String?
+    // У старых копий из кабинета created — время загрузки. Храним отдельно
+    // подтверждённую дату, чтобы при повторной отправке скачанного аудио
+    // не выдать это время за дату создания. Старый индекс читается без поля.
+    var cabinetRecordedAt: Double?
     var links: [String: Remote] = [:]
     var cloudJobs: [String: String] = [:]
     // Optional fields keep old library.json files readable. A trashed item's
@@ -23,6 +27,9 @@ struct Item: Codable, Identifiable {
     var eraseRequested: Bool?
     var erasedAt: Date?
     var removedCabinetOwners: Set<String>?
+    // При удалении из кабинета ссылка исчезает, но сохранённая на Mac
+    // копия должна по-прежнему учитывать ручную разбивку редактора.
+    var detachedCabinetVersions: [String: Int]?
     var transcriptionSavedAt: Date?
     // Persist exact app-owned names when the index stops offering playback.
     // If file removal is interrupted, the same cleanup can finish later.
@@ -35,6 +42,24 @@ struct Item: Codable, Identifiable {
     }
 
     var durationMs: Int { Int((duration * 1000).rounded()) }
+
+    // В API, в отличие от JSONEncoder для Date, начало отсчёта — 1970 год.
+    var recordedAt: Double? {
+        accountScope == nil ? created.timeIntervalSince1970 : cabinetRecordedAt
+    }
+
+    func missingDate(for entry: CloudEntry) -> Double? {
+        // Только исходная библиотека знает дату старой записи. Скачивание
+        // cabinet.mp3 или локальная расшифровка копии её не подтверждает.
+        guard accountScope == nil, entry.needsRecordedAt == true else { return nil }
+        return recordedAt
+    }
+
+    mutating func applyRecordedAt(_ entry: CloudEntry) {
+        guard accountScope != nil, let date = entry.recordedAt else { return }
+        cabinetRecordedAt = date
+        created = Date(timeIntervalSince1970: date)
+    }
 
     mutating func moveToTrash(at date: Date) {
         trashedAt = date
@@ -127,6 +152,7 @@ final class Library: ObservableObject {
     // в том числе если аудиофайл ещё ни разу не открывали.
     private var resumeAfterScrub: Bool?
     private var playerTimer: Timer?
+    private var libraryVisible = false
     private var automaticSyncTask: Task<Void, Never>?
     private var retentionTask: Task<Void, Never>?
     var onRecording: ((Bool) -> Void)?
@@ -177,7 +203,8 @@ final class Library: ObservableObject {
     func cabinetText(for item: Item) -> Transcript? {
         // Keep each account's downloaded text separate from the local original.
         guard let owner = account?.accountId ?? item.accountScope else { return nil }
-        return item.cabinetTexts[owner]
+        let version = item.detachedCabinetVersions?[owner] ?? item.links[owner]?.version
+        return item.cabinetTexts[owner]?.withCabinetVersion(version)
     }
 
     var activeItem: Item? { visibleItems.first { $0.id == selected } }
@@ -216,7 +243,6 @@ final class Library: ObservableObject {
 
     func startBackgroundMaintenance() {
         applyTrashRetention()
-        restartAutomaticSync()
         applyAudioRetention(audioRetention)
         retentionTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -240,11 +266,22 @@ final class Library: ObservableObject {
         restartAutomaticSync()
     }
 
+    func setLibraryVisible(_ visible: Bool) {
+        // Открытие окна и активация приложения часто приходят вместе.
+        // Один переход к видимой библиотеке запускает один цикл обмена.
+        guard visible != libraryVisible else { return }
+        libraryVisible = visible
+        restartAutomaticSync()
+    }
+
     private func restartAutomaticSync() {
-        automaticSyncTask?.cancel()
-        automaticSyncTask = nil
-        guard let id = account?.accountId, automaticSyncEnabled else { return }
+        let previous = automaticSyncTask
+        previous?.cancel()
+        guard libraryVisible, let id = account?.accountId, automaticSyncEnabled else { return }
         automaticSyncTask = Task { [weak self] in
+            // После быстрого ухода в фон и возврата ждём освобождения
+            // syncBusy отменённым запросом, иначе пропустим первый опрос.
+            await previous?.value
             while !Task.isCancelled {
                 guard let self, self.account?.accountId == id, self.automaticSyncEnabled else { return }
                 // Pull first to see deletions made in the cabinet. A failed
@@ -392,7 +429,11 @@ final class Library: ObservableObject {
         // Keep the local text and the already downloaded cabinet version in
         // their original account boundaries. Bulk upload must not send the
         // local text back unless the user chooses the individual action.
-        item.links.removeValue(forKey: owner)
+        if let link = item.links.removeValue(forKey: owner), link.version > 0 {
+            var versions = item.detachedCabinetVersions ?? [:]
+            versions[owner] = link.version
+            item.detachedCabinetVersions = versions
+        }
         item.removedCabinetOwners = (item.removedCabinetOwners ?? []).union([owner])
     }
 
@@ -616,7 +657,7 @@ final class Library: ObservableObject {
 
     func importAudio() async {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.audio]
+        panel.allowedContentTypes = [.audio, .movie]
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         guard await panel.begin() == .OK, let source = panel.url else { return }
@@ -860,7 +901,7 @@ final class Library: ObservableObject {
             working[item.id] = "Загружаем текст"
             do {
                 let entry = try await cloud.saveText(id: item.id, title: item.title,
-                    duration: item.durationMs, document: text, account: current)
+                    duration: item.durationMs, recordedAt: item.recordedAt, document: text, account: current)
                 // A lost response can conceal a newer edited cloud copy. A
                 // negative cache revision makes the next pull fetch that copy.
                 try update(item.id) {
@@ -893,17 +934,22 @@ final class Library: ObservableObject {
                 try Task.checkCancellation()
                 let page = try await cloud.entries(account: current, after: after)
                 guard !page.isEmpty else { break }
-                for entry in page {
+                for var entry in page {
                     try Task.checkCancellation()
                     present.insert(entry.id)
                     let match = items.first { $0.links[current.accountId]?.id == entry.id ||
                         $0.cloudJobs[current.accountId] == entry.id || $0.id == entry.localId }
                     if match?.trashedAt != nil { continue }
+                    // Дата не меняет версию текста. Сначала дополняем дату
+                    // старого задания, затем решаем, нужен ли новый документ.
+                    // При ошибке PATCH всё ещё можно получить правки текста.
+                    if let date = match?.missingDate(for: entry) {
+                        do { entry = try await cloud.setRecordedAt(date, for: entry.id, account: current) }
+                        catch { problems.append("\(entry.title) — \(error.localizedDescription)") }
+                    }
                     do {
                         if let match, match.links[current.accountId]?.version == entry.version {
-                            if match.links[current.accountId]?.audio != entry.audio {
-                                try update(match.id) { $0.links[current.accountId]?.audio = entry.audio }
-                            }
+                            try refreshMetadata(for: match, from: entry, owner: current.accountId)
                             continue
                         }
                         let result = try await cloud.document(entry.id, account: current)
@@ -939,6 +985,17 @@ final class Library: ObservableObject {
         }
     }
 
+    func refreshMetadata(for item: Item, from entry: CloudEntry, owner: String) throws {
+        // Другой клиент мог восстановить дату без правок текста. Обновляем
+        // порядок библиотеки той же транзакцией, не скачивая текст и аудио.
+        let newDate = item.accountScope != nil && entry.recordedAt != nil && item.cabinetRecordedAt != entry.recordedAt
+        guard newDate || item.links[owner]?.audio != entry.audio else { return }
+        try update(item.id) {
+            $0.applyRecordedAt(entry)
+            $0.links[owner]?.audio = entry.audio
+        }
+    }
+
     private func accept(_ result: CloudDocument, account: CloudAccount, matching item: Item?) throws {
         let entry = result.entry
         let link = Item.Remote(id: entry.id, version: entry.version, audio: entry.audio)
@@ -947,9 +1004,11 @@ final class Library: ObservableObject {
                 // A cloud-only cache follows the cabinet title. A local
                 // recording keeps its separately editable local title.
                 if $0.accountScope != nil { $0.title = entry.title }
+                $0.applyRecordedAt(entry)
                 if $0.audioFile == nil { $0.duration = Double(entry.duration) / 1000 }
                 $0.links[account.accountId] = link
                 $0.cabinetTexts[account.accountId] = result.document
+                $0.detachedCabinetVersions?.removeValue(forKey: account.accountId)
                 $0.removedCabinetOwners?.remove(account.accountId)
                 if $0.cloudJobs[account.accountId] == entry.id {
                     $0.transcriptionSavedAt = Date()
@@ -958,9 +1017,10 @@ final class Library: ObservableObject {
             }
         } else {
             try transaction {
-                $0.append(Item(title: entry.title, created: Date(timeIntervalSince1970: entry.created),
+                $0.append(Item(title: entry.title, created: Date(timeIntervalSince1970: entry.recordedAt ?? entry.created),
                                duration: Double(entry.duration) / 1000, cabinetTexts: [account.accountId: result.document],
-                               accountScope: account.accountId, links: [account.accountId: link]))
+                               accountScope: account.accountId, cabinetRecordedAt: entry.recordedAt,
+                               links: [account.accountId: link]))
             }
         }
     }
@@ -999,9 +1059,13 @@ final class Library: ObservableObject {
                 job = prior
                 if submit { try await cloud.start(job, account: current) }
             } else {
-                working[item.id] = "Отправляем звук"
-                job = try await cloud.upload(file, title: item.title, distinguishSpeakers: speakers, account: current) { [weak self] fraction in
-                    self?.working[item.id] = "Отправляем звук · \(Int(fraction * 100))%"
+                working[item.id] = "Готовим звук"
+                job = try await AudioImport.withUploadAudio(from: file) { audio in
+                    working[item.id] = "Отправляем звук"
+                    return try await cloud.upload(audio, title: item.title, recordedAt: item.recordedAt,
+                                                  distinguishSpeakers: speakers, account: current) { [weak self] fraction in
+                        self?.working[item.id] = "Отправляем звук · \(Int(fraction * 100))%"
+                    }
                 }
                 try update(item.id) { $0.cloudJobs[current.accountId] = job }
             }

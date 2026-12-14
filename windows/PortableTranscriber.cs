@@ -1,3 +1,4 @@
+using NAudio.Wave;
 using System.Text.Json;
 using System.Windows.Interop;
 using Microsoft.Web.WebView2.Core;
@@ -15,6 +16,16 @@ internal static class PortableTranscriber
         bool speakers, IProgress<EngineProgress>? progress = null)
     {
         using var inference = new NativeInference(resources, models);
+        return await RunAsync(resources, models, audio, speakers, progress, inference, null)
+            ?? throw new InvalidDataException("Движок не вернул расшифровку.");
+    }
+
+    internal static Task ExtractAudioAsync(string resources, string models, string audio, WaveFileWriter wave) =>
+        RunAsync(resources, models, audio, false, null, null, wave);
+
+    private static async Task<Transcript?> RunAsync(string resources, string models, string audio,
+        bool speakers, IProgress<EngineProgress>? progress, NativeInference? inference, WaveFileWriter? wave)
+    {
         using var origin = new EngineOrigin(resources, models, audio);
         // Keep the top-level WPF window independent: CLI checks and jobs that
         // continue while the library is in the tray also need an STA and HWND.
@@ -29,7 +40,7 @@ internal static class PortableTranscriber
         }
         catch (WebView2RuntimeNotFoundException ex)
         {
-            throw new InvalidOperationException("Для локальной расшифровки установите Microsoft Edge WebView2 Runtime.", ex);
+            throw new InvalidOperationException("Для обработки записи установите Microsoft Edge WebView2 Runtime.", ex);
         }
         // OPFS is used for the normalized audio. The workers remove their
         // scratch files in finally. InPrivate also discards per-job model
@@ -42,7 +53,7 @@ internal static class PortableTranscriber
         {
             controller.IsVisible = false;
             var web = controller.CoreWebView2;
-            var result = new TaskCompletionSource<Transcript>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var result = new TaskCompletionSource<Transcript?>(TaskCreationOptions.RunContinuationsAsynchronously);
             var expected = origin.Page.AbsoluteUri;
             void Fail(string message) => result.TrySetException(new InvalidDataException(message));
 
@@ -69,9 +80,21 @@ internal static class PortableTranscriber
                         case "ready":
                             // Do not await the JS promise inside ExecuteScript.
                             // The shared host sends progress and the final JSON.
-                            await web.ExecuteScriptAsync("void window.runAudio2TXT(" + (speakers ? "true" : "false") + ");");
+                            await web.ExecuteScriptAsync(wave is null
+                                ? "void window.runAudio2TXT(" + (speakers ? "true" : "false") + ");"
+                                : "void window.extractCloudAudio();");
                             break;
-                        case "infer":
+                        case "pcm" when wave != null:
+                            // Подтверждаем блок только после записи. Даже у
+                            // длинного видео в памяти один фрагмент дорожки.
+                            var bytes = msg.GetProperty("bytes").GetBytesFromBase64();
+                            wave.Write(bytes, 0, bytes.Length);
+                            web.PostWebMessageAsJson(JsonSerializer.Serialize(new { id = msg.GetProperty("id") }));
+                            break;
+                        case "extracted" when wave != null:
+                            result.TrySetResult(null);
+                            break;
+                        case "infer" when inference != null:
                             // Keep the STA responsive during CPU inference and
                             // return the answer to this exact private page.
                             var response = await Task.Run(() => inference.Reply(msg));
@@ -84,10 +107,8 @@ internal static class PortableTranscriber
                         case "error":
                             Fail(msg.GetProperty("message").GetString() ?? "Не удалось расшифровать запись.");
                             break;
-                        case "result":
-                            var document = msg.GetProperty("document").Deserialize<Transcript>(Library.Json);
-                            if (document is null) Fail("Движок не вернул расшифровку.");
-                            else result.TrySetResult(document);
+                        case "result" when wave is null:
+                            result.TrySetResult(msg.GetProperty("document").Deserialize<Transcript>(Library.Json));
                             break;
                     }
                 }

@@ -28,7 +28,6 @@ public partial class MainWindow : Window
     private readonly HashSet<Guid> busy = [];
     private readonly MediaPlayer player = new();
     private readonly PlaybackSeek scrub;
-    private TimeSpan? pendingPosition;
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(200) };
     private readonly DispatcherTimer online = new() { Interval = TimeSpan.FromSeconds(3) };
     private readonly Dictation dictation;
@@ -46,10 +45,15 @@ public partial class MainWindow : Window
     private bool rendering;
     private bool exiting;
     private bool updatingCloud;
-    private DateTimeOffset previousSync, nextMaintenance;
+    private DateTimeOffset nextMaintenance;
+    private readonly AutoSyncSchedule syncSchedule = new();
     private readonly Dictionary<Guid, CloudJob> quotes = [];
     private Recording? Item => Recordings.SelectedItem as Recording;
     private Transcript? Text => Item is { } item && TextMode.SelectedIndex == 1 ? item.Cabinet : Item?.Local ?? Item?.Cabinet;
+
+    // Версия относится только к документу из кабинета, даже когда у той же
+    // записи одновременно есть локальная автоматическая расшифровка.
+    private bool Edited => Item is { ServerVersion: > 0 } item && ReferenceEquals(Text, item.Cabinet);
 
     internal MainWindow(Library library)
     {
@@ -75,6 +79,7 @@ public partial class MainWindow : Window
         };
         visible = CollectionViewSource.GetDefaultView(library.Items);
         visible.Filter = item => item is Recording { Removed: false } row && row.VisibleFor(account?.AccountId);
+        visible.SortDescriptions.Add(new SortDescription(nameof(Recording.Created), ListSortDirection.Descending));
         Recordings.ItemsSource = visible;
         Recordings.SelectedIndex = 0;
         var menu = new Forms.ContextMenuStrip();
@@ -108,13 +113,23 @@ public partial class MainWindow : Window
         timer.Start();
         online.Tick += async (_, _) => await CloudTick();
         online.Start();
+        // В том числе первое открытие, возврат из настроек и восстановление
+        // из трея. У запуска с --tray библиотека ещё не видна.
+        LibraryView.IsVisibleChanged += (_, _) => _ = CheckAutoSync();
+        StateChanged += (_, _) => _ = CheckAutoSync();
+        // При уходе в настройки и при закрытии окна в трей карточка исчезает
+        // без смены выделения. На возврате только восстанавливаем шкалу.
+        Detail.IsVisibleChanged += (_, e) =>
+        {
+            if ((bool)e.NewValue) Refresh(true);
+            else if (playing != null) StopPlayer();
+        };
         player.MediaOpened += (_, _) =>
         {
             // MediaPlayer открывает файл асинхронно. При первом переходе
             // до запуска звука применяем точное время только после открытия.
-            if (pendingPosition is { } position)
+            if (scrub.TakePending() is { } position)
             {
-                pendingPosition = null;
                 player.Position = position;
                 if (isPlaying && !scrub.Dragging) player.Play();
             }
@@ -219,7 +234,7 @@ public partial class MainWindow : Window
         StopPlayer();
         library.SwitchAccount(account?.AccountId);
         quotes.Clear();
-        previousSync = default;
+        _ = CheckAutoSync();
         visible.Refresh();
         if (Item == null && Recordings.Items.Count > 0) Recordings.SelectedIndex = 0;
         TextMode.SelectedIndex = Item?.Local == null ? 1 : 0;
@@ -244,7 +259,7 @@ public partial class MainWindow : Window
         var document = Text;
         if (ReferenceEquals(displayedDocument, document)) return;
         displayedDocument = document;
-        TranscriptRows.ItemsSource = document is null ? null : ReadingParagraph.From(document).ToArray();
+        TranscriptRows.ItemsSource = document is null ? null : ReadingParagraph.From(document, Edited).ToArray();
     }
 
     private void TextModeChanged(object sender, SelectionChangedEventArgs e)
@@ -317,7 +332,8 @@ public partial class MainWindow : Window
             return;
         }
         if (capture is not null || dictation.Busy) return;
-        var created = new Recording { Title = $"Запись на Windows · {DateTime.Now:dd.MM.yyyy HH:mm}" };
+        var now = DateTimeOffset.Now;
+        var created = new Recording { Created = now, Title = $"Запись на Windows · {now:dd.MM.yyyy HH:mm}" };
         capture = new AudioCapture(library.Folder(created), systemAudio: true);
         capturing = created;
         try { await capture.StartAsync(); EmptyRecord.Content = "Остановить запись"; ShowCapture(); trayStatus.Visible = true; }
@@ -354,7 +370,7 @@ public partial class MainWindow : Window
     private void SyncPlayer()
     {
         // Тик раз в 200 мс не должен возвращать ползунок на позицию паузы.
-        if (playing is null || scrub.Dragging || pendingPosition.HasValue) return;
+        if (playing is null || scrub.Dragging || scrub.Pending.HasValue) return;
         if (player.NaturalDuration.HasTimeSpan)
         {
             var duration = player.NaturalDuration.TimeSpan;
@@ -382,7 +398,6 @@ public partial class MainWindow : Window
     private void StopPlayer(bool keepFile = false)
     {
         scrub.Reset();
-        pendingPosition = null;
         if (keepFile) { player.Pause(); player.Position = TimeSpan.Zero; }
         else { player.Close(); playing = null; }
         isPlaying = false;
@@ -407,7 +422,7 @@ public partial class MainWindow : Window
     {
         // Если пользователь нажал Play сразу после перемотки, не проигрываем
         // начало записи, пока MediaOpened готовит выбранную позицию.
-        if (!pendingPosition.HasValue) player.Play();
+        if (!scrub.Pending.HasValue) player.Play();
     }
 
     private void SeekChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -426,7 +441,7 @@ public partial class MainWindow : Window
         if (e.Canceled)
         {
             // Снятие захвата мыши до первого запуска тоже отменяет превью.
-            SetTimeline(pendingPosition ?? player.Position, TimeSpan.FromSeconds(Seek.Maximum));
+            SetTimeline(scrub.Pending ?? player.Position, TimeSpan.FromSeconds(Seek.Maximum));
         }
     }
 
@@ -434,7 +449,7 @@ public partial class MainWindow : Window
     {
         if (playing is null && !OpenPlayer()) return;
         if (player.NaturalDuration.HasTimeSpan) player.Position = position;
-        else pendingPosition = position;
+        else scrub.Pending = position;
     }
     private void TimeClick(object sender, RoutedEventArgs e)
     {
@@ -443,18 +458,18 @@ public partial class MainWindow : Window
         JumpToCue((Cue)button.DataContext);
     }
 
-    // У кнопки внутри абзаца свой таймкод. Двойной щелчок или Enter на ней
-    // не должен дополнительно перематывать к первой реплике абзаца.
+    // У кнопки контекст Segment. Двойной щелчок и Enter на ней
+    // уже обрабатываются кнопкой и не должны повторять переход.
     private void CueClick(object sender, MouseButtonEventArgs e)
     {
         if (e.OriginalSource is FrameworkElement { DataContext: ReadingParagraph paragraph })
-            JumpToCue(paragraph.Cues[0]);
+            JumpToCue(paragraph.Segment);
     }
 
     private void CueKey(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Enter && e.OriginalSource is ListBoxItem { DataContext: ReadingParagraph paragraph })
-            JumpToCue(paragraph.Cues[0]);
+            JumpToCue(paragraph.Segment);
     }
 
     private void JumpToCue(Cue cue)
@@ -546,8 +561,15 @@ public partial class MainWindow : Window
         var speakers = SpeakersBox.IsChecked == true;
         await Work(item, async () =>
         {
-            Status("Загрузка записи…");
-            item.JobId = await cloud.UploadAsync(audio, item, speakers, current, x => Status($"Загрузка записи {x:P0}"));
+            item.JobId = await CloudAudio.UploadAsync(audio, wave =>
+            {
+                Status("Извлекаем звуковую дорожку…");
+                return engine.ExtractAudioAsync(audio, wave);
+            }, path =>
+            {
+                Status("Загрузка записи…");
+                return cloud.UploadAsync(path, item, speakers, current, x => Status($"Загрузка записи {x:P0}"));
+            });
             item.AccountId = current.AccountId;
             library.Save();
             Status("Запись отправлена. Проверяем состояние обработки.");
@@ -586,6 +608,7 @@ public partial class MainWindow : Window
         item ??= new Recording { AccountScope = current.AccountId, Title = entry.Title, Created = DateTimeOffset.UnixEpoch.AddSeconds(entry.Created) };
         if (item.Removed) return;
         item.AccountId = current.AccountId;
+        item.ApplyRecordedAt(entry);
         if (item.AccountScope != null) item.Title = entry.Title;
         if (item.JobId == entry.Id) { item.Transcribed = DateTimeOffset.Now; item.JobId = null; }
         item.ServerId = entry.Id;
@@ -596,6 +619,13 @@ public partial class MainWindow : Window
         item.Duration = Math.Max(item.Duration, entry.Duration);
         if (library.Items.Contains(item)) library.Save(); else library.Add(item);
     }
+
+    private bool AutoSyncVisible => LibraryView.IsVisible && WindowState != WindowState.Minimized &&
+        account is { } current && library.Preferences.AutoSyncAccounts.Contains(current.AccountId);
+
+    private Task CheckAutoSync() =>
+        syncSchedule.TryStart(DateTimeOffset.UtcNow, AutoSyncVisible, updatingCloud)
+            ? Sync(true, true, true) : Task.CompletedTask;
 
     private async Task Sync(bool pull, bool push, bool automatic = false)
     {
@@ -611,14 +641,27 @@ public partial class MainWindow : Window
                 string? after = null;
                 while (true)
                 {
+                    if (automatic && !AutoSyncVisible) return;
                     var page = (await cloud.EntriesAsync(current, after)).Entries;
-                    foreach (var entry in page)
+                    foreach (var listed in page)
                     {
+                        // Прерываем автоматический обход между запросами.
+                        // Неполный список нельзя использовать для удаления связей.
+                        if (automatic && !AutoSyncVisible) return;
+                        var entry = listed;
                         present.Add(entry.Id);
                         var item = library.Items.FirstOrDefault(x => CanUse(x) && (x.ServerId == entry.Id || x.JobId == entry.Id))
                             ?? library.Items.FirstOrDefault(x => x.Id == entry.LocalId && CanUse(x));
                         if (item is { Removed: true } || item is not null && busy.Contains(item.Id)) continue;
-                        if (item?.ServerVersion == entry.Version && item?.Cabinet is not null)
+                        // Версия относится к тексту. Дату передаём и принимаем
+                        // даже для уже загруженной версии, без запроса документа.
+                        if (item?.MissingDate(entry) is double date)
+                        {
+                            entry = await cloud.SetRecordedAtAsync(entry.Id, date, current);
+                            if (item.Removed || busy.Contains(item.Id)) continue;
+                        }
+                        item?.ApplyRecordedAt(entry);
+                        if (item?.ServerId == entry.Id && item?.ServerVersion == entry.Version && item?.Cabinet is not null)
                         {
                             item.CloudAudio = entry.Audio;
                             continue;
@@ -641,6 +684,7 @@ public partial class MainWindow : Window
                     CanUse(x) && x.AccountScope == null && x.ServerId is null && x.JobId is null).ToArray();
                 foreach (var item in candidates)
                 {
+                    if (automatic && !AutoSyncVisible) return;
                     if (item.Removed || item.ServerId != null || item.JobId != null || item.CloudDeleted || !busy.Add(item.Id)) continue;
                     try { await Push(item, current); }
                     finally { busy.Remove(item.Id); }
@@ -661,8 +705,12 @@ public partial class MainWindow : Window
             Refresh(true);
         }
         if (updatingCloud || account is not { } current) return;
-        if (!library.Items.Any(x => !x.Removed && x.JobId != null && CanUse(x)) &&
-            !library.Preferences.AutoSyncAccounts.Contains(current.AccountId)) return;
+        // Опрос уже отправленных заданий не зависит от автосинхронизации.
+        if (!library.Items.Any(x => !x.Removed && x.JobId != null && CanUse(x)))
+        {
+            await CheckAutoSync();
+            return;
+        }
         updatingCloud = true;
         try
         {
@@ -692,12 +740,7 @@ public partial class MainWindow : Window
             }
         }
         finally { updatingCloud = false; Refresh(true); }
-        if (library.Preferences.AutoSyncAccounts.Contains(current.AccountId) &&
-            previousSync.AddMinutes(2) <= DateTimeOffset.Now)
-        {
-            previousSync = DateTimeOffset.Now;
-            await Sync(true, true, true);
-        }
+        await CheckAutoSync();
     }
 
     private void DetailMenu(object sender, RoutedEventArgs e) { if (Item is { } item) Menu((Button)sender, Actions(item)); }
@@ -807,6 +850,7 @@ public partial class MainWindow : Window
     {
         if (Text is not { } text || Item is not { } item) return;
         var settings = library.Preferences;
+        var edited = Edited;
         var menu = new ContextMenu { PlacementTarget = (Button)sender, Placement = PlacementMode.Bottom };
         void Toggle(string title, bool initial, Action<bool> update)
         {
@@ -820,7 +864,7 @@ public partial class MainWindow : Window
             option.Click += (_, _) => { try { action(); } catch (Exception ex) { Status(ex.Message); } };
             menu.Items.Add(option);
         }
-        string Plain() => TranscriptExport.Plain(text, settings.ExportNames, settings.ExportTimes);
+        string Plain() => TranscriptExport.Plain(text, settings.ExportNames, settings.ExportTimes, edited);
         Toggle("Имена говорящих", settings.ExportNames, value => settings.ExportNames = value);
         Toggle("Таймкоды в тексте", settings.ExportTimes, value => settings.ExportTimes = value);
         menu.Items.Add(new Separator());
@@ -830,7 +874,7 @@ public partial class MainWindow : Window
                 var save = new SaveFileDialog { Filter = $"{ext.ToUpperInvariant()}|*.{ext}", DefaultExt = ext,
                     FileName = SafeName(item.Title) + "." + ext };
                 if (save.ShowDialog(this) == true)
-                    TranscriptExport.Save(save.FileName, text, item.Title, settings.ExportNames, settings.ExportTimes);
+                    TranscriptExport.Save(save.FileName, text, item.Title, settings.ExportNames, settings.ExportTimes, edited);
             });
         menu.Items.Add(new Separator());
         Add("Копировать в буфер обмена", () => { Clipboard.SetText(Plain()); Status("Текст скопирован."); });
