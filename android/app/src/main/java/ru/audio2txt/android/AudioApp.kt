@@ -53,7 +53,7 @@ class AudioApp : Application() {
     private var alert: String? = null
     private var nowPlaying: String? = null
     private var player: MediaPlayer? = null
-    private var playerReady = false
+    private var playback: Playback? = null
     private var playerTick: Job? = null
     var capture: Take? = null
         private set
@@ -299,18 +299,33 @@ class AudioApp : Application() {
     }
 
     fun play(id: String, at: Int? = null) {
-        val file = library.audio(active(id)) ?: return
-        if (nowPlaying == id && playerReady) {
-            player?.let {
-                if (at != null) { it.seekTo(at.coerceIn(0,it.duration)); it.start() }
-                else if (it.isPlaying) it.pause() else it.start()
-            }
-            update()
-            return
-        }
+        playbackFor(id)?.play(at)
+        metered?.invoke()
+    }
+
+    fun beginSeek(id: String) {
+        // До первого запуска движение пальца не открывает файл.
+        if (nowPlaying == id) playback?.beginSeek()
+        metered?.invoke()
+    }
+
+    fun seek(id: String, position: Int?) {
+        val session = if (position == null) playback?.takeIf { nowPlaying == id } else playbackFor(id)
+        session?.finishSeek(position)
+        metered?.invoke()
+    }
+
+    private fun playbackFor(id: String): Playback? {
+        val file = library.audio(active(id)) ?: return null
+        if (nowPlaying == id) return playback
         stopPlayer()
         val instance = MediaPlayer()
+        val session = Playback(
+            setPlaying = { if (it) instance.start() else instance.pause() },
+            seekTo = { ms -> instance.seekTo(ms.coerceIn(0,instance.duration).toLong(), MediaPlayer.SEEK_CLOSEST) }
+        )
         player = instance
+        playback = session
         nowPlaying = id
         try {
             instance.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
@@ -318,37 +333,41 @@ class AudioApp : Application() {
             instance.setDataSource(file.absolutePath)
             instance.setOnPreparedListener {
                 if (player !== it) return@setOnPreparedListener
-                playerReady = true
-                at?.let { ms -> it.seekTo(ms.coerceIn(0,it.duration)) }
-                it.start()
-                update()
+                session.prepared()
+                metered?.invoke()
             }
-            instance.setOnCompletionListener { update() }
-            instance.setOnErrorListener { _,_,_ ->
-                stopPlayer()
-                message("Не удалось воспроизвести файл. Попробуйте локальную расшифровку.")
+            instance.setOnSeekCompleteListener {
+                if (player !== it) return@setOnSeekCompleteListener
+                session.seekComplete()
+                metered?.invoke()
+            }
+            instance.setOnCompletionListener {
+                if (player !== it) return@setOnCompletionListener
+                session.completed()
+                metered?.invoke()
+            }
+            instance.setOnErrorListener { failed,_,_ ->
+                if (player === failed) {
+                    stopPlayer()
+                    message("Не удалось воспроизвести файл. Попробуйте локальную расшифровку.")
+                }
                 true
             }
             instance.prepareAsync()
             playerTick = scope.launch {
                 while (true) {
                     delay(250)
-                    if (playerReady && player?.isPlaying == true) metered?.invoke()
+                    if (session.playing) metered?.invoke()
                 }
             }
         } catch (e: Exception) { stopPlayer(); throw e }
-        update()
-    }
-    fun seek(id: String, position: Int) {
-        if (nowPlaying == id && playerReady) player?.let { it.seekTo(position.coerceIn(0,it.duration)) }
-        else play(id,position)
-        update()
+        return session
     }
     private fun stopPlayer() {
         playerTick?.cancel()
         player?.release()
         player = null
-        playerReady = false
+        playback = null
         nowPlaying = null
         update()
     }
@@ -497,11 +516,12 @@ class AudioApp : Application() {
     /** Meter and position updates run several times a second. Only the
      * meter payload crosses the bridge on those ticks, even for long text. */
     fun meters(): JSONObject {
-        val p = player?.takeIf { playerReady }
+        val p = player?.takeIf { playback?.ready == true }
         return obj("take" to capture?.let {
             obj("id" to it.id,"dictation" to it.dictated,"paused" to it.paused,"seconds" to it.seconds,"level" to it.level)
         }, "player" to nowPlaying?.let {
-            obj("id" to it,"position" to (p?.currentPosition ?: 0),"duration" to (p?.duration ?: 0),"playing" to (p?.isPlaying == true))
+            obj("id" to it,"position" to (playback?.target ?: p?.currentPosition ?: 0),
+                "duration" to (p?.duration ?: 0),"playing" to (playback?.playing == true))
         })
     }
 

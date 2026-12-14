@@ -168,6 +168,23 @@ function drawBottom(row) {
         bottom.replaceChildren(el("div","row",start,btn("Импорт или диктовка","square",()=>show("add"),"plus",true)));
     } else bottom.replaceChildren();
 }
+let drag = null;
+function finishDrag(position = null) {
+    if (!drag) return;
+    const {id,refresh} = drag;
+    drag = null;
+    native("seek",{id,position});
+    // Во время жеста прогресс фоновой обработки мог обновить карточку.
+    // Держим выбранную позицию до ответа MediaPlayer при перерисовке.
+    if (refresh) {
+        repaint();
+        if (position != null) {
+            $("seek").value = position;
+            $("elapsed").textContent = clock(position);
+        }
+    }
+}
+window.addEventListener("blur",()=>finishDrag());
 function drawMeters() {
     if (state.take) {
         const node = bottom.querySelector(".timer");
@@ -181,12 +198,12 @@ function drawMeters() {
     if (state.selected) {
         const p = state.player?.id === state.selected.id ? state.player : null;
         const slider = $("seek");
-        if (slider && document.activeElement !== slider && !slider.matches(":active")) {
+        if (slider && !drag) {
             slider.max = p?.duration || state.selected.duration || 1;
             slider.value = p?.position || 0;
         }
         const at = $("elapsed");
-        if (at) at.textContent = clock(p?.position || 0);
+        if (at && !drag) at.textContent = clock(p?.position || 0);
         const playing = $("play");
         if (playing) {
             playing.setAttribute("aria-label",p?.playing ? "Пауза" : "Воспроизвести");
@@ -202,12 +219,27 @@ function player(row) {
     const seek = el("input");
     seek.type = "range"; seek.id = "seek"; seek.min = 0; seek.max = row.duration || 1; seek.value = 0;
     seek.setAttribute("aria-label","Позиция в записи");
-    seek.addEventListener("input",()=>{const t=$("elapsed"); if(t) t.textContent=clock(Number(seek.value));});
-    seek.addEventListener("change",()=>{
-        native("seek",{id:row.id,position:Number(seek.value)});
-        seek.blur();
-    });
     const elapsed=el("small","numeric","00:00"); elapsed.id="elapsed";
+    // Android получает только начало жеста и итоговую позицию. Пока
+    // двигается ползунок, даже пришедший с опозданием тик не меняет превью.
+    seek.addEventListener("pointerdown",event=>{
+        if (!event.isPrimary || event.button !== 0) return;
+        drag = {id:row.id,pointer:event.pointerId};
+        native("beginSeek",{id:row.id});
+    });
+    seek.addEventListener("input",()=>{
+        const position = Number(seek.value);
+        elapsed.textContent = clock(position);
+        // Клавиатура и службы доступности меняют положение без pointerdown.
+        // Указатель обрабатываем на отпускании, даже если значение не менялось.
+        if (!drag) native("seek",{id:row.id,position});
+    });
+    function finish(event) {
+        if (event.pointerId !== drag?.pointer) return;
+        finishDrag(event.type === "pointerup" ? Number(seek.value) : null);
+    }
+    seek.addEventListener("pointerup",finish);
+    seek.addEventListener("pointercancel",finish);
     return el("div","panel player",el("div","row",play,seek),
         el("div","row spread",elapsed,el("small","numeric",clock(row.duration))),
         el("div","row",
@@ -241,18 +273,37 @@ function actionPanel(row) {
     return details;
 }
 
-function populateCues(root,row,doc) {
+// Границы движка нужны для точного перехода и субтитров. Для чтения
+// собираем отдельное представление, не меняя ни документ, ни его реплики.
+// Сравниваем ID, поскольку одним именем могут подписать разных людей.
+function readingParagraphs(doc) {
+    const paragraphs = [];
+    let previous, current;
+    for (const cue of doc.cues) {
+        const continues = cue.speaker?.trim() && cue.speaker === previous?.speaker
+            && cue.start - previous.end <= 3000
+            && !/[.!?…][»”’"')\]]*$/u.test(previous.text.trimEnd());
+        if (!continues) {
+            current = {name:doc.speakers[cue.speaker] || "", starts:[], parts:[]};
+            paragraphs.push(current);
+        }
+        current.starts.push(cue.start);
+        current.parts.push(cue.text.trim());
+        previous = cue;
+    }
+    return paragraphs.map(({name,starts,parts})=>({name,starts,text:parts.join(" ")}));
+}
+function populateCues(root,row,paragraphs) {
     const filter = transcriptQuery.trim().toLocaleLowerCase("ru");
     let count = 0;
     const fragment = document.createDocumentFragment();
-    for (const cue of doc.cues) {
-        const name = doc.speakers[cue.speaker] || "";
-        if (filter && !(name+" "+cue.text).toLocaleLowerCase("ru").includes(filter)) continue;
+    for (const {name,starts,text} of paragraphs) {
+        if (filter && !(name+" "+text).toLocaleLowerCase("ru").includes(filter)) continue;
         count++;
-        const stamp = row.audio ? btn(clock(cue.start),"stamp",
-            ()=>native("play",{id:row.id,position:cue.start})) : el("span","numeric",clock(cue.start));
-        fragment.append(el("div","cue",el("div","row cue-meta",stamp,name ? el("b",null,name) : null),
-            el("p",null,cue.text)));
+        const stamps = starts.map(position => row.audio ? btn(clock(position),"stamp numeric",
+            ()=>native("play",{id:row.id,position})) : el("span","numeric",clock(position)));
+        fragment.append(el("div","cue",el("div","row cue-meta",el("div","row cue-times",stamps),
+            name ? el("b",null,name) : null),el("p",null,text)));
     }
     if (!count) fragment.append(el("p","muted","Ничего не найдено"));
     root.replaceChildren(fragment);
@@ -261,7 +312,9 @@ function documentPanel(row) {
     if (!row.document) return null;
     const doc = alternative && row.alternative ? row.alternative : row.document;
     const cues = el("div","transcript");
-    populateCues(cues,row,doc);
+    // Поиск по готовому абзацу находит и фразы на стыке двух реплик.
+    const paragraphs = readingParagraphs(doc);
+    populateCues(cues,row,paragraphs);
     const exportBtn = btn("Экспорт","circle",()=>show("export",{row}),"share",true);
     const panel = el("section","stack",el("div","row spread",el("h2",null,"Расшифровка"),exportBtn));
     if (row.alternative) {
@@ -274,7 +327,7 @@ function documentPanel(row) {
         panel.append(tabs);
     }
     panel.append(search(transcriptQuery,"Поиск в расшифровке",v=>{
-        transcriptQuery=v; populateCues(cues,row,doc);
+        transcriptQuery=v; populateCues(cues,row,paragraphs);
     }),cues);
     return panel;
 }
@@ -294,6 +347,16 @@ function detail(row) {
 }
 function repaint() {
     const row = state.selected;
+    // Не заменяем шкалу во время жеста даже при обновлении прогресса
+    // расшифровки. При выходе из записи отменяем незаконченный жест.
+    if (drag) {
+        if (row?.id === drag.id && row.audio) {
+            drag.refresh = true;
+            return;
+        }
+        drag.refresh = false;
+        finishDrag();
+    }
     drawHead(row);
     main.replaceChildren(row ? detail(row) : home());
     if (state.work && !state.work.row && sheet?.kind !== "settings") main.prepend(progressCard(state.work));

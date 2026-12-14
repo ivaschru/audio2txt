@@ -45,6 +45,19 @@ struct Item: Codable, Identifiable {
     static var trashLifetime: TimeInterval { TimeInterval(trashDays * 24 * 60 * 60) }
 }
 
+// Тесты перемотки используют тот же путь, что и плеер библиотеки. В CI
+// им не нужен звуковой выход, а каждую установку позиции можно посчитать.
+protocol LibraryAudioPlayer: AnyObject {
+    var currentTime: TimeInterval { get set }
+    var duration: TimeInterval { get }
+    var isPlaying: Bool { get }
+    func play() -> Bool
+    func pause()
+    func stop()
+}
+
+extension AVAudioPlayer: LibraryAudioPlayer {}
+
 @MainActor
 final class Library: ObservableObject {
     @Published private(set) var items: [Item] = []
@@ -108,7 +121,11 @@ final class Library: ObservableObject {
     private let cloud = Cloud()
     private let detector = MeetingDetector()
     private var recorder: Recorder?
-    private var player: AVAudioPlayer?
+    private let makePlayer: (URL) throws -> any LibraryAudioPlayer
+    private var player: (any LibraryAudioPlayer)?
+    // nil вне жеста. false означает, что до перемотки звук не играл,
+    // в том числе если аудиофайл ещё ни разу не открывали.
+    private var resumeAfterScrub: Bool?
     private var playerTimer: Timer?
     private var automaticSyncTask: Task<Void, Never>?
     private var retentionTask: Task<Void, Never>?
@@ -116,7 +133,13 @@ final class Library: ObservableObject {
     var onMeeting: ((String) -> Void)?
     var onDismissMeeting: (() -> Void)?
 
-    init(libraryRoot: URL? = nil, restoreAccount: Bool = true) {
+    init(libraryRoot: URL? = nil, restoreAccount: Bool = true,
+         makePlayer: @escaping (URL) throws -> any LibraryAudioPlayer = { file in
+             let player = try AVAudioPlayer(contentsOf: file)
+             player.prepareToPlay()
+             return player
+         }) {
+        self.makePlayer = makePlayer
         root = libraryRoot ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Audio2TXT", isDirectory: true)
         do {
@@ -242,7 +265,8 @@ final class Library: ObservableObject {
             let hasText = item.localText?.cues.isEmpty == false || item.cabinetTexts.values.contains { !$0.cues.isEmpty }
             return item.trashedAt == nil && item.accountScope == nil && item.audioFile != nil &&
             item.audioFile != "cabinet.mp3" && hasText &&
-            working[item.id] == nil && item.cloudJobs.isEmpty && !(selected == item.id && playing)
+            working[item.id] == nil && item.cloudJobs.isEmpty &&
+            !(selected == item.id && (playing || resumeAfterScrub != nil))
         }
         for item in candidates {
             guard let saved = item.transcriptionSavedAt else {
@@ -641,6 +665,33 @@ final class Library: ObservableObject {
         }
     }
 
+    func editPlaybackPosition(_ item: Item, editing: Bool) {
+        // При смене записи resetPlayer отменяет жест. Запоздалое отпускание
+        // старого ползунка не должно открывать файл предыдущей записи.
+        guard selected == item.id else { return }
+        if editing {
+            // Фактическое состояние может опережать обновление таймера на 100 мс.
+            resumeAfterScrub = player?.isPlaying == true
+            player?.pause()
+            playing = false
+        } else if let resume = resumeAfterScrub {
+            resumeAfterScrub = nil
+            seek(item, time: position, autoplay: resume)
+        }
+    }
+
+    func setPlaybackPosition(_ item: Item, time: Double) {
+        guard selected == item.id else { return }
+        if resumeAfterScrub != nil {
+            // Ползунок и подпись показывают будущую позицию. Пока тянем,
+            // не передвигаем декодер и не проигрываем обрывки записи.
+            position = time
+        } else {
+            // Дискретное изменение с клавиатуры не всегда открывает жест.
+            seek(item, time: time)
+        }
+    }
+
     func seek(_ item: Item, time: Double, autoplay: Bool = false) {
         report {
             let player = try loadPlayer(item)
@@ -650,23 +701,26 @@ final class Library: ObservableObject {
         }
     }
 
-    private func loadPlayer(_ item: Item) throws -> AVAudioPlayer {
+    private func loadPlayer(_ item: Item) throws -> any LibraryAudioPlayer {
         if let player { return player }
         guard let file = audio(item) else { throw AppError.message("Для прослушивания скачайте аудио.") }
-        let instance = try AVAudioPlayer(contentsOf: file)
-        instance.prepareToPlay()
+        let instance = try makePlayer(file)
         player = instance
         playerTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, let player = self.player else { return }
-                self.position = player.currentTime
-                self.playing = player.isPlaying
-            }
+            Task { @MainActor in self?.updatePlaybackClock() }
         }
         return instance
     }
 
+    func updatePlaybackClock() {
+        // Отложенное обновление не должно вернуть бегунок на место паузы.
+        guard resumeAfterScrub == nil, let player else { return }
+        position = player.currentTime
+        playing = player.isPlaying
+    }
+
     private func resetPlayer() {
+        resumeAfterScrub = nil
         player?.stop()
         player = nil
         playerTimer?.invalidate()

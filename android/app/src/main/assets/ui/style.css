@@ -107,15 +107,18 @@ i { font-style:normal; }
 .tail .icon { width:18px; height:18px; }
 .small-row { font-size:14px; justify-self:start; }
 .player { gap:7px; }
-.player input { flex:1; min-width:0; accent-color:var(--accent); }
+.player input { touch-action:none; flex:1; min-width:0; accent-color:var(--accent); }
 .progress-bar { width:100%; height:7px; border:0; border-radius:10px; accent-color:var(--accent); }
 .check { display:flex; align-items:center; gap:9px; min-height:44px; }
 .check input { width:20px; height:20px; margin:0; accent-color:var(--accent); }
 .detail-title { font-size:30px; }
 details summary { cursor:pointer; min-height:42px; padding:9px 0; font-weight:650; }
 .transcript { display:grid; gap:15px; }
-.cue { display:grid; gap:4px; }
+.cue { display:grid; min-width:0; gap:4px; }
 .cue-meta { min-height:26px; gap:10px; color:var(--accent); font-size:13px; }
+.cue-meta b { flex:none; max-width:50%; overflow-wrap:anywhere; }
+.cue-times { overflow-x:auto; }
+.cue-times > * { flex:none; }
 .cue .stamp { min-height:32px; min-width:0; color:inherit; padding-right:4px; font-weight:650; }
 .cue p { user-select:text; line-height:1.5; }
 .segment { background:var(--card); display:grid; grid-template-columns:repeat(2,1fr); gap:3px; border-radius:12px; padding:3px; }

@@ -78,6 +78,8 @@ enum SelfTest {
         let json = try JSONEncoder().encode(input)
         let decoded = try JSONDecoder().decode(Transcript.self, from: json)
         guard decoded == input else { throw AppError.message("Длинная расшифровка не прошла проверку сохранения.") }
+        try checkPlaybackSlider(in: directory)
+        try checkReadingParagraphs()
         try checkExport(input)
         try checkCopyTranscriptPath(input, in: directory)
         try checkRemoval(input, in: directory)
@@ -616,6 +618,95 @@ enum SelfTest {
         model.copyTranscriptPath(first, for: invalid, clipboard: clipboard)
         guard clipboard.string(forType: .string) == target.path, model.failure != nil else {
             throw AppError.message("Неудачная запись TXT заменила содержимое буфера обмена.")
+        }
+    }
+
+    private static func checkPlaybackSlider(in directory: URL) throws {
+        final class Player: LibraryAudioPlayer {
+            var seeks: [Double] = []
+            var currentTime = 0.0 { didSet { seeks.append(currentTime) } }
+            let duration = 30.0
+            var isPlaying = false
+            func play() -> Bool { isPlaying = true; return true }
+            func pause() { isPlaying = false }
+            func stop() { isPlaying = false }
+        }
+
+        let root = directory.appendingPathComponent("scrub")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        let item = Item(title: "Перемотка", duration: 30, audioFile: "sample.wav")
+        try JSONEncoder().encode([item]).write(to: root.appendingPathComponent("library.json"))
+        let player = Player()
+        let library = Library(libraryRoot: root, restoreAccount: false, makePlayer: { _ in player })
+
+        // Три одинаковых жеста до первого запуска, во время проигрывания
+        // и после явной паузы. Даже с тиком таймера декодер трогаем один раз.
+        for (index, resume) in [false, true, false].enumerated() {
+            if index > 0 { library.play(item) }
+            let target = Double(index + 1) * 5.25
+            library.editPlaybackPosition(item, editing: true)
+            library.setPlaybackPosition(item, time: target - 1)
+            library.setPlaybackPosition(item, time: target)
+            library.updatePlaybackClock()
+            guard !player.isPlaying, !library.playing, player.seeks.count == index,
+                  library.position == target else {
+                throw AppError.message("При перемотке звук не остановился или сбилась позиция ползунка.")
+            }
+            library.editPlaybackPosition(item, editing: false)
+            guard player.seeks.count == index + 1, player.currentTime == target,
+                  library.playing == resume, player.isPlaying == resume else {
+                throw AppError.message("После перемотки изменилась позиция или состояние воспроизведения.")
+            }
+        }
+
+        // Клавиатура и таймкод работают сразу. При смене записи во время
+        // жеста отпускание старого ползунка не должно возобновлять звук.
+        library.setPlaybackPosition(item, time: 20)
+        guard player.currentTime == 20, !player.isPlaying else {
+            throw AppError.message("Пошаговая перемотка нарушила паузу.")
+        }
+        library.seek(item, time: 24, autoplay: true)
+        guard player.isPlaying, player.currentTime == 24 else {
+            throw AppError.message("Не сработал переход по таймкоду.")
+        }
+        library.editPlaybackPosition(item, editing: true)
+        library.setPlaybackPosition(item, time: 28)
+        library.selected = nil
+        library.editPlaybackPosition(item, editing: false)
+        guard !player.isPlaying, player.currentTime == 24, library.position == 0 else {
+            throw AppError.message("После смены записи возобновилась предыдущая.")
+        }
+    }
+
+    private static func checkReadingParagraphs() throws {
+        // Один и тот же заголовок у разных людей не должен скрыть смену
+        // говорящего. Проверяем ещё и срез, который начинается не с нуля.
+        let document = Transcript(speakers: ["a": "Имя", "b": "Имя"], cues: [
+            .init(start: 0, end: 15_000, speaker: "a", text: "Говорил с "),
+            .init(start: 15_021, end: 18_000, speaker: "a", text: " ним."),
+            .init(start: 18_000, end: 19_000, speaker: "a", text: "«Закончил?»"),
+            .init(start: 19_000, end: 20_000, speaker: "a", text: "Ещё"),
+            .init(start: 23_000, end: 24_000, speaker: "a", text: "слово"),
+            .init(start: 27_001, end: 28_000, speaker: "a", text: "После паузы"),
+            .init(start: 28_000, end: 29_000, speaker: "b", text: "Ответ"),
+            .init(start: 29_000, end: 30_000, speaker: nil, text: "Раз"),
+            .init(start: 30_000, end: 31_000, speaker: nil, text: "Два")
+        ])
+        let rows = document.readingParagraphs
+        guard rows.map(\.text) == ["Говорил с ним.", "«Закончил?»", "Ещё слово", "После паузы", "Ответ", "Раз", "Два"],
+              rows.flatMap(\.cues) == document.cues,
+              rows[0].cues.map(\.start) == [0, 15_021],
+              rows[2].cues.map(\.start) == [19_000, 23_000] else {
+            throw AppError.message("Неверные границы абзацев или потеряны таймкоды.")
+        }
+
+        // В субтитрах остаются отдельные интервалы даже для одной фразы.
+        let export = TranscriptExport(document, title: "Тест", includeSpeakers: false, includeTimes: false)
+        let srt = String(decoding: try export.data(for: .srt), as: UTF8.self)
+        let vtt = String(decoding: try export.data(for: .vtt), as: UTF8.self)
+        guard srt.contains("\n2\n00:00:15,021 --> 00:00:18,000"),
+              vtt.contains("\n2\n00:00:15.021 --> 00:00:18.000") else {
+            throw AppError.message("Группировка на экране изменила интервалы субтитров.")
         }
     }
 

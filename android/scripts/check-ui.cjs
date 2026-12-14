@@ -59,6 +59,45 @@ async function main() {
         const full={...row,document:{speakers:{"a":"Анна"},cues:[{start:2300,end:3200,speaker:"a",text:"Привет <img>"}]}};
         const untranscribed={...row,text:false,hasLocal:false};
         await render({...empty,rows:[untranscribed],selected:untranscribed});
+        // Шкала получает реальные события жеста. Во время движения
+        // проверяем поздний тик MediaPlayer, чтобы не потерять превью.
+        const slider=page.getByRole("slider",{name:"Позиция в записи"});
+        const box=await slider.boundingBox();
+        const touch=await page.context().newCDPSession(page);
+        const point=(type,part)=>touch.send("Input.dispatchTouchEvent",{type,touchPoints:
+            part==null ? [] : [{x:box.x+box.width*part,y:box.y+box.height/2}]});
+        const playback={id:row.id,position:2000,duration:row.duration,playing:true};
+        const tick=p=>page.evaluate(player=>window.updateMeters({player}),p);
+        const drain=()=>page.evaluate(()=>commands.splice(0));
+        await tick(playback);
+        await drain();
+        await point("touchStart",0.1);
+        await point("touchMove",0.45);
+        await point("touchMove",0.75);
+        const preview=Number(await slider.inputValue());
+        assert(preview>14000);
+        await render({...empty,rows:[untranscribed],selected:untranscribed,player:playback,
+            work:{row:row.id,label:"Расшифровка",percent:31}});
+        await tick({...playback,playing:false});
+        assert.equal(Number(await slider.inputValue()),preview);
+        assert.equal(await page.locator("#elapsed").textContent(),"00:"+Math.floor(preview/1000));
+        assert.deepEqual(await drain(),[{action:"beginSeek",id:row.id}]);
+        await point("touchEnd");
+        assert.deepEqual(await drain(),[{action:"seek",id:row.id,position:preview}]);
+        assert.equal(Number(await slider.inputValue()),preview);
+        await point("touchStart",0.85);
+        await point("touchCancel");
+        assert.deepEqual(await drain(),[{action:"beginSeek",id:row.id},{action:"seek",id:row.id,position:null}]);
+        await tick(null);
+        await slider.press("End");
+        assert.deepEqual(await drain(),[{action:"seek",id:row.id,position:row.duration}]);
+        await tick(playback);
+        assert.equal(Number(await slider.inputValue()),2000);
+        await page.mouse.move(box.x+box.width*0.1,box.y+box.height/2);
+        await page.mouse.down();
+        await page.mouse.move(box.x+box.width+10,box.y+box.height/2);
+        await page.mouse.up();
+        assert.deepEqual(await drain(),[{action:"beginSeek",id:row.id},{action:"seek",id:row.id,position:row.duration}]);
         for (const [label, expected] of [
             ["Сохранить аудио",{action:"exportAudio",id:row.id,save:true}],
             ["Поделиться аудио",{action:"exportAudio",id:row.id}],
@@ -83,6 +122,57 @@ async function main() {
         assert.equal(await page.locator("img").count(),0);
         await button("00:02").click();
         assert.equal(await page.evaluate(()=>commands.at(-1).position),2300);
+        // Разрез в 15 секунд не дробит фразу на экране. Обе исходные
+        // позиции должны оставаться доступными даже в результатах поиска.
+        const joined = {speakers:{a:"Анна"},cues:[
+            {start:0,end:15000,speaker:"a",text:" Говорили с "},
+            {start:15040,end:21000,speaker:"a",text:" ним вчера. "}
+        ]};
+        await render({...empty,rows:[row],selected:{...full,document:joined,alternative:full.document}});
+        const blocks = page.locator(".cue p");
+        assert.deepEqual(await blocks.allTextContents(),["Говорили с ним вчера."]);
+        assert.deepEqual(await page.locator(".cue-meta b").allTextContents(),["Анна"]);
+        const findText = page.getByRole("searchbox",{name:"Поиск в расшифровке"});
+        await findText.fill("С НИМ");
+        assert.equal(await blocks.count(),1);
+        for (const [label,position] of [["00:00",0],["00:15",15040]]) {
+            await button(label).click();
+            assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"play",id:row.id,position});
+        }
+        await button("Из кабинета").click();
+        assert.equal(await blocks.count(),0);
+        await findText.fill("");
+        assert.deepEqual(await blocks.allTextContents(),["Привет <img>"]);
+        await button("На Android").click();
+        assert.deepEqual(await page.evaluate(()=>state.selected.document),joined);
+
+        // Два одинаковых имени не гарантируют один голос. Пустая
+        // метка и конец фразы также сохраняют границу между репликами.
+        const cues = [
+            [0,100,"a","Начало"], [3100,3200,"a","продолжение"],
+            [6201,6300,"a","Пауза"], [6300,6500,"b","Другой"],
+            [6500,6600,null,"Без"], [6600,6700,null,"метки"],
+            [6700,6800,"a","«Готово!» "], [6800,6900,"a","Да?"],
+            [6900,7000,"a","Да…"], [7000,7100,"a","Конец."], [7100,7200,"a","Дальше"]
+        ].map(([start,end,speaker,text])=>({start,end,speaker,text}));
+        const sample = {speakers:{a:"Анна",b:"Анна"},cues};
+        await render({...empty,rows:[row],selected:{...cloudOnly,document:sample}});
+        assert.deepEqual(await blocks.allTextContents(),["Начало продолжение","Пауза","Другой",
+            "Без","метки","«Готово!»","Да?","Да…","Конец.","Дальше"]);
+        assert.equal(await page.locator(".cue-times button").count(),0);
+        assert.equal(await page.locator(".cue-times span").count(),cues.length);
+        // При длинном монологе прокручиваются только таймкоды.
+        // Метка говорящего остаётся видимой в узком окне.
+        const long = {speakers:{a:"Говорящий 1"},cues:Array.from({length:20},(_,i)=>({
+            start:i*15000,end:(i+1)*15000,speaker:"a",text:"слово"
+        }))};
+        await render({...empty,dark:true,rows:[row],selected:{...full,duration:300000,document:long}});
+        assert.equal(await blocks.count(),1);
+        assert(await page.locator(".cue-times").evaluate(el=>el.scrollWidth>el.clientWidth));
+        await button("04:45").click();
+        assert.equal(await page.evaluate(()=>commands.at(-1).position),285000);
+        assert(await page.locator("main").evaluate(el=>el.scrollWidth===el.clientWidth));
+        await render({...empty,rows:[row],selected:full});
         await button("Экспорт").click();
         for(const format of ["TXT","DOCX","PDF","CSV","JSON","SRT","VTT"]) {
             await button(format).click();

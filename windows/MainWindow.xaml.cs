@@ -27,6 +27,8 @@ public partial class MainWindow : Window
     private readonly RegisteredWaitHandle showRequest;
     private readonly HashSet<Guid> busy = [];
     private readonly MediaPlayer player = new();
+    private readonly PlaybackSeek scrub;
+    private TimeSpan? pendingPosition;
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(200) };
     private readonly DispatcherTimer online = new() { Interval = TimeSpan.FromSeconds(3) };
     private readonly Dictation dictation;
@@ -52,6 +54,7 @@ public partial class MainWindow : Window
     internal MainWindow(Library library)
     {
         this.library = library;
+        scrub = new(player.Pause, SeekTo, PlayWhenReady);
         engine = new LocalEngine(library.EngineDirectory);
         cloud = new Cloud(library.Root);
         account = cloud.Restore();
@@ -105,7 +108,19 @@ public partial class MainWindow : Window
         timer.Start();
         online.Tick += async (_, _) => await CloudTick();
         online.Start();
-        player.MediaFailed += (_, e) => { isPlaying = false; Status(e.ErrorException.Message); };
+        player.MediaOpened += (_, _) =>
+        {
+            // MediaPlayer открывает файл асинхронно. При первом переходе
+            // до запуска звука применяем точное время только после открытия.
+            if (pendingPosition is { } position)
+            {
+                pendingPosition = null;
+                player.Position = position;
+                if (isPlaying && !scrub.Dragging) player.Play();
+            }
+            SyncPlayer();
+        };
+        player.MediaFailed += (_, e) => { StopPlayer(); Status(e.ErrorException.Message); };
         player.MediaEnded += (_, _) => StopPlayer(keepFile: true);
         Closing += (_, e) => { if (!exiting) { e.Cancel = true; Hide(); } };
         Loaded += (_, _) =>
@@ -162,6 +177,13 @@ public partial class MainWindow : Window
             var working = busy.Contains(item.Id);
             TitleText.Text = item.Title + (item.ServerId is not null ? "  ☁" : "");
             Player.Visibility = audio ? Visibility.Visible : Visibility.Collapsed;
+            if (audio && playing is null && !scrub.Dragging)
+            {
+                // У импортированного файла длительность бывает неизвестна
+                // до MediaOpened. Открытие без Play оставляет запись на паузе.
+                if (item.Duration <= 0) OpenPlayer();
+                else SetTimeline(TimeSpan.Zero, TimeSpan.FromMilliseconds(item.Duration));
+            }
             LocalButton.IsEnabled = audio && !working;
             ProcessingCard.Visibility = audio || item.JobId != null ? Visibility.Visible : Visibility.Collapsed;
             CloudButton.Content = item.JobId == null ? "В облаке" : "Обновить статус";
@@ -217,18 +239,12 @@ public partial class MainWindow : Window
         Refresh();
     }
 
-    private sealed record DisplayCue(Cue Cue, string Speaker)
-    {
-        public string Time => Cue.Time;
-        public string Text => Cue.Text;
-    }
-
     private void UpdateText()
     {
         var document = Text;
         if (ReferenceEquals(displayedDocument, document)) return;
         displayedDocument = document;
-        TranscriptRows.ItemsSource = document?.Cues.Select(c => new DisplayCue(c, document.SpeakerName(c))).ToArray();
+        TranscriptRows.ItemsSource = document is null ? null : ReadingParagraph.From(document).ToArray();
     }
 
     private void TextModeChanged(object sender, SelectionChangedEventArgs e)
@@ -332,23 +348,32 @@ public partial class MainWindow : Window
             if (active.Failure is not null) _ = ToggleRecord();
         }
         else if (capture is null) { tray.Text = "Audio2TXT"; trayRecord.Text = "Старт записи"; }
-        if (playing is not null)
+        if (isPlaying) SyncPlayer();
+    }
+
+    private void SyncPlayer()
+    {
+        // Тик раз в 200 мс не должен возвращать ползунок на позицию паузы.
+        if (playing is null || scrub.Dragging || pendingPosition.HasValue) return;
+        if (player.NaturalDuration.HasTimeSpan)
         {
-            changingPlayer = true;
-            if (player.NaturalDuration.HasTimeSpan)
+            var duration = player.NaturalDuration.TimeSpan;
+            SetTimeline(player.Position, duration);
+            if (playing.Duration <= 0)
             {
-                var duration = player.NaturalDuration.TimeSpan;
-                Seek.Maximum = duration.TotalSeconds;
-                if (playing.Duration <= 0)
-                {
-                    playing.Duration = (int)Math.Min(int.MaxValue, duration.TotalMilliseconds);
-                    library.Save();
-                }
+                playing.Duration = (int)Math.Min(int.MaxValue, duration.TotalMilliseconds);
+                library.Save();
             }
-            Seek.Value = player.Position.TotalSeconds;
-            PlayTime.Text = Clock(player.Position) + " / " + Clock(TimeSpan.FromSeconds(Seek.Maximum));
-            changingPlayer = false;
         }
+    }
+
+    private void SetTimeline(TimeSpan position, TimeSpan duration)
+    {
+        changingPlayer = true;
+        Seek.Maximum = duration.TotalSeconds;
+        Seek.Value = position.TotalSeconds;
+        changingPlayer = false;
+        PlayTime.Text = Clock(position) + " / " + Clock(duration);
     }
 
     private static string Clock(TimeSpan time) => time.TotalHours < 1 ? time.ToString(@"mm\:ss")
@@ -356,12 +381,13 @@ public partial class MainWindow : Window
 
     private void StopPlayer(bool keepFile = false)
     {
+        scrub.Reset();
+        pendingPosition = null;
         if (keepFile) { player.Pause(); player.Position = TimeSpan.Zero; }
         else { player.Close(); playing = null; }
         isPlaying = false;
         PlayButton.Content = "Воспроизвести";
-        Seek.Value = 0;
-        PlayTime.Text = "";
+        SetTimeline(TimeSpan.Zero, keepFile ? TimeSpan.FromSeconds(Seek.Maximum) : TimeSpan.Zero);
     }
     private bool OpenPlayer()
     {
@@ -372,28 +398,71 @@ public partial class MainWindow : Window
     private void PlayClick(object sender, RoutedEventArgs e)
     {
         if (!OpenPlayer()) return;
-        if (isPlaying) player.Pause(); else player.Play();
+        if (isPlaying) player.Pause(); else PlayWhenReady();
         isPlaying = !isPlaying;
         PlayButton.Content = isPlaying ? "Пауза" : "Воспроизвести";
     }
+
+    private void PlayWhenReady()
+    {
+        // Если пользователь нажал Play сразу после перемотки, не проигрываем
+        // начало записи, пока MediaOpened готовит выбранную позицию.
+        if (!pendingPosition.HasValue) player.Play();
+    }
+
     private void SeekChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
-        if (!changingPlayer && playing is not null) player.Position = TimeSpan.FromSeconds(e.NewValue);
+        if (changingPlayer) return;
+        var position = TimeSpan.FromSeconds(e.NewValue);
+        PlayTime.Text = Clock(position) + " / " + Clock(TimeSpan.FromSeconds(Seek.Maximum));
+        scrub.Change(position);
+    }
+
+    private void SeekStarted(object sender, DragStartedEventArgs e) => scrub.Begin(isPlaying);
+
+    private void SeekCompleted(object sender, DragCompletedEventArgs e)
+    {
+        scrub.Finish(TimeSpan.FromSeconds(Seek.Value), e.Canceled);
+        if (e.Canceled)
+        {
+            // Снятие захвата мыши до первого запуска тоже отменяет превью.
+            SetTimeline(pendingPosition ?? player.Position, TimeSpan.FromSeconds(Seek.Maximum));
+        }
+    }
+
+    private void SeekTo(TimeSpan position)
+    {
+        if (playing is null && !OpenPlayer()) return;
+        if (player.NaturalDuration.HasTimeSpan) player.Position = position;
+        else pendingPosition = position;
     }
     private void TimeClick(object sender, RoutedEventArgs e)
     {
-        TranscriptRows.SelectedItem = ((Button)sender).DataContext;
-        JumpToCue();
+        var button = (Button)sender;
+        if (TranscriptRows.ContainerFromElement(button) is ListBoxItem row) row.IsSelected = true;
+        JumpToCue((Cue)button.DataContext);
     }
 
-    private void CueClick(object sender, MouseButtonEventArgs e) => JumpToCue();
-    private void CueKey(object sender, KeyEventArgs e) { if (e.Key == Key.Enter) JumpToCue(); }
-    private void JumpToCue()
+    // У кнопки внутри абзаца свой таймкод. Двойной щелчок или Enter на ней
+    // не должен дополнительно перематывать к первой реплике абзаца.
+    private void CueClick(object sender, MouseButtonEventArgs e)
     {
-        if (TranscriptRows.SelectedItem is DisplayCue cue && OpenPlayer())
+        if (e.OriginalSource is FrameworkElement { DataContext: ReadingParagraph paragraph })
+            JumpToCue(paragraph.Cues[0]);
+    }
+
+    private void CueKey(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter && e.OriginalSource is ListBoxItem { DataContext: ReadingParagraph paragraph })
+            JumpToCue(paragraph.Cues[0]);
+    }
+
+    private void JumpToCue(Cue cue)
+    {
+        if (OpenPlayer())
         {
-            player.Position = TimeSpan.FromMilliseconds(cue.Cue.Start);
-            player.Play();
+            SeekTo(TimeSpan.FromMilliseconds(cue.Start));
+            PlayWhenReady();
             isPlaying = true;
             PlayButton.Content = "Пауза";
         }

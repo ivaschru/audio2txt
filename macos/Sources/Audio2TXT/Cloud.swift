@@ -2,17 +2,6 @@ import AppKit
 import CryptoKit
 import Security
 
-struct Transcript: Codable, Equatable {
-    struct Cue: Codable, Equatable {
-        let start: Int
-        let end: Int
-        let speaker: String?
-        let text: String
-    }
-    let speakers: [String: String]
-    let cues: [Cue]
-}
-
 struct CloudEntry: Codable {
     let id: String
     let title: String

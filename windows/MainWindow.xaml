@@ -75,7 +75,8 @@
                         <DockPanel x:Name="Player" Margin="0,8,0,4">
                             <Button x:Name="PlayButton" Click="PlayClick">Воспроизвести</Button>
                             <TextBlock x:Name="PlayTime" DockPanel.Dock="Right" MinWidth="109" FontSize="{DynamicResource SmallSize}" TextAlignment="Right" VerticalAlignment="Center"/>
-                            <Slider x:Name="Seek" Margin="4,3" Minimum="0" ValueChanged="SeekChanged"
+                            <Slider x:Name="Seek" Margin="4,3" Minimum="0" Maximum="0" IsMoveToPointEnabled="True"
+                                    ValueChanged="SeekChanged" Thumb.DragStarted="SeekStarted" Thumb.DragCompleted="SeekCompleted"
                                     AutomationProperties.Name="Позиция воспроизведения"/>
                         </DockPanel>
                         <Border x:Name="ProcessingCard" BorderBrush="{DynamicResource Edge}" BorderThickness="1" CornerRadius="12" Margin="0,7,0,12" Padding="10">
@@ -102,19 +103,33 @@
                         </WrapPanel>
                     </StackPanel>
                     <ListBox x:Name="TranscriptRows" Background="{DynamicResource Paper}" MouseDoubleClick="CueClick"
-                             KeyDown="CueKey" AutomationProperties.Name="Реплики расшифровки"
+                             KeyDown="CueKey" AutomationProperties.Name="Абзацы расшифровки"
                              ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                         <ListBox.ItemTemplate>
                             <DataTemplate>
-                                <Grid Margin="0,4,0,6">
-                                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                                    <Button Content="{Binding Time}" VerticalAlignment="Top" Padding="6,3" Click="TimeClick"
-                                        FontSize="{DynamicResource SmallSize}" Foreground="{DynamicResource Accent}" ToolTip="Воспроизвести с этой реплики"/>
-                                    <StackPanel Grid.Column="1">
-                                        <TextBlock Text="{Binding Speaker}" FontWeight="SemiBold" Opacity="0.8"/>
-                                        <TextBlock Text="{Binding Text}" TextWrapping="Wrap"/>
-                                    </StackPanel>
-                                </Grid>
+                                <StackPanel Margin="0,4,0,6">
+                                    <DockPanel Margin="0,0,0,5">
+                                        <TextBlock Text="{Binding Speaker}" FontWeight="SemiBold" Opacity="0.8"
+                                                   MaxWidth="180" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                                        <!-- Длинная цепочка таймкодов прокручивается отдельно от текста. -->
+                                        <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled"
+                                                      Focusable="False">
+                                            <ItemsControl ItemsSource="{Binding Cues}">
+                                                <ItemsControl.ItemsPanel>
+                                                    <ItemsPanelTemplate><StackPanel Orientation="Horizontal"/></ItemsPanelTemplate>
+                                                </ItemsControl.ItemsPanel>
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Button Content="{Binding Time}" Click="TimeClick" Padding="6,3" Margin="6,0,0,0"
+                                                                FontSize="{DynamicResource SmallSize}" Foreground="{DynamicResource Accent}"
+                                                                ToolTip="Воспроизвести с этой реплики"/>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                        </ScrollViewer>
+                                    </DockPanel>
+                                    <TextBlock Text="{Binding Text}" TextWrapping="Wrap"/>
+                                </StackPanel>
                             </DataTemplate>
                         </ListBox.ItemTemplate>
                     </ListBox>

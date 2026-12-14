@@ -5,6 +5,52 @@ import Foundation
 /// Runs the production engine with an explicitly prepared simulator fixture.
 /// Runtime and model files are supplied by the test rather than bundled in the app.
 enum IntegrationSmoke {
+    // На симуляторе используем настоящий AVAudioPlayer с тестовым WAV.
+    // Держим жест дольше двух тиков таймера, чтобы заметить откат ползунка.
+    @MainActor
+    static func runPlayback(library: Library) async {
+        let directory = URL.documentsDirectory.appending(path: "IntegrationTest", directoryHint: .isDirectory)
+        let result = directory.appending(path: "playback-result.txt")
+        let id = UUID()
+        do {
+            guard await library.importAudio(directory.appending(path: "playback.wav"), id: id),
+                  let item = library.item(id) else { throw AppError.message("Не удалось открыть тестовый WAV.") }
+            defer { library.closePlayer(); library.erase(item) }
+            guard item.duration >= 10 else { throw AppError.message("Для теста нужно 10 секунд аудио.") }
+            for (seconds, resume) in [(2.0, false), (6.0, true), (1.0, false)] {
+                if library.playbackProbe.playing != resume { library.play(item) }
+                library.scrub(item, editing: true)
+                let pausedAt = library.playbackProbe.time
+                for offset in 1...40 {
+                    library.seek(item, to: seconds * Double(offset) / 40)
+                    try await Task.sleep(for: .milliseconds(10))
+                    let probe = library.playbackProbe
+                    guard !probe.playing, abs(probe.time - pausedAt) < 0.02 else {
+                        throw AppError.message("Плеер двигался во время перемотки.")
+                    }
+                }
+                guard library.playbackClock == seconds else { throw AppError.message("Счётчик отстал.") }
+                library.scrub(item, editing: false)
+                let probe = library.playbackProbe
+                guard probe.playing == resume, abs(probe.time - seconds) < 0.1 else {
+                    throw AppError.message("При отпускании нарушена позиция или состояние плеера.")
+                }
+                try await Task.sleep(for: .milliseconds(250))
+                if resume && library.playbackProbe.time <= seconds {
+                    throw AppError.message("Звук не возобновился.")
+                }
+            }
+            library.play(item, from: 3)
+            library.scrub(item, editing: true)
+            library.closePlayer()
+            library.scrub(item, editing: false)
+            guard library.playbackID == nil else { throw AppError.message("Открылся закрытый плеер.") }
+            try "PASS".write(to: result, atomically: true, encoding: .utf8)
+        } catch {
+            try? error.localizedDescription.write(to: result, atomically: true, encoding: .utf8)
+        }
+    }
+
     @MainActor
     static func runAccountDeletion() {
         let local = Transcript(speakers: [:], cues: [.init(start: 0, end: 100, speaker: nil, text: "Локально")])

@@ -3,17 +3,6 @@ import UIKit
 import CryptoKit
 import Security
 
-struct Transcript: Codable, Equatable, Sendable {
-    struct Cue: Codable, Equatable, Sendable {
-        let start: Int
-        let end: Int
-        let speaker: String?
-        let text: String
-    }
-    let speakers: [String: String]
-    let cues: [Cue]
-}
-
 struct CloudEntry: Codable {
     let id: String
     let title: String

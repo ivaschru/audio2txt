@@ -384,7 +384,7 @@ struct Home: View {
     #if DEBUG
     private var isEngineTest: Bool {
         let arguments = ProcessInfo.processInfo.arguments
-        return arguments.contains("--audio2txt-vad-smoke") || arguments.contains("--audio2txt-overlap-smoke")
+        return arguments.contains("--audio2txt-playback-smoke") || arguments.contains("--audio2txt-vad-smoke") || arguments.contains("--audio2txt-overlap-smoke")
     }
     #endif
 
@@ -394,6 +394,7 @@ struct Home: View {
         if arguments.contains("--audio2txt-overlap-smoke") { await OverlapSmoke.run() }
         if arguments.contains("--audio2txt-vad-smoke") { await DictationSmoke.run() }
         #if targetEnvironment(simulator)
+        if arguments.contains("--audio2txt-playback-smoke") { await IntegrationSmoke.runPlayback(library: library) }
         if arguments.contains("--audio2txt-account-smoke") { IntegrationSmoke.runAccountDeletion() }
         if arguments.contains("--audio2txt-smoke") { await IntegrationSmoke.run(library: library) }
         if arguments.contains("--audio2txt-recording-smoke") { await IntegrationSmoke.runRecordingActivity(library: library) }
@@ -424,6 +425,57 @@ func clock(_ seconds: Double) -> String {
     let value = Int(max(0, seconds.isFinite ? seconds : 0))
     return value >= 3_600 ? String(format: "%d:%02d:%02d", value / 3600, value / 60 % 60, value % 60)
         : String(format: "%02d:%02d", value / 60, value % 60)
+}
+
+private struct TranscriptReadingView: View {
+    let transcript: Transcript
+    let search: String
+    let item: Recording
+    let library: Library
+    @State private var paragraphs: [Transcript.ReadingParagraph] = []
+
+    var body: some View {
+        LazyVStack(alignment: .leading, spacing: 0) {
+            ForEach(paragraphs.indices, id: \.self) { index in
+                let paragraph = paragraphs[index]
+                // Поиск видит целую фразу, даже если слова лежат по разные стороны таймкода.
+                if search.isEmpty || paragraph.text.localizedCaseInsensitiveContains(search) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 9) {
+                            if let id = paragraph.speaker, let label = transcript.speakers[id] {
+                                Text(label).font(.caption.weight(.semibold))
+                                    .foregroundStyle(Palette.secondary)
+                            }
+                            // Длинный монолог не должен расширять экран. Каждая
+                            // метка по-прежнему ведёт к своему месту в записи.
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 12) {
+                                    ForEach(paragraph.cues.indices, id: \.self) { cueIndex in
+                                        let seconds = Double(paragraph.cues[cueIndex].start) / 1000
+                                        if item.audioFile != nil {
+                                            Button { library.play(item, from: seconds) } label: {
+                                                Text(clock(seconds)).frame(minWidth: 44, minHeight: 44)
+                                                    .contentShape(Rectangle())
+                                            }.font(.caption.monospacedDigit().weight(.semibold))
+                                        } else {
+                                            Text(clock(seconds)).font(.caption.monospacedDigit())
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Text(paragraph.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    }.padding(.vertical, 7)
+                    Divider().overlay(Palette.stroke)
+                }
+            }
+        }
+        // Плеер обновляется чаще документа. Строим абзацы при замене текста,
+        // включая переключение между локальной и облачной версиями.
+        .onChange(of: transcript, initial: true) { _, value in
+            paragraphs = value.readingParagraphs
+        }
+    }
 }
 
 private struct RecordingDetail: View {
@@ -478,29 +530,8 @@ private struct RecordingDetail: View {
                         TextField("Найти в расшифровке", text: $search)
                             .padding(.horizontal, 12).frame(minHeight: 44)
                             .background(Palette.card, in: RoundedRectangle(cornerRadius: 12))
-                        LazyVStack(alignment: .leading, spacing: 0) {
-                            ForEach(transcript.cues.indices, id: \.self) { index in
-                                let cue = transcript.cues[index]
-                                if search.isEmpty || cue.text.localizedCaseInsensitiveContains(search) {
-                                    VStack(alignment: .leading, spacing: 5) {
-                                        HStack(spacing: 9) {
-                                            if item.audioFile != nil {
-                                                Button(clock(Double(cue.start) / 1000)) {
-                                                    library.play(item, from: Double(cue.start) / 1000)
-                                                }.font(.caption.monospacedDigit().weight(.semibold)).frame(minHeight: 44)
-                                            } else {
-                                                Text(clock(Double(cue.start) / 1000)).font(.caption.monospacedDigit())
-                                            }
-                                            if let speaker = cue.speaker, let label = transcript.speakers[speaker] {
-                                                Text(label).font(.caption.weight(.semibold)).foregroundStyle(Palette.secondary)
-                                            }
-                                        }
-                                        Text(cue.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                                    }.padding(.vertical, 7)
-                                    Divider().overlay(Palette.stroke)
-                                }
-                            }
-                        }
+                        TranscriptReadingView(transcript: transcript, search: search,
+                                              item: item, library: library)
                     }
                 }
             }
@@ -594,10 +625,9 @@ private struct RecordingDetail: View {
             }.buttonStyle(.plain).accessibilityLabel(library.playing == item.id ? "Пауза" : "Воспроизвести")
             VStack(alignment: .leading, spacing: 2) {
                 Slider(value: Binding(get: { library.playbackID == item.id ? library.playbackClock : 0 },
-                    set: { value in
-                        if library.playbackID == item.id { library.seek(value) }
-                        else { library.play(item, from: value) }
-                    }), in: 0...max(1, item.duration))
+                    set: { library.seek(item, to: $0) }),
+                    in: 0...max(1, item.duration),
+                    onEditingChanged: { library.scrub(item, editing: $0) })
                     .accessibilityLabel("Позиция в записи")
                 HStack {
                     Text(clock(library.playbackID == item.id ? library.playbackClock : 0))

@@ -39,6 +39,7 @@ var temporary = Directory.CreateTempSubdirectory("Audio2TXT-tests-");
 try
 {
     SelfTest.Run(null);
+    Console.WriteLine("OK playback scrub, paused seek, cancellation, keyboard and source reset");
     Console.WriteLine("OK 120 cues TXT, CSV, JSON, SRT, VTT, DOCX");
     var dir = temporary.FullName;
     var engine = Directory.CreateDirectory(Path.Combine(dir, "portable-engine")).FullName;
