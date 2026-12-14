@@ -13,6 +13,42 @@ private enum DictationFocus {
         return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid ? pid : nil
     }
 
+    /// Chromium may expose only the application until an assistive client
+    /// asks for its UI tree. This includes Electron apps with renamed
+    /// frameworks. Check their packaged resources, not the app name.
+    static func prepareEditor(_ pid: pid_t) -> Bool {
+        guard let bundle = NSRunningApplication(processIdentifier: pid)?.bundleURL,
+              usesChromium(bundle), AXIsProcessTrusted(), focusedElement(pid) == nil else { return false }
+        let app = AXUIElementCreateApplication(pid)
+        let enhanced = "AXEnhancedUserInterface" as CFString
+        var enabled: CFTypeRef?
+        AXUIElementCopyAttributeValue(app, enhanced, &enabled)
+        guard enabled as? Bool != true else { return false }
+
+        // Electron documents AXManualAccessibility. Some hosts reject it
+        // but handle Chromium's alternative before returning notImplemented.
+        // Neither result proves that a field is editable. Only a fresh
+        // focusedElement lookup can let the queued paste through.
+        let result = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        if result == .attributeUnsupported || result == .notImplemented {
+            let fallback = AXUIElementSetAttributeValue(app, enhanced, kCFBooleanTrue)
+            return fallback == .success || fallback == .notImplemented
+        }
+        return result == .success
+    }
+
+    static func usesChromium(_ bundle: URL) -> Bool {
+        let contents = bundle.appendingPathComponent("Contents")
+        let files = FileManager.default
+        if files.fileExists(atPath: contents.appendingPathComponent("Resources/app.asar").path) { return true }
+        let frameworks = contents.appendingPathComponent("Frameworks")
+        let children = (try? files.contentsOfDirectory(at: frameworks, includingPropertiesForKeys: nil)) ?? []
+        return children.contains { framework in
+            framework.pathExtension == "framework" &&
+                files.fileExists(atPath: framework.appendingPathComponent("Resources/chrome_100_percent.pak").path)
+        }
+    }
+
     private static func focusedElement(_ pid: pid_t) -> AXUIElement? {
         let app = AXUIElementCreateApplication(pid)
         var value: CFTypeRef?
@@ -61,12 +97,18 @@ final class DictationPaste {
     private let attempt: (String) -> Attempt
     private let now: () -> ContinuousClock.Instant
     private let schedule: Schedule
+    private let frontmost: () -> pid_t?
+    private let prepare: (pid_t) -> Bool
+    private var attemptedEditors: Set<pid_t> = []
+    private var editorDeadlines: [pid_t: ContinuousClock.Instant] = [:]
     private var queue: [Request] = []
     private var focusDeadline: ContinuousClock.Instant?
     private var focusRetry: (() -> Void)?
     private var pasteInFlight: (() -> Void)?
 
     init() {
+        frontmost = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+        prepare = DictationFocus.prepareEditor
         attempt = Self.post
         now = { .now }
         schedule = { delay, action in
@@ -79,10 +121,26 @@ final class DictationPaste {
     }
 
     init(attempt: @escaping (String) -> Attempt,
-         now: @escaping () -> ContinuousClock.Instant, schedule: @escaping Schedule) {
+         now: @escaping () -> ContinuousClock.Instant, schedule: @escaping Schedule,
+         frontmost: @escaping () -> pid_t? = { nil }, prepare: @escaping (pid_t) -> Bool = { _ in false }) {
+        self.frontmost = frontmost
+        self.prepare = prepare
         self.attempt = attempt
         self.now = now
         self.schedule = schedule
+    }
+
+    @discardableResult
+    func prepareActiveEditor() -> ContinuousClock.Instant? {
+        // Electron waits two seconds after the last request. Asking every
+        // 150 ms would keep resetting that timer. Start while listening and
+        // try a new app only if the user switches destinations mid-phrase.
+        guard let pid = frontmost() else { return nil }
+        if attemptedEditors.insert(pid).inserted, prepare(pid) {
+            editorDeadlines[pid] = now().advanced(by: .milliseconds(2500))
+        }
+        // Switching to an unrelated app must not extend its fallback timer.
+        return editorDeadlines[pid]
     }
 
     func insert(_ text: String, done: @escaping (Bool) -> Void) {
@@ -104,7 +162,10 @@ final class DictationPaste {
         let text = queue.map(\.text).joined()
         switch attempt(text) {
         case .waitingForFocus:
-            let delay = focusDeadline.map { min(.milliseconds(150), now().duration(to: $0)) }
+            let editorDeadline = prepareActiveEditor()
+            let delay = focusDeadline.map { deadline in
+                min(.milliseconds(150), now().duration(to: max(deadline, editorDeadline ?? deadline)))
+            }
                 ?? .milliseconds(150)
             if delay <= .zero {
                 complete(takeQueue(), inserted: false)
@@ -146,6 +207,8 @@ final class DictationPaste {
     func cancel() {
         queue.removeAll()
         focusDeadline = nil
+        attemptedEditors.removeAll()
+        editorDeadlines.removeAll()
         focusRetry?()
         focusRetry = nil
         pasteInFlight?()

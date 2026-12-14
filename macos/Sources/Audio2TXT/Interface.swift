@@ -1343,6 +1343,9 @@ struct DictationBadge: View {
 
     private static let verticalPadding: CGFloat = 10
     private static let actionRowHeight: CGFloat = 32
+    // Include the gap in both layouts so showing Copy doesn't move the
+    // badge. The gap stays draggable, outside the buttons' hit area.
+    private static let recoverySpacing: CGFloat = 12
     static var actionAreaHeight: CGFloat { verticalPadding + actionRowHeight }
 
     let phase: Dictation.Phase
@@ -1354,7 +1357,7 @@ struct DictationBadge: View {
         ZStack(alignment: .leading) {
             // Reserve the recovery layout from the start. At the bottom edge
             // an increase in the card's size would otherwise move its top.
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: Self.recoverySpacing) {
                 label(Dictation.partialInsertionFailureMessage, icon: "waveform")
                 Color.clear.frame(height: Self.actionRowHeight)
             }
@@ -1362,7 +1365,7 @@ struct DictationBadge: View {
             .accessibilityHidden(true)
 
             if let recovery {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: Self.recoverySpacing) {
                     label(feedback ?? Dictation.insertionFailureMessage, icon: "waveform")
                     HStack {
                         Button("Скопировать", systemImage: "doc.on.doc", action: recovery.copy)

@@ -92,6 +92,7 @@ enum SelfTest {
         try checkOnboarding()
         try checkDictation()
         try checkDictationFocusRecovery()
+        try checkDelayedDictationEditor()
         try checkFloatingPanels()
     }
 
@@ -178,6 +179,56 @@ enum SelfTest {
         reopened.dismiss()
         guard reopened.step == nil, closedCount == 1 else {
             throw AppError.message("«Быстрый старт» не вернулся к экрану, откуда его открыли.")
+        }
+    }
+
+    private static func checkDelayedDictationEditor() throws {
+        // Model a short utterance ending before Electron exposes the text
+        // area. A repeated activation would push its debounce past timeout.
+        let start = ContinuousClock.now
+        var now = start
+        var pid: pid_t = 1
+        var prepared: [pid_t] = []
+        var jobs: [(Duration, @MainActor () -> Void)] = []
+        var posted: [String] = []
+        var results: [Bool] = []
+        let paste = DictationPaste(attempt: { text in
+            guard pid == 2, start.duration(to: now) >= .milliseconds(2100) else { return .waitingForFocus }
+            posted.append(text)
+            return .posted {}
+        }, now: { now }, schedule: { delay, job in
+            jobs.append((delay, job))
+            return {}
+        }, frontmost: { pid }, prepare: { target in
+            prepared.append(target)
+            return target == 2
+        })
+        func drain() {
+            for _ in 0..<24 where !jobs.isEmpty {
+                let (delay, job) = jobs.removeFirst()
+                now = now.advanced(by: delay)
+                job()
+            }
+        }
+        paste.prepareActiveEditor()
+        pid = 2
+        paste.finish()
+        paste.insert("Первая") { results.append($0) }
+        paste.insert(" фраза") { results.append($0) }
+        drain()
+        guard prepared == [1, 2], posted == ["Первая фраза"], results == [true, true], jobs.isEmpty else {
+            throw AppError.message("Вставка не дождалась активного редактора или повторила текст.")
+        }
+        paste.cancel()
+        paste.prepareActiveEditor()
+        pid = 1
+        let finished = now
+        paste.finish()
+        paste.insert("Без редактора") { results.append($0) }
+        drain()
+        guard prepared == [1, 2, 2, 1], posted.count == 1, results.last == false,
+              finished.duration(to: now) == .seconds(1), jobs.isEmpty else {
+            throw AppError.message("Смена приложения должна вернуть обычное ожидание активного поля.")
         }
     }
 

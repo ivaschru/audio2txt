@@ -267,6 +267,7 @@ final class Dictation: ObservableObject {
                 try capture.start()
                 session.capture = capture
                 self.phase = .listening
+                self.paste.prepareActiveEditor()
                 worker.warm(hints: terms.hints, spelling: terms.effectiveSpelling) { [weak self, weak session] result in
                     guard let self, let session, self.session === session else { return }
                     if case .failure(let error) = result { self.fail(error.localizedDescription) }
