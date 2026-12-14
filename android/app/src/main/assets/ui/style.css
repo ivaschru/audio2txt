@@ -72,7 +72,13 @@ i { font-style:normal; }
 .spread { justify-content:space-between; }
 .stack { display:grid; gap:13px; }
 .home { gap:21px; }
-.refresh-hint { color:var(--accent); text-align:center; font-size:14px; padding:6px 0 15px; }
+/* Шапка остаётся вне прокрутки. Смещается только содержимое списка. */
+.refresh-hint { overflow:hidden; height:0; color:var(--accent); text-align:center; font-size:14px; }
+.refresh-content, .refresh-progress {
+    display:grid; justify-items:center; gap:5px; padding:2px 0 10px;
+}
+.refresh-progress .icon { color:var(--accent); animation:refresh-spin .85s linear infinite; }
+@keyframes refresh-spin { to { transform:rotate(360deg); } }
 .panel {
     background:var(--card); border:1px solid var(--stroke); border-radius:var(--round);
     padding:17px; display:grid; gap:13px;

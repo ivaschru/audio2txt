@@ -100,7 +100,6 @@ struct Home: View {
     @AppStorage("retentionDays") private var retentionDays = AudioRetention.defaultDays
 
     @State private var path: [UUID] = []
-    @State private var pullReady = false
     @State private var search = ""
     @State private var settings = false
     @State private var showTrash = false
@@ -116,64 +115,65 @@ struct Home: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
-                    HStack(spacing: 10) {
-                        BrandMark().frame(width: 26, height: 24)
-                        Text("Audio2TXT").font(.title3.weight(.heavy))
-                        Spacer()
-                        IconControl(image: "gearshape", label: "Настройки") { settings = true }
-                    }
-                    VStack(alignment: .leading, spacing: 13) {
-                        Text("Мои записи").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
-                        if let account = library.account {
-                            // Подсказка и действие используют один порог. При возврате
-                            // пальца назад текст меняется и синхронизация отменяется.
-                            Label(library.syncState ?? SyncPull.hint(ready: pullReady),
-                                  systemImage: library.syncState != nil ? "arrow.triangle.2.circlepath" : (pullReady ? "arrow.up" : "arrow.down"))
-                                .font(.footnote).foregroundStyle(Palette.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(SyncPull(ready: $pullReady) {
-                                    Task { await library.sync(for: account.accountId, notify: false) }
-                                })
-                                .accessibilityAction(named: "Синхронизировать тексты") {
-                                    Task { await library.sync(for: account.accountId) }
-                                }
-                        }
-                        if !library.visible.isEmpty {
-                            HStack(spacing: 10) {
-                                Image(systemName: "magnifyingglass").accessibilityHidden(true)
-                                TextField("Поиск по названию", text: $search)
-                                    .accessibilityLabel("Поиск по названию")
-                                if !search.isEmpty {
-                                    Button { search = "" } label: {
-                                        Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44)
-                                    }.accessibilityLabel("Очистить поиск")
-                                }
-                            }
-                            .padding(.leading, 14)
-                            .frame(minHeight: 46)
-                            .background(Palette.card, in: RoundedRectangle(cornerRadius: 14))
-                            .foregroundStyle(Palette.secondary)
-                        }
-                    }
-                    if shown.isEmpty { empty } else { recordings }
-                    if !library.trash.isEmpty {
-                        Button { showTrash = true } label: {
-                            Label("Недавно удалённые", systemImage: "trash")
-                                .font(.subheadline.weight(.semibold))
-                                .frame(minHeight: 44)
-                        }
-                    }
+            VStack(spacing: 0) {
+                HStack(spacing: 10) {
+                    BrandMark().frame(width: 26, height: 24)
+                    Text("Audio2TXT").font(.title3.weight(.heavy))
+                    Spacer()
+                    IconControl(image: "gearshape", label: "Настройки") { settings = true }
                 }
                 .frame(maxWidth: 640)
                 .padding(.horizontal, 22)
                 .padding(.top, 16)
-                .padding(.bottom, 25)
-                .frame(maxWidth: .infinity)
+                .padding(.bottom, 6)
+
+                LibraryScroll(accountID: library.account?.accountId, busy: library.syncState != nil) { id in
+                    await library.sync(for: id, notify: false)
+                } content: {
+                    VStack(alignment: .leading, spacing: 22) {
+                        VStack(alignment: .leading, spacing: 13) {
+                            Text("Мои записи").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+                                .accessibilityActions {
+                                    if let account = library.account {
+                                        Button("Синхронизировать тексты") {
+                                            Task { await library.sync(for: account.accountId) }
+                                        }
+                                    }
+                                }
+                            if !library.visible.isEmpty {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "magnifyingglass").accessibilityHidden(true)
+                                    TextField("Поиск по названию", text: $search)
+                                        .accessibilityLabel("Поиск по названию")
+                                    if !search.isEmpty {
+                                        Button { search = "" } label: {
+                                            Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44)
+                                        }.accessibilityLabel("Очистить поиск")
+                                    }
+                                }
+                                .padding(.leading, 14)
+                                .frame(minHeight: 46)
+                                .background(Palette.card, in: RoundedRectangle(cornerRadius: 14))
+                                .foregroundStyle(Palette.secondary)
+                            }
+                        }
+                        if shown.isEmpty { empty } else { recordings }
+                        if !library.trash.isEmpty {
+                            Button { showTrash = true } label: {
+                                Label("Недавно удалённые", systemImage: "trash")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(minHeight: 44)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: 640)
+                    .padding(.horizontal, 22)
+                    .padding(.top, 16)
+                    .padding(.bottom, 25)
+                    .frame(maxWidth: .infinity)
+                }
             }
             .background(Palette.paper)
-            .scrollBounceBehavior(.always, axes: .vertical)
             .toolbar(.hidden, for: .navigationBar)
             .safeAreaInset(edge: .bottom, spacing: 0) { controls }
             .navigationDestination(for: UUID.self) { id in
@@ -834,6 +834,8 @@ private struct Settings: View {
                         Button("Синхронизировать тексты") {
                             Task { await library.sync(for: account.accountId) }
                         }.disabled(library.syncState != nil)
+                        Text("Потяните список записей вниз, чтобы синхронизировать тексты с личным кабинетом.")
+                            .font(.footnote).foregroundStyle(Palette.secondary)
                         Toggle("Автосинхронизация текстов", isOn: Binding(
                             get: { library.automaticSyncEnabled },
                             set: { library.setAutomaticSync($0, for: account.accountId) }
@@ -928,16 +930,93 @@ private struct ExportSheet: View {
     }
 }
 
-// Наблюдаем штатный жест UIScrollView, не добавляя второй распознаватель,
-// который мог бы перехватывать прокрутку списка и навигацию в iOS 17.
-private struct SyncPull: UIViewRepresentable {
-    @Binding var ready: Bool
-    var refresh: () -> Void
+// Шапка остаётся над прокруткой. При вытягивании список сам освобождает
+// место сверху. Подсказка лежит поверх этого зазора и не меняет ни высоту
+// списка, ни смещение, по которому мы определяем готовность к обновлению.
+private struct LibraryScroll<Content: View>: View {
+    let accountID: String?
+    let busy: Bool
+    let refresh: (String) async -> Void
+    @ViewBuilder let content: () -> Content
+    @State private var distance: CGFloat = 0
+    @State private var refreshing = false
+    // У стрелки и индикатора загрузки одна ось, в 18 пунктах от шапки.
+    // Высота подписи влияет только на порог при крупном системном шрифте.
+    private let indicatorHeight: CGFloat = 36
+    @State private var labelHeight: CGFloat = 0
+    private var threshold: CGFloat { max(84, indicatorHeight + labelHeight + 8) }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    static func hint(ready: Bool) -> String {
-        ready ? "Отпустите, чтобы синхронизировать тексты с личным кабинетом"
-              : "Потяните, чтобы синхронизировать тексты с личным кабинетом"
+    var body: some View {
+        VStack(spacing: 0) {
+            if refreshing {
+                ProgressView("Синхронизация").labelsHidden()
+                    .frame(height: indicatorHeight)
+            }
+            ScrollView {
+                content()
+                    .background {
+                        if let accountID {
+                            SyncPull(distance: $distance, threshold: threshold) {
+                                guard !busy else { return }
+                                refreshing = true
+                                Task {
+                                    defer { refreshing = false }
+                                    await refresh(accountID)
+                                }
+                            }
+                        }
+                    }
+            }
+            .scrollBounceBehavior(.always, axes: .vertical)
+            .overlay(alignment: .top) {
+                if distance > 0, !busy, !refreshing, accountID != nil {
+                    let progress = min(1, distance / threshold)
+                    // Сначала центр следует за серединой открывшегося зазора,
+                    // затем остаётся на месте. Подпись всегда под стрелкой.
+                    // Замена всей разметки через ViewThatFits сдвигала центр
+                    // вверх в момент, когда начинал помещаться скрытый текст.
+                    let reveal = min(1, distance / indicatorHeight)
+                    VStack(spacing: 0) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(Palette.accent)
+                            .rotationEffect(.degrees(reduceMotion ? 0 : (progress - 1) * 270))
+                            .scaleEffect(reveal)
+                            .frame(height: indicatorHeight)
+                            .offset(y: (reveal - 1) * indicatorHeight / 2)
+                            .opacity(reveal)
+                            .accessibilityHidden(true)
+                        Text("Отпустите, чтобы синхронизировать тексты с личным кабинетом")
+                            .font(.footnote)
+                            .foregroundStyle(Palette.secondary)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+                                labelHeight = $0
+                            }
+                            .opacity(distance >= threshold ? 1 : 0)
+                            .accessibilityHidden(distance < threshold)
+                    }
+                    .padding(.horizontal, 18)
+                    .frame(maxWidth: .infinity, alignment: .top)
+                    .allowsHitTesting(false)
+                }
+            }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: refreshing)
+        .onChange(of: accountID) { distance = 0 }
+        .onDisappear { distance = 0 }
     }
+}
+
+// UIScrollView уже обрабатывает жест. Наблюдаем его, чтобы подпись
+// «Отпустите» и запуск использовали один порог и не было второго запроса
+// от конкурирующего распознавателя при отпускании.
+private struct SyncPull: UIViewRepresentable {
+    @Binding var distance: CGFloat
+    let threshold: CGFloat
+    var refresh: () -> Void
 
     func makeUIView(context: Context) -> Observer { Observer() }
     func updateUIView(_ view: Observer, context: Context) { view.pull = self }
@@ -967,11 +1046,12 @@ private struct SyncPull: UIViewRepresentable {
             // Скролл из середины списка сам по себе обновление не запускает.
             let distance = -scroll.contentOffset.y - scroll.adjustedContentInset.top
             switch gesture.state {
-            case .changed: pull.ready = distance >= 64
+            case .changed: pull.distance = max(0, distance)
             case .ended:
-                if pull.ready { pull.refresh() }
-                pull.ready = false
-            case .cancelled, .failed, .began: pull.ready = false
+                let ready = pull.distance >= pull.threshold
+                pull.distance = 0
+                if ready { pull.refresh() }
+            case .cancelled, .failed, .began: pull.distance = 0
             default: break
             }
         }

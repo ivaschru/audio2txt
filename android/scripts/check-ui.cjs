@@ -115,30 +115,65 @@ async function main() {
         assert.deepEqual(await drain(),[{action:"beginSeek",id:row.id},{action:"select",id:""}]);
         // Обновление доступно до первой записи и при отключённой
         // автосинхронизации, но не гостю и не параллельно текущей задаче.
+        const hint = page.locator(".refresh-hint");
+        const spinner = page.getByRole("progressbar",{name:"Синхронизация текстов"});
         const pull = async (delta=100,end="touchEnd")=>{
+            assert.equal(await hint.count(),0);
             // Начинаем на заголовке текущего экрана. На Linux из-за других
             // метрик шрифта фиксированная точка в карточке попадала на ползунок.
             const title = await page.locator("main h1").boundingBox();
             const x = title.x + title.width/2, start = title.y + title.height/2;
-            for (const [type,y] of [["touchStart",start],["touchMove",start+delta],[end,null]]) {
-                await touch.send("Input.dispatchTouchEvent",{type,touchPoints:y==null?[]:[{x,y}]});
-                if (type==="touchMove" && (delta===30 || end==="touchCancel")) {
-                    const verb = delta===30 ? "Потяните" : "Отпустите";
-                    assert.equal(await page.locator(".refresh-hint").textContent(),
-                        verb+", чтобы синхронизировать тексты с личным кабинетом");
+            const swipe=(type,distance)=>touch.send("Input.dispatchTouchEvent",{type,
+                touchPoints:distance==null ? [] : [{x,y:start+distance}]});
+            const header=await page.locator("header").boundingBox();
+            await swipe("touchStart",0);
+            let shortHeight, shortRotation;
+            // Жест с отменой пересекает порог. Проверяем, что сначала открыт
+            // лишь небольшой зазор, а стрелка поворачивается при продолжении.
+            for (const distance of end==="touchCancel" ? [30,65,delta] : [delta]) {
+                await swipe("touchMove",distance);
+                if (distance!==30 && end!=="touchCancel") continue;
+                assert.equal(await hint.getByText(/Потяните/).count(),0);
+                assert.equal(await hint.getByText("Отпустите, чтобы синхронизировать тексты с личным кабинетом",
+                    {exact:true}).isVisible(),distance>=72);
+                assert.deepEqual(await page.locator("header").boundingBox(),header);
+                const height = (await hint.boundingBox()).height;
+                assert(height>0);
+                assert(Math.abs((await page.locator("main h1").boundingBox()).y-title.y-height)<1);
+                const arrow=hint.locator(".icon");
+                const rotation=await arrow.evaluate(node=>getComputedStyle(node).transform);
+                const bounds=await arrow.boundingBox();
+                assert(Math.abs(bounds.x+bounds.width/2-page.viewportSize().width/2)<1);
+                if (distance===30) {
+                    shortHeight=height;
+                    shortRotation=rotation;
+                } else {
+                    assert(height>shortHeight);
+                    assert.notEqual(rotation,shortRotation);
                 }
             }
+            await swipe(end);
+            assert.equal(await hint.count(),0);
             return drain();
         };
         assert.deepEqual(await pull(),[]);
         const signed = {...empty,account:"test@example.invalid",auto:false};
         await render(signed);
+        await button("Настройки").click();
+        assert(await page.getByText("Потяните список записей вниз, чтобы синхронизировать тексты с личным кабинетом.").isVisible());
+        await button("Готово").click();
+        assert.equal(await page.locator("main").getByText(/Потяните/).count(),0);
         assert.deepEqual(await pull(30),[]);
         assert.deepEqual(await pull(100,"touchCancel"),[]);
         assert.deepEqual(await pull(),[{action:"sync"}]);
+        assert.equal(await spinner.count(),1);
+        assert.deepEqual(await pull(),[]);
         await render({...signed,rows:[row],work:{label:"Синхронизация текстов",percent:0}});
+        assert.equal(await spinner.count(),1);
+        assert.equal(await spinner.textContent(),"");
         assert.deepEqual(await pull(),[]);
         await render({...signed,rows:[row]});
+        assert.equal(await spinner.count(),0);
         assert.deepEqual(await pull(),[{action:"sync"}]);
         await render({...signed,rows:[row],selected:full});
         assert.deepEqual(await pull(),[]);
