@@ -495,7 +495,10 @@ enum SelfTest {
         // без изменения текста. Проверяем и сохранённый порядок после запуска.
         try JSONEncoder().encode([cache, original]).write(to: root.appendingPathComponent("library.json"))
         let library = Library(libraryRoot: root, restoreAccount: false)
-        try library.refreshMetadata(for: cache, from: restored, owner: owner)
+        guard cache.needsMetadata(restored, owner: owner) else {
+            throw AppError.message("Пропущено обновление даты без изменения версии текста.")
+        }
+        try library.applyChanges(owner: owner, metadata: [cache.id: restored], documents: [], removed: [])
         let saved = Library(libraryRoot: root, restoreAccount: false)
         guard saved.items.map(\.id) == [original.id, cache.id], let copy = saved.items.last,
               copy.created.timeIntervalSince1970 == 1_600_000_000.75, copy.recordedAt == restored.recordedAt,
@@ -503,6 +506,23 @@ enum SelfTest {
               copy.links[owner]?.version == link.version,
               saved.cabinetText(for: copy) == text.withCabinetVersion(link.version) else {
             throw AppError.message("Не обновилась дата копии без изменения версии расшифровки.")
+        }
+
+        // В том же пакете есть удаление в кабинете и новая версия
+        // локальной записи. Проверяем состояние повторным чтением с диска.
+        let edit = CloudEntry(id: "edit", title: "Имя в кабинете", duration: 10000,
+                              created: 1_800_000_000, recordedAt: nil, needsRecordedAt: nil,
+                              version: 4, audio: false, localId: original.id)
+        try saved.applyChanges(owner: owner, metadata: [:],
+                               documents: [(original.id, CloudDocument(entry: edit, document: text))],
+                               removed: [link.id])
+        let updated = Library(libraryRoot: root, restoreAccount: false)
+        guard updated.items.count == 2, let detached = updated.items.first(where: { $0.id == cache.id }),
+              detached.links[owner] == nil, detached.removedCabinetOwners?.contains(owner) == true,
+              detached.audioFile == cache.audioFile, updated.cabinetText(for: detached) == text.withCabinetVersion(3),
+              let local = updated.items.first(where: { $0.id == original.id }),
+              local.title == original.title, local.localText == text, local.links[owner]?.version == 4 else {
+            throw AppError.message("Сверка изменила локальный оригинал или потеряла скачанную копию.")
         }
     }
 

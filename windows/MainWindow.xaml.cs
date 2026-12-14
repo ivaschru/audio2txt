@@ -599,25 +599,7 @@ public partial class MainWindow : Window
     {
         var entry = await cloud.SaveAsync(item, current);
         var document = await cloud.DocumentAsync(entry.Id, current);
-        Accept(document, current, item);
-    }
-
-    private void Accept(CloudDocument value, CloudAccount current, Recording? item)
-    {
-        var entry = value.Entry;
-        item ??= new Recording { AccountScope = current.AccountId, Title = entry.Title, Created = DateTimeOffset.UnixEpoch.AddSeconds(entry.Created) };
-        if (item.Removed) return;
-        item.AccountId = current.AccountId;
-        item.ApplyRecordedAt(entry);
-        if (item.AccountScope != null) item.Title = entry.Title;
-        if (item.JobId == entry.Id) { item.Transcribed = DateTimeOffset.Now; item.JobId = null; }
-        item.ServerId = entry.Id;
-        item.ServerVersion = entry.Version;
-        item.Cabinet = value.Document;
-        item.CloudAudio = entry.Audio;
-        item.CloudDeleted = false;
-        item.Duration = Math.Max(item.Duration, entry.Duration);
-        if (library.Items.Contains(item)) library.Save(); else library.Add(item);
+        library.Accept(item, document);
     }
 
     private bool AutoSyncVisible => LibraryView.IsVisible && WindowState != WindowState.Minimized &&
@@ -635,47 +617,10 @@ public partial class MainWindow : Window
         {
             if (pull)
             {
-                // Reconcile missing links only after reading every page.
-                // A failed request never invalidates a local cached text.
-                var present = new HashSet<string>();
-                string? after = null;
-                while (true)
-                {
-                    if (automatic && !AutoSyncVisible) return;
-                    var page = (await cloud.EntriesAsync(current, after)).Entries;
-                    foreach (var listed in page)
-                    {
-                        // Прерываем автоматический обход между запросами.
-                        // Неполный список нельзя использовать для удаления связей.
-                        if (automatic && !AutoSyncVisible) return;
-                        var entry = listed;
-                        present.Add(entry.Id);
-                        var item = library.Items.FirstOrDefault(x => CanUse(x) && (x.ServerId == entry.Id || x.JobId == entry.Id))
-                            ?? library.Items.FirstOrDefault(x => x.Id == entry.LocalId && CanUse(x));
-                        if (item is { Removed: true } || item is not null && busy.Contains(item.Id)) continue;
-                        // Версия относится к тексту. Дату передаём и принимаем
-                        // даже для уже загруженной версии, без запроса документа.
-                        if (item?.MissingDate(entry) is double date)
-                        {
-                            entry = await cloud.SetRecordedAtAsync(entry.Id, date, current);
-                            if (item.Removed || busy.Contains(item.Id)) continue;
-                        }
-                        item?.ApplyRecordedAt(entry);
-                        if (item?.ServerId == entry.Id && item?.ServerVersion == entry.Version && item?.Cabinet is not null)
-                        {
-                            item.CloudAudio = entry.Audio;
-                            continue;
-                        }
-                        var document = await cloud.DocumentAsync(entry.Id, current);
-                        if (item is not null && (item.Removed || busy.Contains(item.Id))) continue;
-                        Accept(document, current, item);
-                    }
-                    if (page.Count == 0) break;
-                    after = page[^1].Id;
-                }
-                foreach (var row in library.Items.Where(row => !row.Removed && CanUse(row) && !busy.Contains(row.Id)))
-                    if (row.ServerId is string serverId && !present.Contains(serverId)) row.Detach();
-                library.Save();
+                // Один протокол для кнопки и таймера. Если во время загрузки
+                // окно ушло в трей, следующий проход продолжит со старого курсора.
+                if (!await library.PullAsync(cloud, current, () => !automatic || AutoSyncVisible, busy))
+                    return;
                 if (Item == null && Recordings.Items.Count > 0) Recordings.SelectedIndex = 0;
             }
             if (push)
@@ -722,7 +667,7 @@ public partial class MainWindow : Window
                     var job = await cloud.JobAsync(item.JobId!, current);
                     if (job.State == "done")
                     {
-                        Accept(await cloud.DocumentAsync(job.JobId, current), current, item);
+                        library.Accept(item, await cloud.DocumentAsync(job.JobId, current));
                         quotes.Remove(item.Id);
                         Status("Облачная расшифровка готова.");
                     }

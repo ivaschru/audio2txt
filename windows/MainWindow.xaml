@@ -41,6 +41,7 @@
                     <Button Click="OpenStart">Быстрый старт</Button>
                 </DockPanel>
                 <ListBox x:Name="Recordings" ScrollViewer.HorizontalScrollBarVisibility="Disabled" Margin="4,4,4,0" SelectionChanged="Selected"
+                         VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling"
                          MouseRightButtonUp="RecordingMenu" AutomationProperties.Name="Список записей">
                     <ListBox.ItemTemplate>
                         <DataTemplate>

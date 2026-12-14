@@ -524,7 +524,7 @@ private struct RecordingDetail: View {
                             Button("Экспорт", systemImage: "square.and.arrow.up") { showExport = true }
                                 .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44).accessibilityLabel("Экспорт")
                         }
-                        if let remote = library.cabinetCopy(item), let local = item.localText, remote.text != local {
+                        if let remote = library.cachedCopy(item), let local = item.localText, remote.text != local {
                             Picker("Версия", selection: $preferCabinet) {
                                 Text("На iPhone").tag(false); Text("Из кабинета").tag(true)
                             }.pickerStyle(.segmented)

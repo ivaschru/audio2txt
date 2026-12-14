@@ -3,22 +3,6 @@ import UIKit
 import CryptoKit
 import Security
 
-struct CloudEntry: Codable {
-    let id: String
-    let title: String
-    let duration: Int
-    let created: Double
-    // Старый API возвращает только время загрузки. Лишь явный запрос
-    // нового сервера разрешает дополнить ранее загруженную запись.
-    let recordedAt: Double?
-    let needsRecordedAt: Bool?
-    let version: Int
-    let audio: Bool
-    // Present only when this account previously uploaded a native document.
-    // Old servers and recordings created on the web omit the identifier.
-    let localId: UUID?
-}
-
 struct CloudDocument: Decodable {
     let entry: CloudEntry
     let document: Transcript
@@ -156,11 +140,10 @@ final class Cloud {
         let _: Result = try await send("/api/v1/macos/revoke", method: "POST", account: account)
     }
 
-    func entries(account: CloudAccount, after: String?) async throws -> [CloudEntry] {
-        struct Page: Decodable { let entries: [CloudEntry] }
-        let suffix = after.map { "?after=\($0)" } ?? ""
-        let page: Page = try await send("/api/v1/macos/library" + suffix, account: account)
-        return page.entries
+    func changes(account: CloudAccount, cursor: String?) async throws -> LibraryChanges {
+        try await LibraryChanges.read(cursor: cursor) { path in
+            try await self.send(path, account: account)
+        }
     }
 
     func document(_ id: String, account: CloudAccount) async throws -> CloudDocument {

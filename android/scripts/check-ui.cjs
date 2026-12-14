@@ -184,8 +184,24 @@ async function main() {
         assert.equal(await button("Скачать аудио").count(),1);
         assert.equal(await button("Экспорт").count(),1);
 
-        await render({...empty,rows:[row]});
+        // Большая библиотека не должна создавать тысячу кнопок сразу.
+        // Поиск охватывает даже ещё не показанные карточки.
+        const many = Array.from({length:1000},(_,i)=>({...row,id:String(i),created:1700000000000-i,title:"Карточка "+i}));
+        await render({...empty,rows:many});
         const search=page.getByRole("searchbox",{name:"Поиск по названию"});
+        const cards = page.locator(".home .list .item");
+        const initial = await cards.count();
+        assert(initial>0 && initial<many.length);
+        assert.equal(await cards.first().locator("b").textContent(),"Карточка 0");
+        await page.locator("main").evaluate(node=>node.scrollTop=node.scrollHeight);
+        await page.waitForFunction(n=>document.querySelectorAll(".home .list .item").length>n,initial);
+        await render({...empty,rows:many});
+        assert(await cards.count()>initial);
+        await search.fill("Карточка 999");
+        assert.deepEqual(await cards.locator("b").allTextContents(),["Карточка 999"]);
+        await search.fill("");
+        assert.equal(await cards.count(),initial);
+        await render({...empty,rows:[row]});
         await search.fill("План");
         await page.getByRole("button",{name:/Планёрка/}).click();
         await last("select");

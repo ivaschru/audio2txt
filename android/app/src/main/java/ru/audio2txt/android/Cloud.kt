@@ -145,8 +145,9 @@ class Api(private val origin: String = ORIGIN) {
             System.currentTimeMillis() + reply.getLong("expires_in") * 1000)
     }
     fun revoke(user: Account) { call("/api/v1/macos/revoke",user,"POST") }
-    fun entries(user: Account, after: String?) = call(library + (after?.let { "?after=$it" } ?: ""),user)
-        .getJSONArray("entries")
+    fun changes(user: Account, cursor: String?) = call(
+        "$library?sync=1" + (cursor?.let { "&cursor=" + java.net.URLEncoder.encode(it,"UTF-8") } ?: ""),user)
+    fun legacyPage(user: Account, after: String) = call("$library?after=$after",user)
     fun get(user: Account, id: String) = call("$library/$id",user)
     // JSONObject.put с null оставляет поле за пределами запроса. Для старой
     // облачной копии это сохраняет различие между датой записи и загрузки.
@@ -256,44 +257,141 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
         accept(user,api.get(user,id),row.id)
     }
 
-    suspend fun synchronize(user: Account, report: Progress) {
-        var after: String? = null
+    // Значения в одной выдаче могут прийти на разных страницах. Храним
+    // последнее событие каждого документа, включая удаление. Если сервер
+    // сбросил курсор, только его новый полный снимок определяет наличие.
+    private class Changes(var cursor: String?) {
+        val entries = mutableMapOf<String,JSONObject>()
+        val removed = mutableSetOf<String>()
+        var snapshot = false
+    }
+
+    private suspend fun changes(user: Account): Changes {
         val context = currentCoroutineContext()
-        // Link by native UUID before deciding what still needs uploading.
-        // A trashed row must never be recreated by background sync.
-        while (true) {
+        val batch = Changes(db.cursor(user.id))
+        var after: String? = null
+        do {
             context.ensureActive()
-            val page = api.entries(user,after)
-            if (page.length() == 0) break
-            for (i in 0 until page.length()) {
-                context.ensureActive()
-                var entry = page.getJSONObject(i)
-                val id = entry.getString("id")
-                val match = db.items.firstOrNull { it.visible(user.id) &&
-                    (it.cloud(user.id)?.id == id || it.id == entry.stringOrNull("localId") || it.jobs[user.id] == id) }
-                if (match?.deleted != null) continue
-                // Только новый сервер запрашивает дозаполнение. Скачанное аудио
-                // и локальная расшифровка копии не превращают её в оригинал.
-                if (match != null && match.owner == null && entry.optBoolean("needsRecordedAt")) {
-                    entry = api.setRecordedAt(user, id, match.created / 1000.0)
-                }
-                val cached = match?.cloud(user.id)
-                if (cached != null && cached.id == id && cached.version == entry.getLong("version")
-                    && cached.audio == entry.getBoolean("audio")) {
-                    // Дата не меняет версию текста. Обновляем её из списка,
-                    // не скачивая документ заново и не затирая переименование.
-                    if (match.withRecordedAt(entry) !== match) {
-                        db.change(match.id) { it.withRecordedAt(entry) }
-                    }
-                    continue
-                }
-                accept(user,api.get(user,id), match?.id)
-                if (match?.jobs?.get(user.id) == id) db.change(match.id) { it.copy(jobs=it.jobs - user.id) }
+            val page = after?.let { api.legacyPage(user,it) } ?: api.changes(user,batch.cursor)
+            val rows = page.getJSONArray("entries")
+            // Старый API игнорирует sync=1 и возвращает первую страницу
+            // без курсора. Переиспользуем её и продолжаем по after.
+            val legacy = !page.has("nextCursor")
+            if ((legacy && after == null) || (!legacy && page.getBoolean("reset"))) {
+                batch.snapshot = true
+                batch.entries.clear()
+                batch.removed.clear()
             }
-            val next = page.getJSONObject(page.length()-1).getString("id")
-            if (next == after) break
-            after = next
+            for (i in 0 until rows.length()) {
+                val entry = rows.getJSONObject(i)
+                val id = entry.getString("id")
+                batch.entries[id] = entry
+                batch.removed.remove(id)
+            }
+            if (legacy) {
+                batch.cursor = null
+                if (rows.length() == 0) break
+                val next = rows.getJSONObject(rows.length()-1).getString("id")
+                if (next == after) throw IOException("Кабинет повторил страницу записей.")
+                after = next
+            } else {
+                val removed = page.getJSONArray("removedIds")
+                for (i in 0 until removed.length()) {
+                    val id = removed.getString(i)
+                    batch.entries.remove(id)
+                    batch.removed.add(id)
+                }
+                val next = page.getString("nextCursor")
+                val more = page.getBoolean("hasMore")
+                // Страница удалений может вообще не содержать entries.
+                if (more && next == batch.cursor) throw IOException("Кабинет повторил страницу изменений.")
+                batch.cursor = next
+                if (!more) break
+            }
+        } while (true)
+        return batch
+    }
+
+    private suspend fun pull(user: Account) {
+        val batch = changes(user)
+        val context = currentCoroutineContext()
+        context.ensureActive()
+        val account = user.id
+        if (!batch.snapshot && batch.entries.isEmpty() && batch.removed.isEmpty()) {
+            db.applySync(account,batch.cursor) { it }
+            return
         }
+
+        // Для большой первой загрузки индексируем локальные идентификаторы
+        // один раз. Сетевые запросы не удерживают блокировку библиотеки.
+        val current = db.items.associateBy { it.id }
+        val byJob = mutableMapOf<String,Recording>()
+        for (row in current.values) if (row.visible(account)) {
+            row.cabinet[account]?.let { byJob[it.id] = row }
+            row.jobs[account]?.let { byJob[it] = row }
+        }
+        val added = mutableListOf<Recording>()
+        val updates = mutableMapOf<String,(Recording) -> Recording>()
+        for ((id,listed) in batch.entries) {
+            context.ensureActive()
+            val local = listed.stringOrNull("localId")?.let { UUID.fromString(it).toString() }
+            val row = byJob[id] ?: current[local]?.takeIf { it.visible(account) }
+            var entry = listed
+            // Только исходное устройство знает недостающую дату. Дата и
+            // доступность аудио могут смениться без правок расшифровки.
+            if (row != null && row.owner == null && row.deleted == null && entry.optBoolean("needsRecordedAt")) {
+                entry = api.setRecordedAt(user,id,row.created / 1000.0)
+            }
+            val cached = row?.cloud(account)
+            val unchanged = cached?.takeIf { it.id == id && it.version == entry.getLong("version") }
+            val copy = if (unchanged != null) {
+                val audioAvailable = entry.getBoolean("audio")
+                if (unchanged.audio == audioAvailable && row.withRecordedAt(entry) === row && row.jobs[account] != id) continue
+                unchanged.copy(audio=audioAvailable)
+            } else {
+                val result = api.get(user,id)
+                entry = result.getJSONObject("entry")
+                CabinetCopy(id,entry.getLong("version"),entry.getBoolean("audio"),
+                    Transcript.read(result.getJSONObject("document")))
+            }
+            if (row == null) {
+                // localId другого аккаунта не даёт права открыть его файл.
+                added += Recording(entry.getString("title"),id=local?.takeUnless { it in current } ?: UUID.randomUUID().toString(),
+                    created=(entry.getDouble("created")*1000).roundToLong(),duration=entry.getLong("duration"),
+                    owner=account,cabinet=mapOf(account to copy)).withRecordedAt(entry)
+            } else {
+                // Применяем правку к актуальной строке, сохраняя переименование
+                // и состояние корзины, даже если они изменились во время запроса.
+                updates[row.id] = { live ->
+                    live.withRecordedAt(entry).copy(cabinet=live.cabinet + (account to copy),
+                        suppressed=live.suppressed - account,
+                        jobs=if (live.jobs[account] == id) live.jobs - account else live.jobs,
+                        saved=live.saved ?: System.currentTimeMillis().takeIf { unchanged == null && copy.text.cues.isNotEmpty() })
+                }
+            }
+        }
+        context.ensureActive()
+        db.applySync(account,batch.cursor) { rows ->
+            // Только полный успешный обход даёт право считать отсутствие
+            // записи удалением. В обычной порции нужны явные removedIds.
+            var changed = false
+            val merged = rows.map { row ->
+                val updated = updates[row.id]?.invoke(row) ?: row
+                val remote = updated.cloud(account)
+                val result = if (remote != null && (remote.id in batch.removed ||
+                        (batch.snapshot && remote.id !in batch.entries))) {
+                    updated.copy(suppressed=updated.suppressed + account)
+                } else updated
+                if (result !== row) changed = true
+                result
+            }
+            if (added.isNotEmpty()) added + merged else if (changed) merged else rows
+        }
+    }
+
+    suspend fun synchronize(user: Account, report: Progress) {
+        val context = currentCoroutineContext()
+        pull(user)
         val candidates = db.items.filter { it.visible(user.id) && it.deleted == null && it.local != null &&
             it.cloud(user.id) == null && user.id !in it.suppressed && user.id !in it.jobs }
         for ((index,candidate) in candidates.withIndex()) {

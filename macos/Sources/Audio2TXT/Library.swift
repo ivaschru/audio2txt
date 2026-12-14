@@ -12,6 +12,9 @@ struct Item: Codable, Identifiable {
     var localText: Transcript?
     var cabinetTexts: [String: Transcript] = [:]
     var accountScope: String?
+    // Локальное переименование разрывает связь с заголовком кабинета.
+    // Для старых индексов неизвестно, было ли оно, их имена сохраняем.
+    var followsCabinetTitle: Bool?
     // У старых копий из кабинета created — время загрузки. Храним отдельно
     // подтверждённую дату, чтобы при повторной отправке скачанного аудио
     // не выдать это время за дату создания. Старый индекс читается без поля.
@@ -59,6 +62,33 @@ struct Item: Codable, Identifiable {
         guard accountScope != nil, let date = entry.recordedAt else { return }
         cabinetRecordedAt = date
         created = Date(timeIntervalSince1970: date)
+    }
+
+    // Правка даты и удаление аудио не обязаны увеличивать версию текста.
+    func needsMetadata(_ entry: CloudEntry, owner: String) -> Bool {
+        let newDate = accountScope != nil && entry.recordedAt != nil && cabinetRecordedAt != entry.recordedAt
+        return newDate || links[owner]?.audio != entry.audio
+            || (followsCabinetTitle == true && accountScope == owner && title != entry.title)
+    }
+
+    mutating func applyMetadata(_ entry: CloudEntry, owner: String) {
+        if followsCabinetTitle == true && accountScope == owner { title = entry.title }
+        applyRecordedAt(entry)
+        links[owner]?.audio = entry.audio
+    }
+
+    mutating func apply(_ result: CloudDocument, owner: String) {
+        let entry = result.entry
+        // У оригинала остаётся локальное имя, у копии — название из кабинета.
+        if followsCabinetTitle == true && accountScope == owner { title = entry.title }
+        applyRecordedAt(entry)
+        if audioFile == nil { duration = Double(entry.duration) / 1000 }
+        links[owner] = Remote(id: entry.id, version: entry.version, audio: entry.audio)
+        cabinetTexts[owner] = result.document
+        detachedCabinetVersions?.removeValue(forKey: owner)
+        removedCabinetOwners?.remove(owner)
+        if cloudJobs[owner] == entry.id { transcriptionSavedAt = Date() }
+        cloudJobs.removeValue(forKey: owner)
     }
 
     mutating func moveToTrash(at date: Date) {
@@ -143,6 +173,7 @@ final class Library: ObservableObject {
     }
 
     private let root: URL
+    private var cursors = LibraryCursors()
     private let cloud = Cloud()
     private let detector = MeetingDetector()
     private var recorder: Recorder?
@@ -173,6 +204,7 @@ final class Library: ObservableObject {
             let library = root.appendingPathComponent("library.json")
             if FileManager.default.fileExists(atPath: library.path) {
                 items = try JSONDecoder().decode([Item].self, from: Data(contentsOf: library))
+                cursors.load(in: root)
             }
         } catch { failure = "Не удалось открыть библиотеку. \(error.localizedDescription)" }
         if restoreAccount { account = cloud.restore() }
@@ -362,7 +394,12 @@ final class Library: ObservableObject {
     func rename(_ item: Item, title: String) {
         let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        report { try update(item.id) { $0.title = String(text.prefix(160)) } }
+        report {
+            try update(item.id) {
+                $0.title = String(text.prefix(160))
+                $0.followsCabinetTitle = false
+            }
+        }
     }
 
     func canRemoveFromMac(_ item: Item) -> Bool {
@@ -451,6 +488,8 @@ final class Library: ObservableObject {
             return
         }
         report {
+            // Обновления пропускались, пока запись была в корзине.
+            for owner in item.links.keys { try cursors.commit(nil, for: owner, in: root) }
             try update(id) {
                 $0.trashedAt = nil
                 $0.trashExpiresAt = nil
@@ -926,58 +965,47 @@ final class Library: ObservableObject {
         syncBusy = true
         defer { syncBusy = false }
         do {
-            var after: String?
-            var changed = 0
-            var problems = [String]()
-            var present = Set<String>()
-            while true {
+            let owner = current.accountId
+            let linked = Set(items.compactMap { $0.links[owner]?.id })
+            let changes = try await cloud.changes(account: current, cursor: cursors[owner])
+            let removed = changes.removals(from: linked)
+            var byID = [UUID: Item]()
+            var byRemote = [String: UUID]()
+            for item in items {
+                byID[item.id] = item
+                if let id = item.links[owner]?.id { byRemote[id] = item.id }
+                if let job = item.cloudJobs[owner] { byRemote[job] = item.id }
+            }
+            var metadata = [UUID: CloudEntry]()
+            var documents = [(UUID?, CloudDocument)]()
+            for var entry in changes.entries.values {
                 try Task.checkCancellation()
-                let page = try await cloud.entries(account: current, after: after)
-                guard !page.isEmpty else { break }
-                for var entry in page {
-                    try Task.checkCancellation()
-                    present.insert(entry.id)
-                    let match = items.first { $0.links[current.accountId]?.id == entry.id ||
-                        $0.cloudJobs[current.accountId] == entry.id || $0.id == entry.localId }
-                    if match?.trashedAt != nil { continue }
-                    // Дата не меняет версию текста. Сначала дополняем дату
-                    // старого задания, затем решаем, нужен ли новый документ.
-                    // При ошибке PATCH всё ещё можно получить правки текста.
-                    if let date = match?.missingDate(for: entry) {
-                        do { entry = try await cloud.setRecordedAt(date, for: entry.id, account: current) }
-                        catch { problems.append("\(entry.title) — \(error.localizedDescription)") }
-                    }
-                    do {
-                        if let match, match.links[current.accountId]?.version == entry.version {
-                            try refreshMetadata(for: match, from: entry, owner: current.accountId)
-                            continue
-                        }
-                        let result = try await cloud.document(entry.id, account: current)
-                        try accept(result, account: current, matching: match)
-                        changed += 1
-                    } catch { problems.append("\(entry.title) — \(error.localizedDescription)") }
+                let match = (byRemote[entry.id] ?? entry.localId).flatMap { byID[$0] }
+                if match?.trashedAt != nil { continue }
+                if let date = match?.missingDate(for: entry) {
+                    entry = try await cloud.setRecordedAt(date, for: entry.id, account: current)
                 }
-                after = page.last?.id
+                if let match, let link = match.links[owner], link.id == entry.id, link.version == entry.version {
+                    if match.needsMetadata(entry, owner: owner) { metadata[match.id] = entry }
+                } else {
+                    let result = try await cloud.document(entry.id, account: current)
+                    documents.append((match?.id, result))
+                }
+            }
+            // Повторная отправка с тем же localId после потери ответа
+            // может вернуть существующий текст, уже позади курсора.
+            for item in items where item.trashedAt == nil {
+                guard let link = item.links[owner], link.version < 0,
+                      changes.entries[link.id] == nil, !removed.contains(link.id) else { continue }
+                try Task.checkCancellation()
+                let result = try await cloud.document(link.id, account: current)
+                documents.append((item.id, result))
             }
             try Task.checkCancellation()
-            // Only a completed scan establishes that a formerly linked result
-            // disappeared. Cached files and text still belong to this Mac.
-            let missing = visibleItems.filter { item in
-                item.links[current.accountId].map { !present.contains($0.id) } ?? false
-            }
-            if !missing.isEmpty {
-                let ids = Set(missing.map(\.id))
-                try transaction { records in
-                    for i in records.indices where ids.contains(records[i].id) {
-                        Self.detachCabinetCopy(&records[i], owner: current.accountId)
-                    }
-                }
-            }
+            try applyChanges(owner: owner, metadata: metadata, documents: documents, removed: removed)
+            try cursors.commit(changes.nextCursor, for: owner, in: root)
             if selected == nil { selected = visibleItems.first?.id }
-            if showFeedback {
-                notice = "Получено новых и обновлённых текстов: \(changed)."
-                if !problems.isEmpty { failure = problems.joined(separator: "\n") }
-            }
+            if showFeedback { notice = "Получено новых и обновлённых текстов: \(documents.count)." }
             return true
         } catch {
             if showFeedback { failure = error.localizedDescription }
@@ -985,44 +1013,39 @@ final class Library: ObservableObject {
         }
     }
 
-    func refreshMetadata(for item: Item, from entry: CloudEntry, owner: String) throws {
-        // Другой клиент мог восстановить дату без правок текста. Обновляем
-        // порядок библиотеки той же транзакцией, не скачивая текст и аудио.
-        let newDate = item.accountScope != nil && entry.recordedAt != nil && item.cabinetRecordedAt != entry.recordedAt
-        guard newDate || item.links[owner]?.audio != entry.audio else { return }
-        try update(item.id) {
-            $0.applyRecordedAt(entry)
-            $0.links[owner]?.audio = entry.audio
+    func applyChanges(owner: String, metadata: [UUID: CloudEntry],
+                      documents: [(UUID?, CloudDocument)], removed: Set<String>) throws {
+        // Обновляем текущие записи по UUID, сохраняя локальные правки,
+        // сделанные во время сети. Одна сортировка и запись на весь пакет.
+        if !metadata.isEmpty || !documents.isEmpty || !removed.isEmpty {
+            try transaction { records in
+                var indices = [UUID: Int]()
+                for i in records.indices {
+                    let id = records[i].id
+                    indices[id] = i
+                    if let link = records[i].links[owner], removed.contains(link.id) {
+                        Self.detachCabinetCopy(&records[i], owner: owner)
+                    } else if let entry = metadata[id] {
+                        records[i].applyMetadata(entry, owner: owner)
+                    }
+                }
+                for (id, result) in documents {
+                    if let id, let i = indices[id] {
+                        records[i].apply(result, owner: owner)
+                    } else if id == nil {
+                        records.append(Self.imported(result, owner: owner))
+                    }
+                }
+            }
         }
     }
 
-    private func accept(_ result: CloudDocument, account: CloudAccount, matching item: Item?) throws {
+    private static func imported(_ result: CloudDocument, owner: String) -> Item {
         let entry = result.entry
-        let link = Item.Remote(id: entry.id, version: entry.version, audio: entry.audio)
-        if let item {
-            try update(item.id) {
-                // A cloud-only cache follows the cabinet title. A local
-                // recording keeps its separately editable local title.
-                if $0.accountScope != nil { $0.title = entry.title }
-                $0.applyRecordedAt(entry)
-                if $0.audioFile == nil { $0.duration = Double(entry.duration) / 1000 }
-                $0.links[account.accountId] = link
-                $0.cabinetTexts[account.accountId] = result.document
-                $0.detachedCabinetVersions?.removeValue(forKey: account.accountId)
-                $0.removedCabinetOwners?.remove(account.accountId)
-                if $0.cloudJobs[account.accountId] == entry.id {
-                    $0.transcriptionSavedAt = Date()
-                }
-                $0.cloudJobs.removeValue(forKey: account.accountId)
-            }
-        } else {
-            try transaction {
-                $0.append(Item(title: entry.title, created: Date(timeIntervalSince1970: entry.recordedAt ?? entry.created),
-                               duration: Double(entry.duration) / 1000, cabinetTexts: [account.accountId: result.document],
-                               accountScope: account.accountId, cabinetRecordedAt: entry.recordedAt,
-                               links: [account.accountId: link]))
-            }
-        }
+        var item = Item(title: entry.title, created: Date(timeIntervalSince1970: entry.recordedAt ?? entry.created),
+                        duration: Double(entry.duration) / 1000, accountScope: owner, followsCabinetTitle: true)
+        item.apply(result, owner: owner)
+        return item
     }
 
     func download(_ item: Item) async {
@@ -1076,7 +1099,7 @@ final class Library: ObservableObject {
                 switch status.state {
                 case "done":
                     let result = try await cloud.document(job, account: current)
-                    try accept(result, account: current, matching: item)
+                    try update(item.id) { $0.apply(result, owner: current.accountId) }
                     notice = "Облачная расшифровка готова."
                     return
                 case "priced":

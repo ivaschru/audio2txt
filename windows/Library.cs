@@ -148,7 +148,7 @@ internal sealed class Settings
     public HashSet<string> AutoSyncAccounts { get; set; } = [];
 }
 
-internal sealed class Library
+internal sealed partial class Library
 {
     internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
@@ -160,6 +160,10 @@ internal sealed class Library
     public string EngineDirectory => Path.Combine(Root, "Models-v1");
     public ObservableCollection<Recording> Items { get; }
     public Settings Preferences { get; }
+    // Курсор принадлежит конкретной копии библиотеки. Сохраняем его вместе
+    // с расшифровками в одном атомарно заменяемом файле. Возврат к резервной
+    // копии автоматически вернёт и точку продолжения каждого кабинета.
+    private Dictionary<string, string> cursors = [];
     private string Index => Path.Combine(Root, "library.json");
 
     public Library(string root)
@@ -169,7 +173,15 @@ internal sealed class Library
         if (File.Exists(Index))
         {
             using var index = JsonDocument.Parse(File.ReadAllBytes(Index));
-            foreach (var row in index.RootElement.EnumerateArray())
+            // У прежних версий в корне был массив. Он остаётся доступен
+            // без конвертации, первый запрос получит полный снимок.
+            var rows = index.RootElement;
+            if (rows.ValueKind == JsonValueKind.Object)
+            {
+                cursors = rows.GetProperty("cursors").Deserialize<Dictionary<string, string>>(Json)!;
+                rows = rows.GetProperty("items");
+            }
+            foreach (var row in rows.EnumerateArray())
             {
                 var recording = row.Deserialize<Recording>(Json)!;
                 // 0.1.0 stored a single link on the recording itself. Preserve
@@ -250,7 +262,7 @@ internal sealed class Library
         }
     }
 
-    public void Save() => Write(Index, Items.ToArray());
+    public void Save() => Write(Index, new { items = Items, cursors });
     public void SaveSettings() => Write(Path.Combine(Root, "settings.json"), Preferences);
 
     public string SaveText(Recording item, string content)
@@ -272,6 +284,10 @@ internal sealed class Library
             RemoveForever(item);
             throw new InvalidOperationException("Срок восстановления записи истёк.");
         }
+        // Пока запись лежала в корзине, её обновления пропускались. Сверяем
+        // затронутые кабинеты при следующем открытии, включая удаление с сервера.
+        if (!removed)
+            foreach (var owner in item.Links.Keys) cursors.Remove(owner);
         item.Removed = removed;
         item.Expires = removed ? DateTimeOffset.Now.AddDays(7) : null;
         try { Save(); }

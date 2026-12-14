@@ -10,8 +10,6 @@ using System.Text.Json.Serialization;
 
 namespace Audio2TXT;
 
-internal sealed record CloudAccount(string AccessToken, string AccountId, string Email, DateTimeOffset Expires);
-internal sealed record CloudDocument(CloudEntry Entry, Transcript Document);
 internal sealed record CloudJob(string JobId, string State, string? Message, long? PriceKopecks)
 {
     // Match the native Mac client's decoder: the upload and job APIs
@@ -26,7 +24,7 @@ internal sealed class CloudHttpException(HttpStatusCode status, string message) 
     public HttpStatusCode Status { get; } = status;
 }
 
-internal sealed class Cloud
+internal sealed class Cloud : ILibraryCloud
 {
     private const string Client = "audio2txt-windows";
     private const string Native = "/api/v1/macos";
@@ -153,8 +151,8 @@ internal sealed class Cloud
         File.Delete(sessionPath);
     }
 
-    public Task<LibraryPage> EntriesAsync(CloudAccount account, string? after) =>
-        SendAsync<LibraryPage>(Native + "/library" + (after is null ? "" : "?after=" + Uri.EscapeDataString(after)), HttpMethod.Get, account);
+    public Task<LibraryPage> EntriesAsync(CloudAccount account, string query) =>
+        SendAsync<LibraryPage>(Native + "/library" + query, HttpMethod.Get, account);
 
     public Task<CloudDocument> DocumentAsync(string id, CloudAccount account) =>
         SendAsync<CloudDocument>(Resource(id), HttpMethod.Get, account);
@@ -258,7 +256,6 @@ internal sealed class Cloud
         [property: System.Text.Json.Serialization.JsonPropertyName("account_id")] string AccountId,
         string Email,
         [property: System.Text.Json.Serialization.JsonPropertyName("expires_in")] int ExpiresIn);
-    internal sealed record LibraryPage(List<CloudEntry> Entries);
     internal sealed record Receipt(bool Ok);
     private sealed record ApiError
     {
