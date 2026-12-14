@@ -946,9 +946,18 @@ private struct ExportSheet: View {
 
 // Карточки рисуют свою рамку. Системный List оставляет под ней
 // стандартное действие удаления и создаёт строки по мере прокрутки.
+private enum LibraryLayout {
+    // Край системной корзины находится в 10 pt от края самого List.
+    // Общий отступ карточек и поиска оставляем 22 pt. Выносим разницу
+    // наружу, чтобы и открытая кнопка оказалась на той же вертикали.
+    static let margin: CGFloat = 22
+    static let actionInset: CGFloat = 10
+}
+
 private extension View {
     func libraryRow() -> some View {
-        self.listRowInsets(EdgeInsets(top: 0, leading: 22, bottom: 0, trailing: 22))
+        self.listRowInsets(EdgeInsets(top: 0, leading: LibraryLayout.margin,
+                                      bottom: 0, trailing: LibraryLayout.actionInset))
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
     }
@@ -1003,6 +1012,7 @@ private struct LibraryScroll<Heading: View, Content: View>: View {
             .listRowSpacing(9)
             .scrollContentBackground(.hidden)
             .contentMargins(.bottom, 25, for: .scrollContent)
+            .padding(.trailing, LibraryLayout.margin - LibraryLayout.actionInset)
             .frame(maxWidth: 684)
             .scrollBounceBehavior(.always, axes: .vertical)
             .overlay(alignment: .top) {
