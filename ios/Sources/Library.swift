@@ -769,8 +769,9 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         do {
             var displayedPercent = 0
             var displayedStatus = ""
+            let dictionary = dictionaryOnly ? DictationDictionary() : nil
             let result = try await LocalEngine.transcribe(file, models: models, speakers: speakers,
-                                                          dictation: dictionaryOnly) { status, percent in
+                                                          dictation: dictionaryOnly, hotwords: dictionary?.hotwords ?? "") { status, percent in
                 // A worker can emit a final model-loading event without a
                 // fraction. Never move a job or the system indicator backwards.
                 let percent = max(percent, displayedPercent)
@@ -788,11 +789,12 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
                 notice = "Речь не распознана. Попробуйте продиктовать ещё раз."
                 return false
             }
+            let document = dictionary?.apply(to: result) ?? result
             try change(item.id) {
-                $0.localText = result
+                $0.localText = document
                 $0.textSavedAt = .now
             }
-            if dictionaryOnly { dictation = result.cues.map(\.text).joined(separator: " ") }
+            if dictionaryOnly { dictation = document.cues.map(\.text).joined(separator: " ") }
             return true
         } catch is CancellationError {
             return false

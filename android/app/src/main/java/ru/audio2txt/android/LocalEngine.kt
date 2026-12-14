@@ -22,6 +22,7 @@ import java.io.OutputStream
 import java.util.Base64
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
@@ -135,11 +136,17 @@ fun WebView.localOnly(client: WebViewClient) {
 data class Recognized(val document: Transcript, val duration: Long)
 
 class LocalEngine(private val app: Context, private val models: Models) {
-    suspend fun run(file: File, speakers: Boolean, dictation: Boolean, report: Progress) =
-        execute(file, "window.runAudio2TXT($speakers,$dictation)", report) { msg ->
-            val doc = msg.getJSONObject("document")
-            Recognized(Transcript.read(doc), doc.getLong("duration_ms"))
+    suspend fun run(file: File, speakers: Boolean, dictation: Boolean, hotwords: String, report: Progress): Recognized {
+        val native = if (dictation && hotwords.isNotEmpty()) NativeDictation(app, models, hotwords) else null
+        try {
+            return execute(file, "window.runAudio2TXT($speakers,$dictation,${native != null})", report, native = native) { msg ->
+                val doc = msg.getJSONObject("document")
+                Recognized(Transcript.read(doc), doc.getLong("duration_ms"))
+            }
+        } finally {
+            if (native != null) withContext(NonCancellable + Dispatchers.IO) { native.close() }
         }
+    }
 
     // Ветку подготовки можно запустить без весов распознавания. Декодер
     // выдаёт тот же моно PCM 16 кГц, что и микрофон, поэтому используем
@@ -153,7 +160,8 @@ class LocalEngine(private val app: Context, private val models: Models) {
     }
 
     private suspend fun <T> execute(file: File, script: String, report: Progress,
-                                    pcm: OutputStream? = null, readResult: (JSONObject) -> T) =
+                                    pcm: OutputStream? = null, native: NativeDictation? = null,
+                                    readResult: (JSONObject) -> T) =
         withContext(Dispatchers.Main.immediate) {
             // The service owns this WebView, not the Activity. Rotation or
             // leaving the screen must not destroy an in-flight transcript.
@@ -169,6 +177,15 @@ class LocalEngine(private val app: Context, private val models: Models) {
                 }
             })
             web.addJavascriptInterface(object {
+                @JavascriptInterface fun recognizeSpeech(samples: String): String {
+                    return try {
+                        check(result.isActive)
+                        obj("result" to checkNotNull(native).recognize(samples)).toString()
+                    } catch (_: Exception) {
+                        obj("error" to "Не удалось распознать диктовку с подсказками.").toString()
+                    }
+                }
+
                 // Invoked on the private Java bridge thread. Parse large
                 // documents here, touching WebView only on the main looper.
                 @JavascriptInterface fun postMessage(raw: String) {

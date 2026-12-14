@@ -240,11 +240,11 @@ enum DictationSmoke {
         var report = Report()
         do {
             // Скрипт готовит WAV на Mac. На устройстве удаляем только эти
-            // семь имён и только при совпадении байтов с манифестом теста.
+            // имена из списка и только при совпадении байтов с манифестом теста.
             let manifest = try JSONDecoder().decode([String: String].self,
                 from: Data(contentsOf: folder.appending(path: "fixtures.json")))
             let models = ModelStore()
-            for name in ["silence", "noise", "okay-en", "okay-ru", "phrase", "noise-last", "noise-first"] {
+            for name in ["silence", "noise", "okay-en", "okay-ru", "phrase", "noise-last", "noise-first", "dictionary"] {
                 let source = folder.appending(path: "vad-\(name).wav")
                 do {
                     let digest = SHA256.hash(data: try Data(contentsOf: source))
@@ -256,8 +256,12 @@ enum DictationSmoke {
                         do { try files.removeItem(at: source) }
                         catch { report.errors["cleanup-\(name)"] = error.localizedDescription }
                     }
-                    let dictation = try await LocalEngine.transcribe(source, models: models, speakers: false,
-                                                                      dictation: true) { _, _ in }
+                    let dictionary = name == "dictionary"
+                        ? DictationDictionary(hints: "Трелио", spelling: "трелио = Трелио")
+                        : nil
+                    let recognized = try await LocalEngine.transcribe(source, models: models, speakers: false,
+                        dictation: true, hotwords: dictionary?.hotwords ?? "") { _, _ in }
+                    let dictation = dictionary?.apply(to: recognized) ?? recognized
                     // При наличии речи Silero должен пропустить исходный PCM
                     // без изменения слов и времени. Сравниваем с тем же файлом
                     // в обычном режиме без разделения по говорящим.

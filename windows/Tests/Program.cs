@@ -138,8 +138,8 @@ try
     var delivery = new DictationDelivery();
     delivery.Append("Первая");
     delivery.Acknowledge(6);
-    delivery.Append("и вторая");
-    delivery.Append("фразы.");
+    delivery.Append(" и вторая");
+    delivery.Append(" фразы.");
     Require(delivery.Pending == " и вторая фразы." && delivery.Full == "Первая и вторая фразы.", "pending words");
     delivery.Acknowledge(delivery.Pending.Length);
     Require(delivery.Pending == "", "no repeated words");

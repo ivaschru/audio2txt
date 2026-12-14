@@ -30,7 +30,33 @@ async function once(name, data, report, transfer) {
   finally { worker.terminate(); }
 }
 
-async function recognize(pcm, speakers) {
+function encodeSpeech(samples) {
+  const bytes = new Uint8Array(samples.buffer, samples.byteOffset, samples.byteLength);
+  if (bytes.toBase64) return bytes.toBase64();
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 8192) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
+  return btoa(binary);
+}
+
+async function draftSpeech(asr, pcm, speakers, useNativeSpeech, report) {
+  if (!useNativeSpeech) return request(asr, {pcm,diarize:speakers}, report);
+  const {port1,port2} = new MessageChannel();
+  port1.onmessage = ({data}) => {
+    try {
+      // The private Java bridge sees only the samples of the current
+      // block. Settings and paths never enter the page or the worker.
+      port1.postMessage(JSON.parse(AndroidEngine.recognizeSpeech(encodeSpeech(data.samples))));
+    } catch (error) {
+      port1.postMessage({error:String(error)});
+    }
+  };
+  try { return await request(asr, {pcm,diarize:false,inference:port2}, report, [port2]); }
+  finally { port1.close(); }
+}
+
+async function recognize(pcm, speakers, useNativeSpeech) {
   // Avoid overlapping the large WASM initializations on low-memory phones.
   // Nemotron reads the full PCM and releases its heap before GigaAM starts.
   let activity;
@@ -44,7 +70,7 @@ async function recognize(pcm, speakers) {
   progress("Распознавание речи", start);
   const asr = new Worker(assets + "worker-pcm-v3.js");
   try {
-    const draft = await request(asr, {pcm,diarize:speakers}, m => {
+    const draft = await draftSpeech(asr, pcm, speakers, useNativeSpeech, m => {
       const part = m.label === "Распознаю речь" ? .15 + .85 * ratio(m) : .15 * ratio(m);
       progress("Распознавание речи", start + span * part);
     });
@@ -73,7 +99,7 @@ async function recognize(pcm, speakers) {
   } finally { asr.terminate(); }
 }
 
-window.runAudio2TXT = async (speakers, dictation) => {
+window.runAudio2TXT = async (speakers, dictation, useNativeSpeech = false) => {
   let response;
   try {
     progress("Подготовка аудио", 1);
@@ -84,7 +110,7 @@ window.runAudio2TXT = async (speakers, dictation) => {
       const {speech} = await once("silero.js", {pcm});
       if (!speech) throw Error("Речь не обнаружена. Попробуйте продиктовать ещё раз.");
     }
-    const document = await recognize(pcm, speakers && !dictation);
+    const document = await recognize(pcm, speakers && !dictation, dictation && useNativeSpeech);
     document.duration_ms = Math.round(pcm.size / 32);
     response = {type:"result", document};
   } catch (e) {

@@ -538,6 +538,7 @@ function drawSheet(force = false) {
                     check("Автосинхронизация текстов",state.auto,value=>setting("auto",value)),
                     link("Выйти",()=>native("logout"),null,true)
                 ] : [link("Войти в Audio2TXT",()=>native("login"),"cloud")]),
+                group(link("Словарь",()=>show("dictionary"),"text")),
                 group(selectSetting("Оформление",[["system","Системное"],["light","Светлое"],["dark","Тёмное"]],state.theme,
                     value=>setting("theme",value)),
                 selectSetting("Хранить аудио",[[1,"1 день"],[7,"7 дней"],[30,"30 дней"],[365,"365 дней"],[0,"Всегда"]],
@@ -545,6 +546,25 @@ function drawSheet(force = false) {
                 el("small","muted","Срок отсчитывается после сохранения расшифровки.")
             ];
             break;
+        case "dictionary": {
+            title="Словарь";
+            const editor = (name, label, instructions) => {
+                const input = el("textarea","dictionary-input");
+                input.value = state[name] || "";
+                input.setAttribute("aria-label",label);
+                input.setAttribute("autocapitalize","off");
+                input.spellcheck = false;
+                input.addEventListener("input",()=>setting(name,input.value));
+                return [el("h3",null,label),el("small",null,instructions),input];
+            };
+            content=[editor("dictationHints","Подсказки",
+                "Имена и термины, которые модели стоит искать в речи. По одной подсказке на строку."),
+                editor("dictationSpelling","Точное написание",
+                "Заменяет распознанные слова и фразы. По одной замене на строку, например: пул реквест = pull request."),
+                el("small",null,"Словарь применяется к диктовке на этом телефоне."),
+                btn("К настройкам","quiet",()=>show("settings"),"left")];
+            break;
+        }
         case "add":
             title="Добавить";
             content=[group(link("Импорт из файлов",close(()=>native("import")),"folder"),

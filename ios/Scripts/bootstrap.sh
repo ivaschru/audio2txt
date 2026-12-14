@@ -21,7 +21,7 @@ if [[ $# -eq 0 ]]; then
     source="$work/source"
     mkdir -p "$source"
     git -C "$repo" archive "$revision" shared/transcription/portable-engine \
-        shared/transcription/MODELS.md macos/NativeInference/graphs macos/Resources/silero-LICENSE |
+        macos/NativeInference/graphs macos/Resources/silero-LICENSE |
         tar -xf - -C "$source"
 fi
 mkdir -p "$native/include"
@@ -55,11 +55,12 @@ for wasm in "$engine"/*/*.wasm; do
 done
 cp "$source/macos/NativeInference/graphs/"{gigaam-weight-only,nemotron-apple}.onnx "$engine/"
 cp "$source/macos/Resources/silero-LICENSE" "$engine/"
+cp "$repo/shared/transcription/dictation/"{bpe.vocab,GigaAM.LICENSE} "$engine/"
 # Оставляем сведения об авторах, лицензиях и изменениях графов в самом
 # приложении. Общий документ ссылается на лицензию в дереве исходников Mac.
 sed -e 's/на Mac используется/на iPhone используется/g' \
     -e 's|../../macos/Resources/silero-LICENSE|silero-LICENSE|g' \
-    "$source/shared/transcription/MODELS.md" > "$engine/MODELS.md"
+    "$repo/shared/transcription/MODELS.md" > "$engine/MODELS.md"
 take_file "$mac/.build/silero_vad.onnx" \
     https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx \
     "$engine/silero_vad.onnx" 9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6

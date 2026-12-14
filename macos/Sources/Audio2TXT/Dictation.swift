@@ -38,6 +38,9 @@ struct DictationSettings: Codable, Equatable {
     var start = DictationStart.hold
     var insertion = DictationInsertion.after
     var retention = DictationRetention.minute
+    // Optional fields keep saved shortcuts readable when upgrading.
+    var dictionaryHints: String?
+    var dictionarySpelling: String?
 }
 
 @MainActor
@@ -229,6 +232,8 @@ final class Dictation: ObservableObject {
         }
         undelivered = nil
         let session = Session(mode: preferences.insertion)
+        let hints = preferences.dictionaryHints ?? ""
+        let spelling = preferences.dictionarySpelling ?? ""
         self.session = session
         unloadTask?.cancel()
         unloadTask = nil
@@ -248,7 +253,7 @@ final class Dictation: ObservableObject {
                 try capture.start()
                 session.capture = capture
                 self.phase = .listening
-                worker.warm { [weak self, weak session] result in
+                worker.warm(hints: hints, spelling: spelling) { [weak self, weak session] result in
                     guard let self, let session, self.session === session else { return }
                     if case .failure(let error) = result { self.fail(error.localizedDescription) }
                 }
@@ -285,9 +290,10 @@ final class Dictation: ObservableObject {
             switch result {
             case .success(let text):
                 if !text.isEmpty {
-                    let prefix = session.fragments.isEmpty ? "" : " "
+                    // The spelling pass can split a fragment before a
+                    // pending phrase. Its reply already owns all spaces.
                     session.fragments.append(text)
-                    if session.mode == .streaming { self.deliver(prefix + text, session: session) }
+                    if session.mode == .streaming { self.deliver(text, session: session) }
                 }
                 self.finishIfReady(session)
             case .failure(let error):
@@ -312,7 +318,7 @@ final class Dictation: ObservableObject {
         if !session.completedRecognition {
             session.completedRecognition = true
             lastFinished = ProcessInfo.processInfo.systemUptime
-            let text = session.fragments.joined(separator: " ")
+            let text = session.fragments.joined()
             if !text.isEmpty { lastText = text }
             paste.finish()
             if session.mode == .after, !text.isEmpty { deliver(text, session: session); return }
@@ -334,7 +340,7 @@ final class Dictation: ObservableObject {
     }
 
     private func fail(_ message: String) {
-        if let session, !session.fragments.isEmpty { lastText = session.fragments.joined(separator: " ") }
+        if let session, !session.fragments.isEmpty { lastText = session.fragments.joined() }
         abort()
         feedback = message
     }

@@ -88,7 +88,9 @@ internal sealed class DictationDelivery
     internal string Pending => Full[Posted..];
     internal void Append(string phrase)
     {
-        if (phrase.Length > 0) Full += (Full.Length == 0 ? "" : " ") + phrase;
+        // A worker fragment includes its separators, including when a
+        // replacement phrase spans two overlapping recognition chunks.
+        Full += phrase;
     }
     internal void Acknowledge(int characters) => Posted += characters;
 }

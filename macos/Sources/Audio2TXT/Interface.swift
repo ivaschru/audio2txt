@@ -967,12 +967,13 @@ final class UpdateSchedule: ObservableObject {
 
 struct SettingsView: View {
     private enum Section: String, CaseIterable {
-        case general, dictation, updates
+        case general, dictation, dictionary, updates
 
         var title: String {
             switch self {
             case .general: "Основное"
             case .dictation: "Диктовка"
+            case .dictionary: "Словарь"
             case .updates: "Обновления"
             }
         }
@@ -981,6 +982,7 @@ struct SettingsView: View {
             switch self {
             case .general: "slider.horizontal.3"
             case .dictation: "mic"
+            case .dictionary: "text.book.closed"
             case .updates: "arrow.clockwise"
             }
         }
@@ -1062,6 +1064,7 @@ struct SettingsView: View {
         switch section {
         case .general: generalSettings
         case .dictation: dictationSettings
+        case .dictionary: dictionarySettings
         case .updates:
             UpdatesSettings(updater: updater, schedule: updateSchedule,
                             canRestart: model.canQuit && !dictation.inProgress, checkForUpdates: checkForUpdates)
@@ -1117,6 +1120,36 @@ struct SettingsView: View {
         }
         .padding(22)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var dictionarySettings: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            dictionaryEditor("Подсказки",
+                             "Имена и термины, которые модели стоит искать в речи. По одной подсказке на строку.",
+                             value: $dictation.preferences.dictionaryHints)
+            Divider()
+            dictionaryEditor("Точное написание",
+                             "Заменяет распознанные слова и фразы. По одной замене на строку, например: пул реквест = pull request.",
+                             value: $dictation.preferences.dictionarySpelling)
+            Text("Словарь применяется к диктовке на этом Mac.")
+                .audioFont(.caption).foregroundStyle(secondary)
+        }
+        .padding(22)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func dictionaryEditor(_ title: String, _ instructions: String, value: Binding<String?>) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(title).audioFont(.section, weight: .semibold).accessibilityAddTraits(.isHeader)
+            Text(instructions).audioFont(.caption).foregroundStyle(secondary)
+            TextEditor(text: Binding(get: { value.wrappedValue ?? "" }, set: { value.wrappedValue = $0 }))
+                .autocorrectionDisabled()
+                .accessibilityLabel(title)
+                .frame(minHeight: 105)
+                .padding(4)
+                .scrollContentBackground(.hidden)
+                .background(panel, in: RoundedRectangle(cornerRadius: 8))
+        }
     }
 
     private var dictationSettings: some View {

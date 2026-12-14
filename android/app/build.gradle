@@ -29,11 +29,18 @@ def prepareEngine = tasks.register('prepareEngine', Exec) {
     workingDir rootDir
     commandLine 'python3', 'scripts/prepare_engine.py'
     inputs.files rootProject.file('scripts/prepare_engine.py'), rootProject.file('scripts/engine.sha256')
+    inputs.files rootProject.file('../shared/transcription/dictation/bpe.vocab'),
+        rootProject.file('../shared/transcription/dictation/GigaAM.LICENSE'),
+        rootProject.file('../shared/transcription/portable-engine/runtime/sherpa-onnx.LICENSE.txt'),
+        rootProject.file('../shared/transcription/portable-engine/runtime/onnxruntime.LICENSE'),
+        rootProject.file('../shared/transcription/portable-engine/runtime/onnxruntime.ThirdPartyNotices.txt')
     outputs.dir layout.buildDirectory.dir('generated/portable')
+    outputs.file layout.buildDirectory.file('generated/sherpa/sherpa-onnx.aar')
 }
 tasks.named('preBuild').configure { dependsOn prepareEngine }
 
 dependencies {
+    implementation(files(layout.buildDirectory.file('generated/sherpa/sherpa-onnx.aar')).builtBy(prepareEngine))
     implementation 'androidx.core:core:1.13.1'
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0'

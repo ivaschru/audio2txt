@@ -49,6 +49,8 @@ class Models(private val root: File) {
     private val http = OkHttpClient.Builder().readTimeout(90,TimeUnit.SECONDS).build()
     private fun present(w: Weight) = File(root,w.path).length() == w.size
     fun ready(speakers: Boolean) = (if (speakers) all else recognition).all(::present)
+    internal fun speechModel(name: String): File =
+        asset(giga + name) ?: throw IOException("Файл локальной модели GigaAM недоступен.")
     fun asset(path: String): File? = all.firstOrNull { it.path == path && present(it) }?.let { File(root,it.path) }
 
     /** Resume incomplete downloads after cancellation, including when a CDN
