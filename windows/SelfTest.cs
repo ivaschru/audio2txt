@@ -51,6 +51,31 @@ internal static class SelfTest
         }
     }
 
+    private static void CheckRecordingSwipe()
+    {
+        var tap = new RecordingSwipe(56);
+        tap.Move(-4, 3);
+        if (tap.Horizontal || tap.Vertical || tap.Reveal)
+            throw new InvalidDataException("Короткое касание должно выбирать запись.");
+        var scroll = new RecordingSwipe(56);
+        scroll.Move(-7, 18);
+        scroll.Move(-60, 35);
+        if (!scroll.Vertical || scroll.Reveal || scroll.Offset != 0)
+            throw new InvalidDataException("Прокрутка не должна раскрывать корзину.");
+        var gesture = new RecordingSwipe(56);
+        gesture.Move(-18, 3);
+        if (!gesture.Horizontal || gesture.Offset != -18 || gesture.Reveal)
+            throw new InvalidDataException("Слабый сдвиг не должен оставлять корзину раскрытой.");
+        gesture.Move(-210, 31);
+        if (!gesture.Reveal || gesture.Offset != -56)
+            throw new InvalidDataException("Свайп открывает только ширину действия.");
+        gesture.Move(-9, 3);
+        if (gesture.Reveal) throw new InvalidDataException("Возврат пальца должен отменять свайп.");
+        gesture.Move(70, 4);
+        if (gesture.Offset != 0 || gesture.Reveal)
+            throw new InvalidDataException("Сдвиг вправо не должен показывать корзину.");
+    }
+
     private static void CheckPlaybackSeek()
     {
         var actions = new List<string>();
@@ -164,6 +189,7 @@ internal static class SelfTest
             CheckAutoSync();
             CheckRecordingDate();
             CheckReadingParagraphs();
+            CheckRecordingSwipe();
             CheckPlaybackSeek();
             var library = new Library(root);
             CheckParagraphExport(root);

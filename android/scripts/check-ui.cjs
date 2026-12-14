@@ -184,6 +184,46 @@ async function main() {
         assert.equal(await button("Скачать аудио").count(),1);
         assert.equal(await button("Экспорт").count(),1);
 
+        // Горизонтальный свайп не открывает запись и не удаляет её.
+        // Используем настоящие касания, включая системную отмену жеста.
+        const swipeRow = async (index,dx,dy=0,end="touchEnd")=>{
+            const bounds = await page.locator(".swipe-row").nth(index).boundingBox();
+            const x = bounds.x + bounds.width/2, y = bounds.y + bounds.height/2;
+            const send = (type,part)=>touch.send("Input.dispatchTouchEvent",{type,
+                touchPoints:part==null ? [] : [{x:x+dx*part,y:y+dy*part}]});
+            await send("touchStart",0);
+            await send("touchMove",0.6);
+            await send("touchMove",1);
+            await send(end);
+        };
+        const reveal = button("Удалить с Android");
+        const listState = {...signed,rows:[{...row,cloud:true},{...row,id:"2",title:"Вторая",created:1}]};
+        await render(listState);
+        await drain();
+        await swipeRow(0,-120,5,"touchCancel");
+        assert.equal(await reveal.count(),0);
+        await swipeRow(0,-25);
+        assert.equal(await reveal.count(),0);
+        await swipeRow(0,-155);
+        assert.equal(await reveal.count(),1);
+        await swipeRow(1,-100);
+        assert.equal(await reveal.count(),1);
+        assert(await page.locator(".swipe-row").nth(1).locator(".swipe-trash").isEnabled());
+        await page.locator(".item").nth(1).tap();
+        assert.equal(await reveal.count(),0);
+        await swipeRow(0,-110);
+        await swipeRow(0,100);
+        assert.equal(await reveal.count(),0);
+        assert.deepEqual(await drain(),[]);
+        // Только отдельное нажатие перемещает запись в корзину телефона,
+        // в том числе у записи с копией в личном кабинете.
+        await swipeRow(0,-110);
+        await reveal.tap();
+        assert.deepEqual(await drain(),[{action:"trash",id:row.id}]);
+        assert.equal(await reveal.count(),0);
+        await swipeRow(0,5,100);
+        assert.deepEqual(await drain(),[{action:"sync"}]);
+
         // Большая библиотека не должна создавать тысячу кнопок сразу.
         // Поиск охватывает даже ещё не показанные карточки.
         const many = Array.from({length:1000},(_,i)=>({...row,id:String(i),created:1700000000000-i,title:"Карточка "+i}));
@@ -193,6 +233,12 @@ async function main() {
         const initial = await cards.count();
         assert(initial>0 && initial<many.length);
         assert.equal(await cards.first().locator("b").textContent(),"Карточка 0");
+        // Chromium передаёт вертикальную прокрутку композитору. После
+        // замены короткого списка длинным ждём кадр с новой областью.
+        await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done))));
+        await swipeRow(2,-4,-115);
+        await page.waitForFunction(()=>document.querySelector("main").scrollTop>0);
+        assert.equal(await reveal.count(),0);
         await page.locator("main").evaluate(node=>node.scrollTop=node.scrollHeight);
         await page.waitForFunction(n=>document.querySelectorAll(".home .list .item").length>n,initial);
         await render({...empty,rows:many});

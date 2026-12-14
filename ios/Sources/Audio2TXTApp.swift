@@ -129,48 +129,51 @@ struct Home: View {
 
                 LibraryScroll(accountID: library.account?.accountId, busy: library.syncState != nil) { id in
                     await library.sync(for: id, notify: false)
-                } content: {
-                    VStack(alignment: .leading, spacing: 22) {
-                        VStack(alignment: .leading, spacing: 13) {
-                            Text("Мои записи").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
-                                .accessibilityActions {
-                                    if let account = library.account {
-                                        Button("Синхронизировать тексты") {
-                                            Task { await library.sync(for: account.accountId) }
-                                        }
+                } heading: {
+                    VStack(alignment: .leading, spacing: 13) {
+                        Text("Мои записи").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+                            .accessibilityActions {
+                                if let account = library.account {
+                                    Button("Синхронизировать тексты") {
+                                        Task { await library.sync(for: account.accountId) }
                                     }
                                 }
-                            if !library.visible.isEmpty {
-                                HStack(spacing: 10) {
-                                    Image(systemName: "magnifyingglass").accessibilityHidden(true)
-                                    TextField("Поиск по названию", text: $search)
-                                        .accessibilityLabel("Поиск по названию")
-                                    if !search.isEmpty {
-                                        Button { search = "" } label: {
-                                            Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44)
-                                        }.accessibilityLabel("Очистить поиск")
+                            }
+                        if !library.visible.isEmpty {
+                            HStack(spacing: 10) {
+                                Image(systemName: "magnifyingglass").accessibilityHidden(true)
+                                TextField("Поиск по названию", text: $search)
+                                    .accessibilityLabel("Поиск по названию")
+                                if !search.isEmpty {
+                                    Button { search = "" } label: {
+                                        Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44)
                                     }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Очистить поиск")
                                 }
-                                .padding(.leading, 14)
-                                .frame(minHeight: 46)
-                                .background(Palette.card, in: RoundedRectangle(cornerRadius: 14))
-                                .foregroundStyle(Palette.secondary)
                             }
-                        }
-                        if shown.isEmpty { empty } else { recordings }
-                        if !library.trash.isEmpty {
-                            Button { showTrash = true } label: {
-                                Label("Недавно удалённые", systemImage: "trash")
-                                    .font(.subheadline.weight(.semibold))
-                                    .frame(minHeight: 44)
-                            }
+                            .padding(.leading, 14)
+                            .frame(minHeight: 46)
+                            .background(Palette.card, in: RoundedRectangle(cornerRadius: 14))
+                            .foregroundStyle(Palette.secondary)
                         }
                     }
-                    .frame(maxWidth: 640)
-                    .padding(.horizontal, 22)
-                    .padding(.top, 16)
-                    .padding(.bottom, 25)
-                    .frame(maxWidth: .infinity)
+                } content: {
+                    if shown.isEmpty {
+                        empty.libraryRow()
+                    } else {
+                        recordings
+                    }
+                    if !library.trash.isEmpty {
+                        Button { showTrash = true } label: {
+                            Label("Недавно удалённые", systemImage: "trash")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(minHeight: 44)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.top, 13)
+                        .libraryRow()
+                    }
                 }
             }
             .background(Palette.paper)
@@ -307,38 +310,49 @@ struct Home: View {
     }
 
     private var recordings: some View {
-        LazyVStack(spacing: 9) {
-            ForEach(shown) { item in
-                Button { path.append(item.id) } label: {
-                    HStack(spacing: 13) {
-                        Image(systemName: library.text(for: item) != nil ? "waveform.badge.checkmark" : "waveform")
-                            .font(.system(size: 20, weight: .medium)).foregroundStyle(Palette.accent)
-                            .frame(width: 42, height: 42)
-                            .background(Palette.card, in: RoundedRectangle(cornerRadius: 12))
-                            .accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(item.title).font(.headline).foregroundStyle(Palette.foreground).multilineTextAlignment(.leading)
-                            HStack(spacing: 6) {
-                                Text(clock(item.duration))
-                                Text("·").accessibilityHidden(true)
-                                Text(library.running[item.id] ?? item.created.formatted(date: .abbreviated, time: .shortened))
-                            }.font(.caption).foregroundStyle(Palette.secondary)
-                        }
-                        Spacer(minLength: 4)
-                        if library.cabinetCopy(item) != nil { Image(systemName: "icloud").accessibilityLabel("Есть в кабинете") }
-                        Image(systemName: "chevron.right").font(.caption.weight(.semibold)).accessibilityHidden(true)
+        // Каждая запись — самостоятельная строка List. Система сама
+        // закрывает прошлую строку и отличает свайп от прокрутки и нажатия.
+        ForEach(shown) { item in
+            Button { path.append(item.id) } label: {
+                HStack(spacing: 13) {
+                    Image(systemName: library.text(for: item) != nil ? "waveform.badge.checkmark" : "waveform")
+                        .font(.system(size: 20, weight: .medium)).foregroundStyle(Palette.accent)
+                        .frame(width: 42, height: 42)
+                        .background(Palette.card, in: RoundedRectangle(cornerRadius: 12))
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(item.title).font(.headline).foregroundStyle(Palette.foreground).multilineTextAlignment(.leading)
+                        HStack(spacing: 6) {
+                            Text(clock(item.duration))
+                            Text("·").accessibilityHidden(true)
+                            Text(library.running[item.id] ?? item.created.formatted(date: .abbreviated, time: .shortened))
+                        }.font(.caption).foregroundStyle(Palette.secondary)
                     }
-                    .padding(11)
-                    .frame(minHeight: 65)
-                    .background(Palette.paper, in: RoundedRectangle(cornerRadius: 15))
-                    .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(Palette.stroke) }
+                    Spacer(minLength: 4)
+                    if library.cabinetCopy(item) != nil { Image(systemName: "icloud").accessibilityLabel("Есть в кабинете") }
+                    Image(systemName: "chevron.right").font(.caption.weight(.semibold)).accessibilityHidden(true)
                 }
-                .buttonStyle(.plain)
-                .contextMenu {
-                    Button("Переименовать", systemImage: "pencil") { renameText = item.title; renameItem = item }
-                    Button("Удалить с iPhone", systemImage: "trash", role: .destructive) { library.removeFromPhone(item) }
-                }
+                .padding(11)
+                .frame(minHeight: 65)
+                .background(Palette.paper, in: RoundedRectangle(cornerRadius: 15))
+                .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(Palette.stroke) }
             }
+            .buttonStyle(.plain)
+            .contextMenu {
+                Button("Переименовать", systemImage: "pencil") { renameText = item.title; renameItem = item }
+                removeButton(item)
+            }
+            .libraryRow()
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                removeButton(item).labelStyle(.iconOnly).tint(.red)
+            }
+        }
+    }
+
+    private func removeButton(_ item: Recording) -> some View {
+        // Перемещение в локальную корзину не удаляет копию из кабинета.
+        Button("Удалить с iPhone", systemImage: "trash", role: .destructive) {
+            library.removeFromPhone(item)
         }
     }
 
@@ -930,13 +944,33 @@ private struct ExportSheet: View {
     }
 }
 
+// Карточки рисуют свою рамку. Системный List оставляет под ней
+// стандартное действие удаления и создаёт строки по мере прокрутки.
+private enum LibraryLayout {
+    // Край системной корзины находится в 10 pt от края самого List.
+    // Общий отступ карточек и поиска оставляем 22 pt. Выносим разницу
+    // наружу, чтобы и открытая кнопка оказалась на той же вертикали.
+    static let margin: CGFloat = 22
+    static let actionInset: CGFloat = 10
+}
+
+private extension View {
+    func libraryRow() -> some View {
+        self.listRowInsets(EdgeInsets(top: 0, leading: LibraryLayout.margin,
+                                      bottom: 0, trailing: LibraryLayout.actionInset))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+    }
+}
+
 // Шапка остаётся над прокруткой. При вытягивании список сам освобождает
 // место сверху. Подсказка лежит поверх этого зазора и не меняет ни высоту
 // списка, ни смещение, по которому мы определяем готовность к обновлению.
-private struct LibraryScroll<Content: View>: View {
+private struct LibraryScroll<Heading: View, Content: View>: View {
     let accountID: String?
     let busy: Bool
     let refresh: (String) async -> Void
+    @ViewBuilder let heading: () -> Heading
     @ViewBuilder let content: () -> Content
     @State private var distance: CGFloat = 0
     @State private var refreshing = false
@@ -953,8 +987,12 @@ private struct LibraryScroll<Content: View>: View {
                 ProgressView("Синхронизация").labelsHidden()
                     .frame(height: indicatorHeight)
             }
-            ScrollView {
-                content()
+            List {
+                // У заголовка один наблюдатель вертикального жеста на весь
+                // список. На карточках нет конкурирующих DragGesture.
+                heading()
+                    .padding(.top, 16)
+                    .padding(.bottom, 13)
                     .background {
                         if let accountID {
                             SyncPull(distance: $distance, threshold: threshold) {
@@ -967,7 +1005,15 @@ private struct LibraryScroll<Content: View>: View {
                             }
                         }
                     }
+                    .libraryRow()
+                content()
             }
+            .listStyle(.plain)
+            .listRowSpacing(9)
+            .scrollContentBackground(.hidden)
+            .contentMargins(.bottom, 25, for: .scrollContent)
+            .padding(.trailing, LibraryLayout.margin - LibraryLayout.actionInset)
+            .frame(maxWidth: 684)
             .scrollBounceBehavior(.always, axes: .vertical)
             .overlay(alignment: .top) {
                 if distance > 0, !busy, !refreshing, accountID != nil {

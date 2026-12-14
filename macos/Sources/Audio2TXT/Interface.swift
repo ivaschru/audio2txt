@@ -329,40 +329,49 @@ struct LibraryView: View {
                 .help("Добавить запись")
                 .onboardingTarget(.add)
             }.padding(.horizontal, 16).padding(.vertical, 15)
-            ScrollView {
-                LazyVStack(spacing: 4) {
-                    ForEach(model.visibleItems) { item in
-                        Button { model.selected = item.id } label: {
-                            VStack(alignment: .leading, spacing: 5) {
-                                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                    Text(item.title).audioFont(.callout, weight: .semibold).lineLimit(2)
-                                        .multilineTextAlignment(.leading)
-                                    if model.remote(item) != nil {
-                                        Image(systemName: "cloud")
-                                            .audioFont(.caption, weight: .medium)
-                                            .foregroundStyle(positive)
-                                            .help("В кабинете")
-                                            .accessibilityLabel("В кабинете")
-                                    }
-                                }
-                                HStack(spacing: 5) {
-                                    Text(item.created, format: .dateTime.day().month(.abbreviated).hour().minute().locale(Locale(identifier: "ru")))
-                                    Text("·")
-                                    Text(clockLabel(item.duration)).monospacedDigit()
-                                }.audioFont(.caption).foregroundStyle(secondary)
-                                if let status = status(item) {
-                                    Text(status).audioFont(.caption, weight: .medium).foregroundStyle(secondary)
+            // Нативный список принимает горизонтальный жест трекпада,
+            // сохраняя вертикальную прокрутку и выбор записи кнопкой.
+            List {
+                ForEach(model.visibleItems) { item in
+                    Button { model.selected = item.id } label: {
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text(item.title).audioFont(.callout, weight: .semibold).lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                                if model.remote(item) != nil {
+                                    Image(systemName: "cloud")
+                                        .audioFont(.caption, weight: .medium)
+                                        .foregroundStyle(positive)
+                                        .help("В кабинете")
+                                        .accessibilityLabel("В кабинете")
                                 }
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(11)
+                            HStack(spacing: 5) {
+                                Text(item.created, format: .dateTime.day().month(.abbreviated).hour().minute().locale(Locale(identifier: "ru")))
+                                Text("·")
+                                Text(clockLabel(item.duration)).monospacedDigit()
+                            }.audioFont(.caption).foregroundStyle(secondary)
+                            if let status = status(item) {
+                                Text(status).audioFont(.caption, weight: .medium).foregroundStyle(secondary)
+                            }
                         }
-                        .buttonStyle(ActionButtonStyle(.row(selected: model.selected == item.id)))
-                        .accessibilityAddTraits(model.selected == item.id ? .isSelected : [])
-                        .contextMenu { recordingActions(item) }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(11)
                     }
-                }.padding(.horizontal, 8)
-            }.defaultScrollAnchor(.top)
+                    .buttonStyle(ActionButtonStyle(.row(selected: model.selected == item.id)))
+                    .accessibilityAddTraits(model.selected == item.id ? .isSelected : [])
+                    .contextMenu { recordingActions(item) }
+                    .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        removeFromMacButton(item).labelStyle(.iconOnly).tint(.red)
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .defaultScrollAnchor(.top)
             if !model.recentlyRemoved.isEmpty {
                 Button("Недавно удалённые", systemImage: "trash") { showRecentlyRemoved = true }
                     .buttonStyle(ActionButtonStyle(.quiet))
@@ -462,14 +471,20 @@ struct LibraryView: View {
         cancelRename()
     }
 
+    private func removeFromMacButton(_ item: Item) -> some View {
+        // Действие то же, что в меню. Доступно восстановление на Mac,
+        // удаление из кабинета остаётся отдельной командой.
+        Button("Удалить с Mac", systemImage: "trash", role: .destructive) { model.removeFromMac(item.id) }
+            .disabled(!model.canRemoveFromMac(item))
+    }
+
     @ViewBuilder private func recordingActions(_ item: Item) -> some View {
         Button("Переименовать", systemImage: "pencil") { beginRename(item) }
         if model.hasLocalAudio(item) {
             Button("Показать аудио в Finder", systemImage: "folder") { model.revealAudio(item) }
         }
         Divider()
-        Button("Удалить с Mac", systemImage: "trash", role: .destructive) { model.removeFromMac(item.id) }
-            .disabled(!model.canRemoveFromMac(item))
+        removeFromMacButton(item)
         if let target = model.cabinetRemoval(for: item) {
             Button("Удалить из кабинета…", role: .destructive) {
                 removal = PendingRemoval(item: item, target: target, includeMac: false)
