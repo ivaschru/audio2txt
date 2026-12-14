@@ -49,6 +49,9 @@ struct TextSyncPreferences {
 struct Recording: Codable, Identifiable {
     let id: UUID
     var title: String
+    // Следим за названием только у импортированных копий до первого
+    // локального переименования. Старый индекс не различал эти два случая.
+    var titleOwner: String?
     var created: Date
     // У старых карточек происхождение можно установить по имени местного
     // файла. Скачанная копия из кабинета не подтверждает дату записи.
@@ -95,6 +98,7 @@ struct Recording: Codable, Identifiable {
             let copy = row.cabinet.removeValue(forKey: id)
             let job = row.jobs.removeValue(forKey: id)
             row.suppressedCabinet.remove(id)
+            if row.titleOwner == id { row.titleOwner = nil }
             if row.automaticSyncAccountID == id {
                 // nil would allow a later bulk transfer. Empty cannot match
                 // a server ID, but still permits individual manual export.
@@ -139,6 +143,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
     var dictation: String?
 
     private let root: URL
+    @ObservationIgnored private var cursors = LibraryCursors()
     private let cloud = Cloud()
     private let manager = FileManager.default
     private let models = ModelStore()
@@ -193,6 +198,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
             if manager.fileExists(atPath: url.path) {
                 items = try JSONDecoder().decode([Recording].self, from: Data(contentsOf: url))
             }
+            cursors.load(in: root)
             recoverCaptures()
         } catch { self.error = error.localizedDescription }
         account = cloud.restore()
@@ -225,11 +231,17 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
     var trash: [Recording] { items.filter { $0.deletedAt != nil }.sorted { $0.created > $1.created } }
     func item(_ id: UUID) -> Recording? { items.first { $0.id == id } }
     func text(for item: Recording, preferCabinet: Bool = false) -> Transcript? {
-        let remote = cabinetCopy(item).map { $0.text.withCabinetVersion($0.version) }
+        let remote = cachedCopy(item).map { $0.text.withCabinetVersion($0.version) }
         return preferCabinet ? remote ?? item.localText : item.localText ?? remote
     }
-    func cabinetCopy(_ item: Recording) -> Recording.CabinetCopy? {
+    // Удаление в кабинете отключает ссылку, сохраняя загруженный текст
+    // доступным в том же аккаунте, в том числе рядом с локальной версией.
+    func cachedCopy(_ item: Recording) -> Recording.CabinetCopy? {
         account.flatMap { item.cabinet[$0.accountId] }
+    }
+    func cabinetCopy(_ item: Recording) -> Recording.CabinetCopy? {
+        guard let owner = account?.accountId, !item.suppressedCabinet.contains(owner) else { return nil }
+        return item.cabinet[owner]
     }
     func cabinetURL() -> URL { cloud.cabinet() }
     func editorURL(_ id: String) -> URL { cloud.editor(id) }
@@ -302,7 +314,12 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
     func rename(_ item: Recording, to title: String) {
         let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { return }
-        report { try change(item.id) { $0.title = title } }
+        report {
+            try change(item.id) {
+                $0.title = title
+                $0.titleOwner = nil
+            }
+        }
     }
 
     @discardableResult
@@ -318,7 +335,12 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
     }
 
     func restore(_ item: Recording) {
-        report { try change(item.id) { $0.deletedAt = nil } }
+        report {
+            // В корзину не скачиваются правки. После восстановления
+            // заново сверим связанные кабинеты, включая пропущенные удаления.
+            for owner in item.cabinet.keys { try cursors.commit(nil, for: owner, in: root) }
+            try change(item.id) { $0.deletedAt = nil }
+        }
     }
 
     func erase(_ item: Recording) {
@@ -831,6 +853,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
             restartAutomaticSync()
             try cloud.forget()
         }
+        try cursors.commit(nil, for: id, in: root)
         try save { Recording.clearCabinet(id, from: &$0) }
         let ids = UserDefaults.standard.stringArray(forKey: Self.cleanupKey) ?? []
         UserDefaults.standard.set(ids.filter { $0 != id }, forKey: Self.cleanupKey)
@@ -883,42 +906,84 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         guard let account, account.accountId == accountID, syncState == nil else { return }
         syncState = "Синхронизация"
         defer { syncState = nil }
-        for item in visible where item.localText != nil && item.cabinet[accountID] == nil &&
-            !item.suppressedCabinet.contains(accountID) {
-            guard !Task.isCancelled, self.account?.accountId == accountID else { return }
-            if automatic && !automaticSyncEnabled { return }
-            guard item.includedInSync(for: accountID, automatic: automatic) else { continue }
-            await sendText(item, for: accountID)
-        }
         do {
-            var cursor: String?
-            while true {
-                guard !Task.isCancelled, self.account?.accountId == accountID else { return }
-                let entries = try await cloud.entries(account: account, after: cursor)
-                guard !entries.isEmpty else { break }
-                for var entry in entries {
-                    guard !Task.isCancelled, self.account?.accountId == accountID else { return }
-                    let matched = items.first { $0.cabinet[account.accountId]?.id == entry.id || $0.id == entry.localId }
-                    if matched?.deletedAt != nil { continue }
-                    // Время создания не меняет версию текста. Для старых
-                    // записей дополняем только идентифицированную пару копий.
-                    if let matched, entry.needsRecordedAt == true, let date = matched.recordedAt,
-                       matched.includedInSync(for: accountID, automatic: automatic) {
-                        entry = try await cloud.supplyDate(date, for: entry.id, account: account)
-                        guard !Task.isCancelled, self.account?.accountId == accountID else { return }
-                    }
-                    if let matched, matched.cabinet[accountID]?.version == entry.version {
-                        if let date = entry.recordedAt, date != matched.recordedAt {
-                            try change(matched.id) { $0.applyDate(entry) }
-                        }
-                        continue
-                    }
-                    let result = try await cloud.document(entry.id, account: account)
-                    try accept(result, account: account, match: matched?.id)
+            // Сначала получаем удаления. Если запрос прерван, автоматическая
+            // отправка не должна заново создавать удалённый пользователем текст.
+            let start = cursors[accountID]
+            let linked = Set(items.compactMap { row in
+                row.suppressedCabinet.contains(accountID) ? nil : row.cabinet[accountID]?.id
+            })
+            let changes = try await cloud.changes(account: account, cursor: start)
+            let removed = changes.removals(from: linked)
+            var updates = [UUID: CloudEntry]()
+            var documents = [(UUID?, CloudDocument)]()
+            let byID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            var byRemote = [String: UUID]()
+            for row in items {
+                if let id = row.cabinet[accountID]?.id { byRemote[id] = row.id }
+                if let job = row.jobs[accountID] { byRemote[job] = row.id }
+            }
+            for var entry in changes.entries.values {
+                try Task.checkCancellation()
+                guard self.account?.accessToken == account.accessToken else { return }
+                let match = (byRemote[entry.id] ?? entry.localId).flatMap { byID[$0] }
+                if match?.deletedAt != nil { continue }
+                if let match, entry.needsRecordedAt == true, let date = match.recordedAt,
+                   match.includedInSync(for: accountID, automatic: automatic) {
+                    entry = try await cloud.supplyDate(date, for: entry.id, account: account)
                 }
-                let next = entries.last?.id
-                guard next != cursor else { break }
-                cursor = next
+                if let match, let copy = match.cabinet[accountID], copy.id == entry.id,
+                   copy.version == entry.version, !match.suppressedCabinet.contains(accountID) {
+                    // Дата и наличие аудио не меняют версию расшифровки.
+                    if (entry.recordedAt != nil && entry.recordedAt != match.recordedAt)
+                        || copy.audio != entry.audio || (match.titleOwner == accountID && match.title != entry.title) {
+                        updates[match.id] = entry
+                    }
+                } else {
+                    let result = try await cloud.document(entry.id, account: account)
+                    documents.append((match?.id, result))
+                }
+            }
+            try Task.checkCancellation()
+            guard self.account?.accessToken == account.accessToken, start == cursors[accountID] else { return }
+            // Одна атомарная запись индекса на весь пакет. Пока шла сеть,
+            // пользователь мог менять локальные названия и удалять записи.
+            if !updates.isEmpty || !documents.isEmpty || !removed.isEmpty {
+                try save { rows in
+                    var indices = [UUID: Int]()
+                    for i in rows.indices {
+                        let id = rows[i].id
+                        indices[id] = i
+                        if let copy = rows[i].cabinet[accountID] {
+                            if removed.contains(copy.id) {
+                                rows[i].suppressedCabinet.insert(accountID)
+                            } else if let entry = updates[id], entry.id == copy.id {
+                                rows[i].applyDate(entry)
+                                if rows[i].titleOwner == accountID { rows[i].title = entry.title }
+                                rows[i].cabinet[accountID] = .init(id: copy.id, version: copy.version,
+                                                                  audio: entry.audio, text: copy.text)
+                            }
+                        }
+                    }
+                    for (id, result) in documents {
+                        if let id, let i = indices[id] {
+                            guard rows[i].deletedAt == nil,
+                                  rows[i].suppressedCabinet.contains(accountID) == byID[id]?.suppressedCabinet.contains(accountID)
+                                  else { continue }
+                            Self.apply(result, to: &rows[i], owner: accountID)
+                        } else if id == nil {
+                            rows.append(Self.imported(result, owner: accountID))
+                        }
+                    }
+                }
+            }
+            try cursors.commit(changes.nextCursor, for: accountID, in: root)
+            for item in visible where item.localText != nil && item.cabinet[accountID] == nil &&
+                !item.suppressedCabinet.contains(accountID) {
+                guard !Task.isCancelled, self.account?.accountId == accountID else { return }
+                if automatic && !automaticSyncEnabled { return }
+                guard item.includedInSync(for: accountID, automatic: automatic) else { continue }
+                await sendText(item, for: accountID)
             }
             if notify, !automatic, self.account?.accountId == accountID { notice = "Синхронизация завершена." }
         } catch {
@@ -926,25 +991,31 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         }
     }
 
+    private static func apply(_ result: CloudDocument, to row: inout Recording, owner: String) {
+        row.applyDate(result.entry)
+        if row.titleOwner == owner { row.title = result.entry.title }
+        row.cabinet[owner] = .init(id: result.entry.id, version: result.entry.version,
+                                   audio: result.entry.audio, text: result.document)
+        if row.textSavedAt == nil, !result.document.cues.isEmpty { row.textSavedAt = .now }
+        row.suppressedCabinet.remove(owner)
+    }
+
+    private static func imported(_ result: CloudDocument, owner: String) -> Recording {
+        var row = Recording(id: result.entry.localId ?? UUID(), title: result.entry.title,
+                            created: Date(timeIntervalSince1970: result.entry.created),
+                            duration: Double(result.entry.duration) / 1000, automaticSyncAccountID: owner)
+        row.titleOwner = owner
+        row.originalDateKnown = result.entry.recordedAt != nil
+        apply(result, to: &row, owner: owner)
+        return row
+    }
+
     private func accept(_ result: CloudDocument, account: CloudAccount, match: UUID?) throws {
         guard self.account?.accountId == account.accountId else { return }
-        let copy = Recording.CabinetCopy(id: result.entry.id, version: result.entry.version,
-                                        audio: result.entry.audio, text: result.document)
         if let id = match {
-            try change(id) {
-                $0.applyDate(result.entry)
-                $0.cabinet[account.accountId] = copy
-                if $0.textSavedAt == nil, !result.document.cues.isEmpty { $0.textSavedAt = .now }
-                $0.suppressedCabinet.remove(account.accountId)
-            }
+            try change(id) { Self.apply(result, to: &$0, owner: account.accountId) }
         } else {
-            var row = Recording(id: result.entry.localId ?? UUID(), title: result.entry.title,
-                                created: Date(timeIntervalSince1970: result.entry.created),
-                                duration: Double(result.entry.duration) / 1000, automaticSyncAccountID: account.accountId)
-            row.originalDateKnown = result.entry.recordedAt != nil
-            row.applyDate(result.entry)
-            row.cabinet[account.accountId] = copy
-            try save { $0.append(row) }
+            try save { $0.append(Self.imported(result, owner: account.accountId)) }
         }
     }
 
@@ -969,7 +1040,6 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
             try await cloud.remove(copy.id, account: account)
             guard self.account?.accessToken == account.accessToken else { return false }
             try change(item.id) {
-                $0.cabinet.removeValue(forKey: account.accountId)
                 $0.suppressedCabinet.insert(account.accountId)
                 if alsoPhone { $0.deletedAt = .now }
             }

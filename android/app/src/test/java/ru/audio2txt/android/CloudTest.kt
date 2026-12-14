@@ -20,6 +20,87 @@ class CloudTest {
     @get:Rule val temp = TemporaryFolder()
     private val rawAudio get() = UploadAudio(temp.root, { _,_,_ -> error("Обычное аудио") }, { true })
 
+    @Test fun syncUsesAccountCursorAndCommitsOnlyCompleteBatches() = runBlocking {
+        val user = Account("a","test@example.invalid","test-only",Long.MAX_VALUE)
+        val db = Library(temp.root).apply { load() }
+        val text = Transcript(emptyMap(), listOf(Cue(0,200,null,"Тест")))
+        val edited = Transcript(emptyMap(), listOf(Cue(0,200,null,"Правка")))
+        val local = Recording("На телефоне",local=text,cabinet=mapOf("a" to CabinetCopy("own",1,true,edited)))
+        db.add(local)
+        fun entry(id: String, version: Int=1) = obj("id" to id,"version" to version,"audio" to true,
+            "created" to 1700000000,"duration" to 200,"title" to id)
+        fun page(next: String, entries: List<JSONObject> = emptyList(), removed: List<String> = emptyList(),
+                 reset: Boolean = false, more: Boolean = false) = MockResponse().setBody(
+            obj("nextCursor" to next,"hasMore" to more,"reset" to reset,
+                "entries" to org.json.JSONArray(entries),"removedIds" to org.json.JSONArray(removed)).toString())
+        fun document(entry: JSONObject, content: Transcript) = MockResponse().setBody(
+            obj("entry" to entry,"document" to content.json()).toString())
+
+        MockWebServer().use { server ->
+            val api = Api(server.url("/").toString().trimEnd('/'))
+            val path = "/api/v1/macos/library"
+            server.enqueue(page("half",listOf(entry("own")),reset=true,more=true))
+            server.enqueue(page("base",listOf(entry("other"))))
+            server.enqueue(document(entry("other"),text))
+            Sync(db,api,rawAudio).synchronize(user) { _,_ -> }
+            assertEquals("$path?sync=1",server.takeRequest().path)
+            assertEquals("$path?sync=1&cursor=half",server.takeRequest().path)
+            assertEquals("$path/other",server.takeRequest().path)
+            val restored = Library(temp.root).apply { load() }
+            val copy = restored.items.single { it.owner == user.id }
+            val sync = Sync(restored,api,rawAudio)
+            assertEquals("base",restored.cursor("a"))
+            assertNull(restored.cursor("b"))
+
+            // Первая страница без entries не последняя. Если чтение документа
+            // на второй сорвалось, не применяем и удаление с первой страницы.
+            for (attempt in 1..2) {
+                server.enqueue(page("mid",removed=listOf("own"),more=true))
+                server.enqueue(page("done",listOf(entry("other",2))))
+                server.enqueue(if (attempt==1) MockResponse().setResponseCode(500) else document(entry("other",2),edited))
+                if (attempt==1) {
+                    try {
+                        sync.synchronize(user) { _,_ -> }
+                        fail("Ожидалась ошибка документа")
+                    } catch (_: CloudError) { }
+                    val prior = Library(temp.root).apply { load() }
+                    assertEquals("base",prior.cursor("a"))
+                    assertNotNull(prior.require(local.id).cloud("a"))
+                    assertEquals("base",restored.cursor("a"))
+                    assertEquals(text,restored.require(copy.id).text("a"))
+                } else {
+                    server.enqueue(page("idle"))
+                    sync.synchronize(user) { _,_ -> }
+                    assertEquals("done",restored.cursor("a"))
+                    assertEquals(edited,restored.require(copy.id).text("a"))
+                    val detached = restored.require(local.id)
+                    assertNull(detached.cloud("a"))
+                    assertEquals(text,detached.local)
+                    assertEquals(edited,detached.text("a",preferCloud=true))
+                    assertEquals(text,detached.text("b",preferCloud=true))
+                }
+                assertEquals("$path?sync=1&cursor=base",server.takeRequest().path)
+                assertEquals("$path?sync=1&cursor=mid",server.takeRequest().path)
+                assertEquals("$path/other",server.takeRequest().path)
+            }
+
+            // Пустая дельта не разрывает связи. Сброс позиции требует
+            // полного обхода и сверки даже при пустом новом снимке.
+            server.enqueue(page("reset",reset=true))
+            sync.synchronize(user) { _,_ -> }
+            assertEquals("$path?sync=1&cursor=done",server.takeRequest().path)
+            assertNotNull(restored.require(copy.id).cloud("a"))
+            sync.synchronize(user) { _,_ -> }
+            assertEquals("$path?sync=1&cursor=idle",server.takeRequest().path)
+            val final = Library(temp.root).apply { load() }
+            assertEquals("reset",final.cursor("a"))
+            assertNull(final.require(copy.id).cloud("a"))
+            assertEquals(edited,final.require(copy.id).text("a"))
+            assertNull(final.require(copy.id).text("b"))
+            assertEquals(11,server.requestCount)
+        }
+    }
+
     @Test fun recordedAtSurvivesLegacySyncAndUnchangedTextVersion() = runBlocking {
         val user = Account("a","test@example.invalid","test-only",Long.MAX_VALUE)
         val db = Library(temp.root).apply { load() }
@@ -41,18 +122,18 @@ class CloudTest {
             val api = Api(server.url("/").toString().trimEnd('/'))
             val client = Sync(db,api,rawAudio)
             server.enqueue(MockResponse().setBody(obj("entries" to org.json.JSONArray(entries)).toString()))
-            server.enqueue(MockResponse().setBody(entry("local").put("recordedAt",1700000000.123).toString()))
             server.enqueue(MockResponse().setBody("""{"entries":[]}"""))
+            server.enqueue(MockResponse().setBody(entry("local").put("recordedAt",1700000000.123).toString()))
             client.synchronize(user) { _,_ -> }
             assertEquals(3,server.requestCount)
-            assertEquals("GET",server.takeRequest().method)
+            assertEquals("/api/v1/macos/library?sync=1",server.takeRequest().path)
+            assertEquals("/api/v1/macos/library?after=legacy",server.takeRequest().path)
             val patch = server.takeRequest()
             assertEquals("PATCH",patch.method)
             assertEquals("/api/v1/macos/library/local/recorded-at",patch.path)
             assertEquals("application/json",patch.getHeader("Content-Type")?.substringBefore(";"))
             assertNull(patch.getHeader("Upload-Offset"))
             assertEquals(1700000000.123,JSONObject(patch.body.readUtf8()).getDouble("recordedAt"),0.0)
-            assertEquals("GET",server.takeRequest().method)
             val restored = Library(temp.root).apply { load() }
             assertEquals(local,restored.require(local.id))
             assertEquals(copy,restored.require(copy.id))

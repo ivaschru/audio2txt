@@ -125,20 +125,45 @@ function drawHead(row) {
 }
 
 function matching(row, term) { return row.title.toLocaleLowerCase("ru").includes(term.trim().toLocaleLowerCase("ru")); }
-function drawRows(list) {
+// В памяти остаются метаданные всей библиотеки для поиска и сортировки.
+// Для карточек создаём DOM и обработчики только по мере прокрутки.
+const rowBatch = 32;
+let rowObserver = null;
+function rowButton(row) {
+    const item = el("button","item");
+    const meta = [clock(row.duration),displayDate.format(new Date(row.created))];
+    if (row.job) meta.push("В облаке");
+    item.append(el("span","item-icon",icon(row.text?"check":"wave")),
+        el("span","item-text",el("b",null,row.title),el("small","muted numeric",meta.join(" · "))),
+        el("span","tail",row.cloud ? icon("cloud") : null,icon("right")));
+    item.addEventListener("click",()=>go(row.id));
+    // Long-press/context menu mirrors the iPhone's list actions.
+    item.addEventListener("contextmenu",e=>{ e.preventDefault(); show("item",{row}); });
+    return item;
+}
+
+function drawRows(list, initial = rowBatch) {
+    rowObserver?.disconnect();
+    rowObserver = null;
     const rows = state.rows.filter(r=>!r.deleted && matching(r,query)).sort((a,b)=>b.created-a.created);
-    list.replaceChildren(...rows.map(row=>{
-        const item = el("button","item");
-        const meta = [clock(row.duration),displayDate.format(new Date(row.created))];
-        if (row.job) meta.push("В облаке");
-        item.append(el("span","item-icon",icon(row.text?"check":"wave")),
-            el("span","item-text",el("b",null,row.title),el("small","muted numeric",meta.join(" · "))),
-            el("span","tail",row.cloud ? icon("cloud") : null,icon("right")));
-        item.addEventListener("click",()=>go(row.id));
-        // Long-press/context menu mirrors the iPhone's list actions.
-        item.addEventListener("contextmenu",e=>{ e.preventDefault(); show("item",{row}); });
-        return item;
-    }));
+    list.replaceChildren();
+    let offset = 0;
+    function append(count) {
+        const batch = rows.slice(offset,offset+count);
+        list.append(...batch.map(rowButton));
+        offset += batch.length;
+        if (offset >= rows.length) return;
+        // Последняя карточка служит маркером конца порции. После поиска
+        // или смены экрана отложенный вызов старого наблюдателя уже устарел.
+        rowObserver = new IntersectionObserver((entries, observer)=>{
+            if (observer !== rowObserver || !entries.some(entry=>entry.isIntersecting)) return;
+            observer.disconnect();
+            rowObserver = null;
+            append(rowBatch);
+        },{root:main,rootMargin:"0px 0px 400px 0px"});
+        rowObserver.observe(list.lastElementChild);
+    }
+    append(initial);
     if (!rows.length) list.append(el("p","muted","Ничего не найдено"));
 }
 function home() {
@@ -146,7 +171,10 @@ function home() {
     if (state.rows.some(r=>!r.deleted)) {
         const rows = el("div","list");
         content.append(search(query,"Поиск по названию",v=>{query=v; drawRows(rows);}),rows);
-        drawRows(rows);
+        // При обновлении состояния на середине списка не сокращаем
+        // прокручиваемую область до одной порции и не сбрасываем позицию.
+        const loaded = main.scrollTop > 0 ? main.querySelector(".home .list")?.childElementCount : 0;
+        drawRows(rows,Math.max(rowBatch,loaded || 0));
     } else {
         content.append(el("div","panel empty",makeWave(),el("h3",null,"Здесь будут ваши записи"),
             el("p","muted",state.ready ? "Запишите разговор или добавьте аудиофайл. Расшифровку можно сделать на телефоне." : "Открываю библиотеку…")));
@@ -395,6 +423,8 @@ function repaint() {
         // отмену жеста нельзя, она возобновляет проигрывание после паузы.
         drag = null;
     }
+    rowObserver?.disconnect();
+    rowObserver = null;
     drawHead(row);
     main.replaceChildren(row ? detail(row) : home());
     // Android снимает work при завершении, отмене или ошибке. Загрузка

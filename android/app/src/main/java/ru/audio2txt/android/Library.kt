@@ -100,14 +100,17 @@ data class Recording(
 ) {
     val recordedAt: Double? get() = if (owner == null) created / 1000.0 else cloudRecordedAt
     fun visible(account: String?) = owner == null || owner == account
-    fun cloud(account: String?) = account?.let { cabinet[it] }
+    // После удаления в кабинете оставляем последнюю локальную копию в
+    // пределах того же аккаунта. Она доступна для чтения и экспорта, но
+    // у неё уже нет ссылки на сервер, аудио или автоматической отправки.
+    fun cloud(account: String?) = account?.takeUnless { it in suppressed }?.let { cabinet[it] }
     fun text(account: String?, preferCloud: Boolean = false): Transcript? {
-        val remote = cloud(account)?.text
+        val remote = cabinet[account]?.text
         return if (preferCloud) remote ?: local else local ?: remote
     }
 
     fun readingText(account: String?, preferCloud: Boolean = false): Transcript? {
-        val remote = cloud(account)
+        val remote = cabinet[account]
         val selected = text(account, preferCloud) ?: return null
         // Ненулевая версия кабинета означает правку в редакторе. Уважать
         // её надо только на вкладке этого документа, независимо от локального.
@@ -126,7 +129,7 @@ data class Recording(
         if (detail) {
             val primary = readingText(account)
             result.put("document", primary?.json())
-            if (remote != null && local != null) {
+            if (cabinet[account] != null && local != null) {
                 val alternative = readingText(account, preferCloud=true)
                 if (alternative != primary) result.put("alternative", alternative?.json())
             }
@@ -198,6 +201,8 @@ class Library(private val root: File) {
     @Volatile var items: List<Recording> = emptyList()
         private set
     private var loaded = false
+    private var cursors = emptyMap<String,String>()
+    @Synchronized fun cursor(account: String) = cursors[account]
     private var purges: List<String> = emptyList()
     fun folder(id: String) = File(root,id)
     fun audio(row: Recording) = row.file?.let { File(folder(row.id), it) }
@@ -211,6 +216,9 @@ class Library(private val root: File) {
             val state = JSONObject(index.readText())
             val rows = state.getJSONArray("items")
             items = rows.list { Recording.read(rows.getJSONObject(it)) }
+            // У библиотек предыдущей версии нет отметок. Первый запрос
+            // поэтому получит полный список с актуальными версиями.
+            cursors = state.optJSONObject("cursors")?.mapValues { o,k -> o.getString(k) }.orEmpty()
             val pending = state.optJSONArray("purges") ?: JSONArray()
             purges = pending.list { pending.getString(it) }
         }
@@ -230,12 +238,24 @@ class Library(private val root: File) {
         }
     }
 
-    private fun commit(rows: List<Recording>, queue: List<String> = purges) {
+    private fun commit(rows: List<Recording>, queue: List<String> = purges, positions: Map<String,String> = cursors) {
         check(loaded) { "Не удалось открыть библиотеку. Данные не перезаписаны." }
-        val state = obj("items" to JSONArray(rows.map { it.json() }), "purges" to JSONArray(queue))
+        val state = obj("items" to JSONArray(rows.map { it.json() }), "purges" to JSONArray(queue),
+            "cursors" to JSONObject(positions))
         index.atomicBytes(state.toString().toByteArray())
         items = rows
         purges = queue
+        cursors = positions
+    }
+
+    // Курсор и записи меняются одной атомарной заменой файла. Сбой чтения
+    // страницы или сохранения не оставит в библиотеке отметку из будущего.
+    // При обычном опросе без изменений не сериализуем все тексты заново.
+    @Synchronized fun applySync(account: String, cursor: String?, merge: (List<Recording>) -> List<Recording>) {
+        val rows = merge(items)
+        if (cursor == cursors[account] && rows === items) return
+        val positions = if (cursor == null) cursors - account else cursors + (account to cursor)
+        commit(rows, positions=positions)
     }
 
     @Synchronized fun add(row: Recording) = commit(listOf(row) + items)

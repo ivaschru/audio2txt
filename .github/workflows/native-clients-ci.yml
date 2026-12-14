@@ -5,6 +5,7 @@ on:
     paths:
       - ios/**
       - macos/Sources/Audio2TXT/Transcript.swift
+      - macos/Sources/Audio2TXT/LibrarySync.swift
       - android/**
       - windows/**
       - shared/transcription/**
@@ -14,6 +15,7 @@ on:
     paths:
       - ios/**
       - macos/Sources/Audio2TXT/Transcript.swift
+      - macos/Sources/Audio2TXT/LibrarySync.swift
       - android/**
       - windows/**
       - shared/transcription/**
