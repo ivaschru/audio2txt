@@ -140,6 +140,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func windowWillClose(_ notification: Notification) {
+        guard let main, notification.object as? NSWindow === main else { return }
+        // Only closing the library returns to menu-bar mode. Minimizing,
+        // hiding and switching Spaces must leave a way back through the Dock.
+        ApplicationMenu.setLibraryOpen(false)
         model.setLibraryVisible(false)
     }
 
@@ -359,6 +363,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             main = window
         }
         guard let main else { return }
+        // Launch stays LSUIElement so background recording and dictation
+        // panels never create a Dock tile. The same window is reused on reopen.
+        ApplicationMenu.setLibraryOpen(true)
         bringForward(main)
         // Настройки встроены в то же окно, поэтому при переходе между
         // страницами AppKit может не сообщить об изменении видимости.

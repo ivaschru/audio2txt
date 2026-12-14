@@ -21,6 +21,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -45,7 +46,6 @@ private fun Service.startTyped(id: Int, notice: Notification, kind: Int) {
 
 data class Take(val id: String, val dictated: Boolean, val paused: Boolean = false,
     val seconds: Double = 0.0, val level: Double = 0.0)
-data class Work(val label: String, val row: String? = null, val percent: Int = -1)
 
 /** AudioRecord is read and written in one IO coroutine. A pause stops the
  * physical input and keeps the file open. The timer reflects stored samples,
@@ -251,85 +251,107 @@ class RecorderService : Service() {
     }
 }
 
-/** A foreground operation accepted while the UI was visible. The same
- * token owns progress, cancellation and stopSelf across Activity rotation.
- * Stopping upload polling leaves its server ID intact for a later resume. */
+/** Несколько облачных расшифровок используют одну foreground-службу.
+ * Отдельная корутина на запись не задерживает загрузку следующего файла
+ * на время опроса первого. Уведомление живёт до конца последней задачи. */
 class ProcessingService : Service() {
     private val app get() = application as AudioApp
     private val channel = "process"
     private val notification = 180
-    private var token: String? = null
-    private var task: Job? = null
-    private var wake: PowerManager.WakeLock? = null
+    private val tasks = mutableMapOf<String,Job>()
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == "cancel") {
-            if (intent.getStringExtra("row") == token) task?.cancel()
-            if (task == null) stopSelf()
+        val id = intent?.getStringExtra("row")
+        val ticket = app.processing[id]
+        if (intent?.action == "cancel" || ticket == null) {
+            if (intent?.action == "cancel") tasks[id]?.cancel()
+            if (!app.processing.busy) stopSelf(startId)
             return START_NOT_STICKY
         }
-        val ticket = app.ticket
-        if (ticket == null || intent?.getStringExtra("row") != ticket.id) {
-            if (task == null) stopSelf()
-            return START_NOT_STICKY
-        }
-        if (task != null) return START_NOT_STICKY
-        token = ticket.id
+        if (ticket.id in tasks) return START_NOT_STICKY
         notifications(channel,"Обработка Audio2TXT")
         val type = if (Build.VERSION.SDK_INT >= 35 && ticket.inference)
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING else ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
         try {
-            startTyped(notification,notice(ticket.work),type)
+            startTyped(notification,notice(ticket,tasks.size + 1),type)
         } catch (_: SecurityException) {
             app.complete(ticket)
             app.message("Android не разрешил фоновую обработку.")
-            stopSelf()
+            refreshNotification()
             return START_NOT_STICKY
         }
-        if (ticket.inference) wake = getSystemService(PowerManager::class.java)
-            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"audio2txt:process").apply { acquire(21600000L) }
-        task = app.scope.launch {
+        val wake = if (ticket.inference) getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"audio2txt:process").apply { acquire(21600000L) } else null
+        // Регистрируем Job до старта. Даже синхронное завершение на
+        // Main.immediate должно удалить её из таблицы в finally.
+        val job = app.scope.launch(start=CoroutineStart.LAZY) {
             try {
                 ticket.run { label, percent ->
-                    // This callback can originate from an IO or WebView
-                    // thread. Capture the ticket so a late callback is ignored.
+                    // Запоздалое событие от старого WebView или сети не
+                    // должно обновлять повторную попытку той же записи.
                     app.scope.launch {
-                        if (app.ticket?.id == ticket.id) {
-                            val current = Work(label,ticket.work.row,percent)
-                            app.progress(current)
-                            getSystemService(NotificationManager::class.java).notify(notification,notice(current))
+                        if (ticket.id in tasks) {
+                            ticket.work = Work(label,ticket.work.row,percent)
+                            app.update()
+                            if (tasks.size == 1) refreshNotification()
                         }
                     }
                 }
             } catch (e: Exception) {
-                if (e !is CancellationException && !ticket.quiet)
-                    app.message(e.localizedMessage ?: "Обработка прервалась.")
+                val owner = ticket.cloudAccount
+                if (e !is CancellationException && !ticket.quiet && (owner == null || app.isCurrentAccount(owner))) {
+                    val error = e.localizedMessage ?: "Обработка прервалась."
+                    val title = ticket.work.row?.takeIf { ticket.cloudAccount != null && it != app.selected }
+                        ?.let { app.library.get(it)?.title }
+                    app.message(if (title == null) error else "«$title». $error")
+                }
             } finally {
                 wake?.takeIf { it.isHeld }?.release()
-                ServiceCompat.stopForeground(this@ProcessingService,ServiceCompat.STOP_FOREGROUND_REMOVE)
+                tasks.remove(ticket.id)
                 app.complete(ticket)
-                stopSelf()
+                refreshNotification()
             }
         }
+        tasks[ticket.id] = job
+        job.start()
         return START_NOT_STICKY
     }
 
-    private fun notice(state: Work) = Notification.Builder(this,channel)
-        .setSmallIcon(R.drawable.status).setContentTitle("Audio2TXT").setContentText(state.label)
-        .setContentIntent(appIntent()).setOngoing(true).setOnlyAlertOnce(true)
-        .setVisibility(Notification.VISIBILITY_PRIVATE)
-        .setProgress(100,state.percent.coerceIn(0,100),state.percent < 0)
-        .addAction(Notification.Action.Builder(null,"Остановить",action(181,"cancel",token)).build()).build()
+    private fun refreshNotification() {
+        // Между отправкой Intent и его обработкой служба ещё не знает
+        // о следующей Job, но Application уже держит её в очереди.
+        if (!app.processing.busy) {
+            ServiceCompat.stopForeground(this,ServiceCompat.STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        } else {
+            val current = app.processing[tasks.keys.firstOrNull()] ?: return
+            getSystemService(NotificationManager::class.java).notify(notification,notice(current,tasks.size))
+        }
+    }
+
+    private fun notice(ticket: Ticket, count: Int): Notification {
+        val state = ticket.work
+        val builder = Notification.Builder(this,channel)
+            .setSmallIcon(R.drawable.status).setContentTitle("Audio2TXT")
+            .setContentIntent(appIntent()).setOngoing(true).setOnlyAlertOnce(true)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+        // Групповое уведомление ведёт в список. Остановка конкретного
+        // задания доступна из его карточки и не затрагивает остальные.
+        if (count > 1) return builder.setContentText("Заданий в облаке: $count").setProgress(100,0,true).build()
+        return builder.setContentText(state.label)
+            .setProgress(100,state.percent.coerceIn(0,100),state.percent < 0)
+            .addAction(Notification.Action.Builder(null,"Остановить",
+                action(ticket.id.hashCode(),"cancel",ticket.id)).build()).build()
+    }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        task?.cancel()
+        tasks.values.toList().forEach { it.cancel() }
         stopSelf()
     }
 
     override fun onDestroy() {
-        task?.cancel()
-        wake?.takeIf { it.isHeld }?.release()
+        tasks.values.toList().forEach { it.cancel() }
         super.onDestroy()
     }
 }

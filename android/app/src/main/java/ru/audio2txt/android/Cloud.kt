@@ -263,8 +263,9 @@ class Api(private val origin: String = ORIGIN) {
 
 data class Price(val row: String, val account: String, val job: String, val kopecks: Long)
 
-/** Network work runs sequentially in the foreground service. The UI can
- * still rename unrelated records; read the latest row at each commit. */
+/** Разные записи могут загружаться одновременно. Обновляем свежую
+ * строку в Library при каждом сохранении, чтобы не потерять другие
+ * изменения во время сетевого запроса. */
 class Sync(private val db: Library, private val api: Api, private val audio: UploadAudio) {
     // Сохраняем дату оригинала на устройстве. Для записей из кабинета
     // заменяем прежнее время загрузки, только когда источник сообщил дату.

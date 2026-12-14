@@ -108,8 +108,12 @@ struct Item: Codable, Identifiable {
         cabinetTexts[owner] = result.document
         detachedCabinetVersions?.removeValue(forKey: owner)
         removedCabinetOwners?.remove(owner)
-        if cloudJobs[owner] == entry.id { transcriptionSavedAt = Date() }
-        cloudJobs.removeValue(forKey: owner)
+        // Sync can return an earlier transcript while a new job awaits its
+        // price confirmation. Only the matching result retires that job.
+        if cloudJobs[owner] == entry.id {
+            transcriptionSavedAt = Date()
+            cloudJobs.removeValue(forKey: owner)
+        }
     }
 
     mutating func moveToTrash(at date: Date) {
@@ -149,7 +153,13 @@ final class Library: ObservableObject {
     @Published private(set) var position = 0.0
     @Published private(set) var modelsReady = false
     @Published private(set) var working: [UUID: String] = [:]
-    @Published private(set) var syncBusy = false
+    @Published private var exchangingLibrary = false
+    @Published private(set) var cloudErrors: [UUID: String] = [:]
+    @Published private var cloudRequests = CloudTranscriptions()
+    // Sign-out and bulk updates replace account data used by in-flight jobs.
+    // Other cloud requests only touch their own row and can run together.
+    var syncBusy: Bool { exchangingLibrary || cloudRequests.hasActiveRequests }
+    var canStartCloud: Bool { !exchangingLibrary && !authBusy }
     @Published private(set) var authBusy = false
     @Published private(set) var installingModels = false
     @Published private(set) var modelSetupProgress: ModelSetupProgress?
@@ -158,7 +168,6 @@ final class Library: ObservableObject {
     @Published var failure: String?
     @Published var showRecordingSetup = false
     @Published var recordingAccessNeedsRestart = false
-    @Published var quote: Quote?
     @Published var theme = AudioTheme(rawValue: UserDefaults.standard.string(forKey: "audioTheme") ?? "") ?? .system {
         didSet { UserDefaults.standard.set(theme.rawValue, forKey: "audioTheme") }
     }
@@ -180,14 +189,6 @@ final class Library: ObservableObject {
             UserDefaults.standard.set(detectionEnabled, forKey: "detectMeetings")
             detector.setEnabled(detectionEnabled)
         }
-    }
-
-    struct Quote: Identifiable {
-        let id: UUID
-        let job: String
-        let title: String
-        let price: Int
-        let dictionary: TranscriptionDictionary
     }
 
     struct CabinetRemoval {
@@ -518,9 +519,9 @@ final class Library: ObservableObject {
             failure = "Запись или аккаунт изменились. Откройте меню записи заново."
             return
         }
-        syncBusy = true
+        exchangingLibrary = true
         working[id] = "Удаляем из кабинета…"
-        defer { syncBusy = false; working[id] = nil }
+        defer { exchangingLibrary = false; working[id] = nil }
         do {
             try await cloud.remove(target.jobID, account: current)
         } catch {
@@ -1013,6 +1014,8 @@ final class Library: ObservableObject {
         defer { authBusy = false }
         do {
             try cloud.forget()
+            cloudRequests = CloudTranscriptions()
+            cloudErrors.removeAll()
             account = nil
             selectPreferences(nil)
             dictionary.select(nil)
@@ -1036,8 +1039,8 @@ final class Library: ObservableObject {
 
     func sendText(_ item: Item) async {
         guard let user = account, !syncBusy else { return }
-        syncBusy = true
-        defer { syncBusy = false }
+        exchangingLibrary = true
+        defer { exchangingLibrary = false }
         if await upload([item], to: user, showFeedback: true) { notice = "Текст отправлен в кабинет." }
     }
 
@@ -1045,8 +1048,8 @@ final class Library: ObservableObject {
     // pending uploads. A failed pull must not resurrect stale cabinet copies.
     func synchronize(automatic: Bool = false) async {
         guard let user = account, !syncBusy else { return }
-        syncBusy = true
-        defer { syncBusy = false }
+        exchangingLibrary = true
+        defer { exchangingLibrary = false }
         do {
             // Profile and library are independent. An old server without
             // preference routes should still be able to transfer transcripts.
@@ -1177,9 +1180,9 @@ final class Library: ObservableObject {
 
     func download(_ item: Item) async {
         guard let current = account, let link = remote(item), !syncBusy else { return }
-        syncBusy = true
+        exchangingLibrary = true
         working[item.id] = "Скачиваем аудио"
-        defer { syncBusy = false; working[item.id] = nil }
+        defer { exchangingLibrary = false; working[item.id] = nil }
         do {
             let temp = try await cloud.download(link.id, account: current)
             defer { try? FileManager.default.removeItem(at: temp) }
@@ -1198,16 +1201,35 @@ final class Library: ObservableObject {
         return item.cloudJobs[owner] != nil
     }
 
-    func cloudTranscribe(_ item: Item, confirmed: Quote? = nil) async {
-        guard let current = account, let file = audio(item), working[item.id] == nil, !syncBusy else { return }
+    func quote(for item: Item) -> CloudTranscriptions.Quote? {
+        guard let owner = account?.accountId, let quote = cloudRequests.quotes[item.id],
+              item.cloudJobs[owner] == quote.job else { return nil }
+        return quote
+    }
+
+    func postpone(_ quote: CloudTranscriptions.Quote) {
+        // Only dismiss the price. The persisted job allows a later status
+        // refresh without uploading the audio a second time.
+        cloudRequests.dismiss(quote)
+    }
+
+    func cloudTranscribe(_ selection: Item, confirmed: CloudTranscriptions.Quote? = nil) async {
+        guard let current = account, canStartCloud,
+              let item = visibleItems.first(where: { $0.id == selection.id }),
+              let file = audio(item), working[item.id] == nil,
+              cloudRequests.begin(item.id, job: item.cloudJobs[current.accountId], confirmed: confirmed) else { return }
         let speakers = distinguishSpeakers
-        syncBusy = true
-        defer { syncBusy = false; working[item.id] = nil }
+        cloudErrors[item.id] = nil
+        working[item.id] = confirmed == nil ? "Проверяем статус" : "Запускаем расшифровку"
+        defer {
+            working[item.id] = nil
+            cloudRequests.finish(item.id)
+        }
         do {
             let job: String
             if let prior = item.cloudJobs[current.accountId] {
                 job = prior
-                if let confirmed, confirmed.job == job {
+                if let confirmed {
                     try await cloud.start(job, account: current, dictionary: confirmed.dictionary)
                 }
             } else {
@@ -1229,10 +1251,13 @@ final class Library: ObservableObject {
                 case "done":
                     let result = try await cloud.document(job, account: current)
                     try update(item.id) { $0.apply(result, owner: current.accountId) }
-                    notice = "Облачная расшифровка готова."
+                    notice = "«\(item.title)» — облачная расшифровка готова."
                     return
                 case "priced":
-                    quote = Quote(id: item.id, job: job, title: item.title, price: status.priceKopecks ?? 0, dictionary: dictionary.value)
+                    guard let price = status.priceKopecks else {
+                        throw AppError.message("Не удалось получить стоимость. Обновите статус записи.")
+                    }
+                    cloudRequests.offer(.init(id: item.id, job: job, price: price, dictionary: dictionary.value))
                     return
                 case "failed", "cancelled":
                     try update(item.id) { $0.cloudJobs.removeValue(forKey: current.accountId) }
@@ -1242,12 +1267,14 @@ final class Library: ObservableObject {
                     try await Task.sleep(for: .seconds(4))
                 }
             }
-            notice = "Audio2TXT ещё обрабатывает запись. Статус можно обновить из библиотеки."
+            notice = "«\(item.title)» ещё обрабатывается. Обновите статус из библиотеки."
         } catch {
             if let error = error as? HTTPFailure, error.status == 404, item.cloudJobs[current.accountId] != nil {
                 report { try update(item.id) { $0.cloudJobs.removeValue(forKey: current.accountId) } }
             }
-            failure = error.localizedDescription
+            // The global failure handler brings the library to the front.
+            // A background response must not interrupt another confirmation.
+            cloudErrors[item.id] = error.localizedDescription
         }
     }
 

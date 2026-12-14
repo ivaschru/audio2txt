@@ -27,12 +27,8 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
-data class Ticket(val work: Work, val inference: Boolean, val quiet: Boolean,
-    val run: suspend (Progress) -> Unit, val id: String = UUID.randomUUID().toString())
-
-/** All UI state is confined to the main looper. One foreground job mutates
- * the library at a time, while the repository serializes its disk commits.
- * The application owns the player and jobs across Activity recreation. */
+/** Состояние интерфейса и очереди живёт дольше Activity.
+ * Библиотека сериализует изменения на диске для всех записей. */
 class AudioApp : Application() {
     val scope = CoroutineScope(SupervisorJob()+Dispatchers.Main.immediate)
     val library by lazy { Library(File(noBackupFilesDir,"recordings")) }
@@ -64,7 +60,7 @@ class AudioApp : Application() {
     private var inlineJob = false
     private var auto: Job? = null
     private var account: Account? = null
-    private var quote: Price? = null
+    internal val processing = ProcessingQueue()
     private var dictation: String? = null
     private var pendingDictation: String? = null
     private var alert: String? = null
@@ -74,9 +70,6 @@ class AudioApp : Application() {
     private var playerTick: Job? = null
     var capture: Take? = null
         private set
-    var ticket: Ticket? = null
-        private set
-    private var working: Work? = null
     var changed: (() -> Unit)? = null
     var metered: (() -> Unit)? = null
     var selected: String? = null
@@ -88,14 +81,13 @@ class AudioApp : Application() {
     fun message(text: String) { alert = text; update() }
     fun clearMessage() { alert = null; update() }
     fun clearDictation() { dictation = null; update() }
-    fun clearQuote() { quote = null; update() }
+    fun clearQuote(row: String, token: String) { processing.dismiss(row,token); update() }
     fun setTake(state: Take?) {
         val previous = capture
         capture = state
         if (previous?.id != state?.id || previous?.paused != state?.paused) update()
         else metered?.invoke()
     }
-    fun progress(state: Work?) { working = state; update() }
     fun open(id: String?) {
         selected = id
         // Плеер принадлежит открытой карточке. Освобождаем его и во время
@@ -157,10 +149,10 @@ class AudioApp : Application() {
     private fun maintenance() = scope.launch {
         if (!ready) return@launch
         try {
-            val busy = setOfNotNull(nowPlaying,working?.row)
+            val busy = processing.rows + setOfNotNull(nowPlaying)
             // While syncing a whole account, defer cleanup to its next
             // foreground visit so it cannot remove an audio file in use.
-            if (working?.row == null && ticket != null) return@launch
+            if (processing.libraryBusy) return@launch
             withContext(Dispatchers.IO) { library.maintenance(retention,busy) }
             update()
         } catch (e: Exception) { if (e !is CancellationException) message(e.localizedMessage ?: "Не удалось очистить старые записи.") }
@@ -172,15 +164,15 @@ class AudioApp : Application() {
         if (!ready || changed == null) return
         maintenance()
         pendingDictation?.let { id ->
-            if (ticket == null) {
+            if (!processing.busy) {
                 pendingDictation = null
                 transcribe(id,false,true)
             }
         }
         auto?.cancel()
         if (autoEnabled()) auto = scope.launch {
-            // Первый запрос сразу при возврате. work() принимает лишь одно
-            // задание, поэтому очередной тик не дублирует ручное обновление.
+            // Первый запрос сразу при возврате. Синхронизация занимает
+            // всю библиотеку, поэтому таймер не дублирует ручной обмен.
             while (true) {
                 synchronize(quiet=true)
                 delay(120000)
@@ -189,29 +181,28 @@ class AudioApp : Application() {
     }
 
     fun background() { auto?.cancel(); auto = null }
-    fun complete(finished: Ticket) {
-        if (ticket?.id != finished.id) return
-        ticket = null
-        progress(null)
+    internal fun complete(finished: Ticket) {
+        processing.finish(finished)
+        update()
     }
 
-    private fun work(state: Work, inference: Boolean = false, quiet: Boolean = false, run: suspend (Progress) -> Unit) {
-        if (ticket != null || inlineJob) {
+    private fun work(state: Work, inference: Boolean = false, quiet: Boolean = false,
+                     cloudAccount: String? = null, run: suspend (Progress) -> Unit) {
+        val next = Ticket(state,inference,quiet,cloudAccount,run)
+        if (inlineJob || !processing.start(next)) {
             if (!quiet) message("Дождитесь окончания текущей операции.")
             return
         }
-        val next = Ticket(state,inference,quiet,run)
-        ticket = next
-        progress(state)
         try {
             ContextCompat.startForegroundService(this,Intent(this,ProcessingService::class.java).putExtra("row",next.id))
+            update()
         } catch (e: RuntimeException) {
             complete(next)
             if (!quiet) message("Откройте Audio2TXT и повторите операцию.")
         }
     }
-    fun cancelWork() {
-        val id = ticket?.id ?: return
+    fun cancelWork(id: String) {
+        if (processing[id] == null) return
         startService(Intent(this,ProcessingService::class.java).setAction("cancel").putExtra("row",id))
     }
 
@@ -221,7 +212,7 @@ class AudioApp : Application() {
     }
     private fun active(id: String) = row(id).also { check(it.deleted == null) { "Запись в корзине." } }
     private fun requireIdle(id: String) {
-        check(working?.row != id && !(working?.row == null && ticket != null)) { "Дождитесь окончания обработки записи." }
+        check(id !in processing.rows && !processing.libraryBusy) { "Дождитесь окончания обработки записи." }
     }
 
     private fun change(block: suspend () -> Unit) = scope.launch {
@@ -282,15 +273,15 @@ class AudioApp : Application() {
         // Android may disallow a second foreground service when the
         // recording was stopped from the lock screen. Defer that case to
         // the next visible visit. The WAV itself was already committed.
-        if (changed != null && ticket == null) transcribe(id,false,true)
+        if (changed != null && !processing.busy) transcribe(id,false,true)
         else pendingDictation = id
     }
 
     suspend fun importFiles(sources: List<Uri>) {
         if (sources.isEmpty()) return
-        if (inlineJob || ticket != null) { message("Дождитесь окончания текущей операции и повторите импорт."); return }
+        if (inlineJob || processing.exclusive != null) { message("Дождитесь окончания текущей операции и повторите импорт."); return }
         inlineJob = true
-        progress(Work("Импорт файлов"))
+        update()
         val owner = account?.id
         var imported = 0
         var issue: String? = null
@@ -309,7 +300,7 @@ class AudioApp : Application() {
             }
         } finally {
             inlineJob = false
-            progress(null)
+            update()
             if (issue != null) message(if (imported == 0) issue else "Добавлено файлов: $imported. $issue")
         }
     }
@@ -473,7 +464,7 @@ class AudioApp : Application() {
                     if (account?.id != user.id) {
                         stopPlayer()
                         selected = null
-                        quote = null
+                        processing.clearPrices()
                         dictation = null
                         pendingDictation = null
                     }
@@ -495,13 +486,14 @@ class AudioApp : Application() {
                 account = null
                 dictation = null
                 pendingDictation = null
-                quote = null
+                processing.clearPrices()
                 selected = null
                 background()
                 update()
             }
         }
     }
+    internal fun isCurrentAccount(id: String) = account?.id == id
     private fun user() = account ?: throw IOException("Войдите в Audio2TXT для работы с кабинетом.")
     fun editor(id: String): String {
         val remote = active(id).cloud(user().id) ?: throw IOException("Запись не сохранена в кабинете.")
@@ -550,16 +542,19 @@ class AudioApp : Application() {
             if (both) { if (nowPlaying == id) stopPlayer(); open(null) }
         }
     }
-    fun cloud(id: String, speakers: Boolean, approve: Boolean = false) {
+    fun cloud(id: String, speakers: Boolean, token: String? = null) {
         val user = user()
         val row = active(id)
-        val permission = if (approve) quote?.takeIf { it.row == id && it.account == user.id }
+        val offer = processing.price(row,user.id)
+        val permission = if (token != null) offer?.takeIf { it.token == token }?.price
             ?: throw IOException("Сначала проверьте стоимость.") else null
-        quote = null
-        work(Work("Проверка задания",id)) { report ->
+        work(Work("Проверка задания",id),cloudAccount=user.id) { report ->
+            // Очищаем только принятое в работу предложение. Если служба
+            // не запустилась, пользователь всё ещё может подтвердить цену.
+            if (offer != null) processing.dismiss(id,offer.token)
             val terms = dictionaries.current(user.id)
-            quote = withContext(Dispatchers.IO) { sync.transcribe(user,row,speakers,permission,terms,report) }
-            update()
+            val price = withContext(Dispatchers.IO) { sync.transcribe(user,row,speakers,permission,terms,report) }
+            if (price != null && account?.id == user.id) processing.offer(price)
         }
     }
 
@@ -615,19 +610,28 @@ class AudioApp : Application() {
     fun snapshot(): JSONObject {
         val me = account
         val rows = library.items.filter { it.visible(me?.id) }
-        val w = working
+        val ticket = processing.exclusive
+        val current = rows.firstOrNull { it.id==selected && it.deleted==null }
+        val cloudJobs = processing.cloudProgress(me?.id)
+        val price = current?.takeIf { it.id !in cloudJobs && ticket == null && !inlineJob }
+            ?.let { processing.price(it,me?.id) }
         val metrics = meters()
         val dictionary = dictionary()
         val options = profile()
-        return obj("ready" to ready,"rows" to JSONArray(rows.map { it.view(me?.id,false) }),
-            "selected" to rows.firstOrNull { it.id==selected && it.deleted==null }?.view(me?.id,true),
+        return obj("ready" to ready,"rows" to JSONArray(rows.map { row ->
+            row.view(me?.id,false).apply {
+                if (processing.price(row,me?.id) != null) put("awaitingPrice",true)
+            }
+        }),
+            "selected" to current?.view(me?.id,true),
             "take" to metrics.opt("take"),
-            "work" to w?.let { obj("label" to it.label,"percent" to it.percent,"row" to it.row,"cancel" to (ticket!=null)) },
+            "work" to if (inlineJob) Work("Импорт файлов").json() else ticket?.work?.json(ticket.id),
+            "cloudJobs" to JSONObject(cloudJobs),
             "player" to metrics.opt("player"),
             "alert" to alert, "dictation" to dictation,
             "builtinsEnabled" to dictionary.builtinsEnabled,
             "dictationHints" to dictionary.hints, "dictationSpelling" to dictionary.spelling,
-            "quote" to quote?.let { obj("row" to it.row,"kopecks" to it.kopecks) },
+            "quote" to price?.json(),
             "account" to me?.email,"auto" to autoEnabled(),"retention" to retention,
             "giga" to models.ready(false),"models" to models.ready(true),
             "theme" to options.theme,"dark" to isDark,"textSize" to options.textSize,"diarize" to options.diarize,

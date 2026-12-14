@@ -2,8 +2,15 @@ import AppKit
 
 @MainActor
 enum ApplicationMenu {
+    // The main window has a Dock tile for its whole open lifetime, even
+    // when it is hidden. Recording panels stay in the original agent mode.
+    static func setLibraryOpen(_ open: Bool) {
+        let policy: NSApplication.ActivationPolicy = open ? .regular : .accessory
+        if NSApp.activationPolicy() != policy { NSApp.setActivationPolicy(policy) }
+    }
+
     static func make(settingsTarget: AnyObject, settingsAction: Selector) -> NSMenu {
-        // A menu-bar-only app has no storyboard menu. Install the standard
+        // An app launched from the menu bar has no storyboard menu. Install the standard
         // AppKit key equivalents for when one of its windows has focus.
         // Perform Close targets the focused window through the responder
         // chain. Terminate goes through the delegate's recording guard.

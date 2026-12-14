@@ -24,8 +24,8 @@ internal sealed partial class Library
         var entry = value.Entry;
         item.ApplyRecordedAt(entry);
         item.AcceptMetadata(entry);
-        if (item.JobId == entry.Id) { item.Transcribed = DateTimeOffset.Now; item.JobId = null; }
         item.Cabinet = value.Document;
+        if (item.JobId == entry.Id) { item.Transcribed = DateTimeOffset.Now; item.JobId = null; }
     }
 
     public void Accept(Recording item, CloudDocument document)

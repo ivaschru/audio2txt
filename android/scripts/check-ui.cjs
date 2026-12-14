@@ -341,11 +341,43 @@ async function main() {
         await page.getByLabel("Название записи").fill("Новое название");
         await button("Сохранить").click();
         await last("rename");
-        await render({...empty,rows:[row],selected:full,dictationSpelling:"фипо = Fippo",quote:{row:"1",kopecks:173}});
+        // Пока первая запись загружается, запускаем вторую. Статус
+        // и отмена относятся только к открытой карточке.
+        const first = {...untranscribed,job:true};
+        const second = {...untranscribed,id:"2",title:"Вторая"};
+        const busy = {row:"1",ticket:"first",cancel:true,label:"Загрузка аудио",percent:37};
+        const parallel = {...signed,rows:[first,second],cloudJobs:{"1":busy}};
+        await render({...parallel,selected:second});
+        assert.equal(await page.getByText(/Загрузка аудио/).count(),0);
+        await button("В облаке").click();
+        assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"cloud",id:"2",speakers:true});
+        const other = {row:"2",ticket:"second",cancel:true,label:"Проверка задания",percent:-1};
+        const both = {...parallel,cloudJobs:{"1":busy,"2":other}};
+        await render({...both,selected:first});
+        assert(await button("Проверить задание").isDisabled());
+        assert.equal(await page.getByText(/Загрузка аудио · 37%/).count(),1);
+        await render({...both,selected:second});
+        assert(await button("В облаке").isDisabled());
+        assert.equal(await page.getByText("Проверка задания").count(),1);
+        await button("Остановить").click();
+        assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"cancelWork",ticket:"second"});
+        await render({...parallel,rows:[first,{...second,awaitingPrice:true}]});
+        await search.fill("");
+        assert.equal(await page.getByText(/Загрузка аудио · 37%/).count(),1);
+        assert.equal(await page.getByText(/Подтвердите стоимость/).count(),1);
+        assert.equal(await page.getByRole("dialog").count(),0);
+        const price = {...parallel,selected:second,quote:{row:"2",token:"offer2",kopecks:237}};
+        await render(price);
+        assert.equal(await page.getByText(/2,37/).count(),1);
+        // Новый прогресс первой записи оставляет подтверждение второй на месте.
+        await render({...price,cloudJobs:{"1":{...busy,percent:58}}});
+        await button("Отмена").click();
+        assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"clearPrice",id:"2",token:"offer2"});
+        await render({...signed,rows:[row],selected:full,dictationSpelling:"фипо = Fippo",quote:{row:"1",token:"offer1",kopecks:173}});
         assert.equal(await page.getByRole("dialog").getByText(/словар/i).count(),0);
         assert.equal(await page.getByText(/1,73/).count(),1);
         await page.getByRole("dialog").getByRole("button",{name:"Расшифровать",exact:true}).click();
-        await last("pay");
+        assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"pay",id:"1",token:"offer1",speakers:true});
         assert.deepEqual(errors,[]);
         console.log("Library, import, recorder controls, theme, search, transcript and audio export, rename and price UI passed");
     } finally { if(browser) await browser.close(); server.close(); }

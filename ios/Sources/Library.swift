@@ -146,7 +146,9 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
     private(set) var modelActivity: String?
     private(set) var modelsReady = false
     private(set) var speakerModelReady = false
-    var confirmation: Quote?
+    // Активный запрос отмечен в running. Когда он завершился, его цена
+    // или сообщение остаются в карточке, даже если открыта другая запись.
+    private(set) var cloudStatus: [UUID: CloudStatus] = [:]
     var error: String?
     var notice: String?
     var dictation: String?
@@ -179,12 +181,30 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         var level = 0.0
         var paused = false
     }
-    struct Quote: Identifiable {
+    struct Quote: Equatable {
         let id: UUID
         let accountID: String
         let job: String
         let price: Int
         let dictionary: TranscriptionDictionary
+    }
+
+    enum CloudStatus {
+        case priced(Quote)
+        case message(String)
+
+        var summary: String {
+            switch self {
+            case .priced: "Ожидает подтверждения"
+            case .message(let text): text
+            }
+        }
+    }
+
+    func dismissQuote(_ quote: Quote) {
+        // Отмена закрывает только эту цену. Сохранённый jobs[accountID]
+        // позволит снова запросить её без повторной передачи звука.
+        if case .priced(quote) = cloudStatus[quote.id] { cloudStatus[quote.id] = nil }
     }
 
     override init() {
@@ -386,6 +406,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
             let folder = audioFolder(item.id)
             if manager.fileExists(atPath: folder.path) { try manager.removeItem(at: folder) }
             try save { $0.removeAll { $0.id == item.id } }
+            cloudStatus[item.id] = nil
         }
     }
 
@@ -930,7 +951,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
                 account = result
                 cloud.selectDictionary(dictionary, account: result, legacy: .empty)
                 selectPreferences(account?.accountId)
-                confirmation = nil
+                cloudStatus.removeAll()
                 restartAutomaticSync()
             }
         } catch { self.error = error.localizedDescription }
@@ -946,7 +967,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         if account?.accountId == id {
             account = nil
             selectPreferences(nil)
-            confirmation = nil
+            cloudStatus.removeAll()
             restartAutomaticSync()
             try cloud.forget()
         }
@@ -980,7 +1001,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         account = nil
         selectPreferences(nil)
         dictionary.select(nil)
-        confirmation = nil
+        cloudStatus.removeAll()
         restartAutomaticSync()
         try? await cloud.revoke(previous)
     }
@@ -1102,7 +1123,10 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         }
     }
 
-    private static func apply(_ result: CloudDocument, to row: inout Recording, owner: String) {
+    // У записи может оставаться предыдущий документ, пока пользователь
+    // решает, запускать ли новое задание. Обновляем только копию документа.
+    // Ссылка jobs[owner] живёт до завершения самого задания.
+    static func apply(_ result: CloudDocument, to row: inout Recording, owner: String) {
         row.applyDate(result.entry)
         row.reconcileMetadata(result.entry, owner: owner)
         row.cabinet[owner] = .init(id: result.entry.id, version: result.entry.version,
@@ -1165,11 +1189,20 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
 
     // Only the explicit upload button supplies uploadWithSpeakers. Checking a
     // job or confirming a quote cannot silently upload a second file if the
-    // stored job vanishes, or if the account changed while the alert was open.
+    // stored job vanishes, or if the account changed while the price was shown.
     func cloudTranscribe(_ item: Recording, for accountID: String,
                          uploadWithSpeakers: Bool? = nil, confirmed: Quote? = nil) async {
         guard let account, account.accountId == accountID, running[item.id] == nil,
               let item = self.item(item.id), item.deletedAt == nil else { return }
+        // При двух быстрых нажатиях второе не должно запустить уже
+        // обработанную запись, даже если первый запрос успел завершиться.
+        // Проверяем именно ту цену, которую видел пользователь, и снимаем
+        // её до первого await. Повторный запуск потребует новой цены.
+        if let confirmed {
+            guard confirmed.accountID == accountID, case .priced(confirmed) = cloudStatus[item.id],
+                  item.jobs[accountID] == confirmed.job else { return }
+        }
+        cloudStatus[item.id] = nil
         running[item.id] = "Проверка задания"
         defer { running[item.id] = nil }
         do {
@@ -1188,23 +1221,31 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
                 guard self.account?.accessToken == account.accessToken else { return }
                 try change(item.id) { $0.jobs[account.accountId] = id }
             }
-            if let confirmed, confirmed.accountID == account.accountId, confirmed.job == id {
+            if let confirmed {
                 try await cloud.start(id, account: account, dictionary: confirmed.dictionary)
             }
             // Save the job before the first status request. A reconnect
             // continues polling the same job and preserves its quote.
             for _ in 0..<90 {
-                guard self.account?.accountId == account.accountId else { return }
+                guard self.account?.accessToken == account.accessToken else { return }
                 let job = try await cloud.job(id, account: account)
-                guard self.account?.accountId == accountID else { return }
+                guard self.account?.accessToken == account.accessToken,
+                      self.item(item.id)?.jobs[accountID] == id else { return }
                 switch job.state {
                 case "done":
                     let result = try await cloud.document(id, account: account)
+                    guard self.account?.accessToken == account.accessToken else { return }
                     try accept(result, account: account, match: item.id)
                     try change(item.id) { $0.jobs.removeValue(forKey: account.accountId) }
                     return
                 case "priced":
-                    confirmation = Quote(id: item.id, accountID: account.accountId, job: id, price: job.priceKopecks ?? 0, dictionary: dictionary.value)
+                    // A missing price is not a free job. Keep its ID so the
+                    // user can refresh this recording without another upload.
+                    guard let price = job.priceKopecks else {
+                        throw AppError.message("Не удалось получить стоимость. Обновите статус записи.")
+                    }
+                    cloudStatus[item.id] = .priced(Quote(id: item.id, accountID: accountID, job: id,
+                                                         price: price, dictionary: dictionary.value))
                     return
                 case "failed", "cancelled":
                     try change(item.id) { $0.jobs.removeValue(forKey: account.accountId) }
@@ -1214,15 +1255,18 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
                     try await Task.sleep(for: .seconds(4))
                 }
             }
-            notice = "Сервер ещё обрабатывает запись. Статус можно проверить в карточке."
+            if self.account?.accessToken == account.accessToken {
+                cloudStatus[item.id] = .message("Обработка продолжается. Проверьте статус задания.")
+            }
         } catch {
+            guard self.account?.accessToken == account.accessToken else { return }
             if let failure = error as? HTTPFailure, failure.status == 404,
                confirmed == nil, item.jobs[account.accountId] != nil {
                 // A stale local job is cleared after the server disowns it.
                 // A confirmation failure never causes a second upload.
                 report { try change(item.id) { $0.jobs.removeValue(forKey: account.accountId) } }
             }
-            self.error = error.localizedDescription
+            cloudStatus[item.id] = .message(error.localizedDescription)
         }
     }
 }
