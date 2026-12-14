@@ -20,7 +20,7 @@ internal class NativeDictation(private val context: Context, private val models:
     private var closed = false
 
     @Synchronized fun recognize(encoded: String): JSONObject {
-        check(!closed) { "Диктовка уже завершена." }
+        check(!closed) { "Распознавание уже завершено." }
         val model = recognizer ?: openModel().also { recognizer = it }
         // The worker sends its little-endian Float32 view, including only
         // samples belonging to this recognition window.

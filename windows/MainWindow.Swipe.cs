@@ -116,7 +116,7 @@ public partial class MainWindow
     private void SwipeTrashClick(object sender, RoutedEventArgs e)
     {
         // Свайп не меняет выбранную запись. Удаляем именно ту, на которой
-        // нажали корзину. Облачные действия доступны отдельно через меню.
+        // нажали корзину. Общая и локальная корзины используют один обработчик.
         if (sender != trashButton || trashButton.DataContext is not Recording item) return;
         CloseSwipe();
         if (busy.Contains(item.Id)) { Status("Дождитесь завершения операции с записью."); return; }

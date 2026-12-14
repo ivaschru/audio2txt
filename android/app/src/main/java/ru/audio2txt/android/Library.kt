@@ -66,11 +66,34 @@ data class Transcript(val speakers: Map<String, String>, val cues: List<Cue>) {
     }
 }
 
-data class CabinetCopy(val id: String, val version: Long, val audio: Boolean, val text: Transcript) {
-    fun json() = obj("id" to id, "version" to version, "audio" to audio, "text" to text.json())
+// Версия записи меняется и при переименовании. Только documentVersion
+// определяет, редактировали ли разбивку текста. Старый сервер отдаёт version.
+data class CabinetCopy(val id: String, val version: Long, val audio: Boolean, val text: Transcript,
+    val documentVersion: Long = version, val title: String? = null, val trashedAt: Long? = null,
+    val pending: Set<String> = emptySet(), val conflicts: Set<String> = emptySet(),
+    val preferCloud: Boolean = false) {
+    fun json() = obj("id" to id, "version" to version, "audio" to audio, "text" to text.json(),
+        "documentVersion" to documentVersion, "title" to title, "trashedAt" to trashedAt,
+        "pending" to JSONArray(pending), "conflicts" to JSONArray(conflicts), "preferCloud" to preferCloud)
     companion object {
-        fun read(value: JSONObject) = CabinetCopy(value.getString("id"), value.getLong("version"),
-            value.getBoolean("audio"), Transcript.read(value.getJSONObject("text")))
+        fun read(value: JSONObject): CabinetCopy {
+            fun names(key: String) = value.optJSONArray(key)?.let { list -> list.list { list.getString(it) }.toSet() }.orEmpty()
+            return CabinetCopy(value.getString("id"), value.getLong("version"), value.getBoolean("audio"),
+                Transcript.read(value.getJSONObject("text")), value.optLong("documentVersion", value.getLong("version")),
+                value.stringOrNull("title"), value.longOrNull("trashedAt"), names("pending"), names("conflicts"),
+                value.optBoolean("preferCloud"))
+        }
+    }
+}
+
+/** До получения серверного id восстановить исходное состояние по
+ * CabinetCopy нельзя. Храним снимок вместе с записью до ответа PUT или
+ * обнаружения того же localId в выдаче после обрыва связи. */
+data class InitialSync(val title: String, val text: Transcript, val deleted: Long?, val duration: Long) {
+    fun json() = obj("title" to title,"text" to text.json(),"deleted" to deleted,"duration" to duration)
+    companion object {
+        fun read(data: JSONObject) = InitialSync(data.getString("title"),
+            Transcript.read(data.getJSONObject("text")),data.longOrNull("deleted"),data.getLong("duration"))
     }
 }
 
@@ -83,9 +106,8 @@ data class Recording(
     val local: Transcript? = null,
     val saved: Long? = null,
     val deleted: Long? = null,
-    // A row discovered in a remote library belongs to just that account.
-    // User-made files remain visible after logout, but their cloud copies
-    // and pending server jobs are selected strictly by the signed-in user.
+    // owner определяет, пришла ли запись из кабинета. Для оригинала
+    // дата создания остаётся достоверной и после привязки к профилю.
     val owner: String? = null,
     val cabinet: Map<String,CabinetCopy> = emptyMap(),
     val jobs: Map<String,String> = emptyMap(),
@@ -96,10 +118,69 @@ data class Recording(
     val cloudRecordedAt: Double? = null,
     // При удалении из кабинета его единственный текст может перейти в local.
     // Тогда у нас уже не будет версии документа, сохраняем признак отдельно.
-    val localEdited: Boolean = false
+    val localEdited: Boolean = false,
+    // До первого PUT у записи нет CabinetCopy. Отмечаем только новый перенос
+    // пользователем, чтобы не выгрузить старую локальную корзину при обновлении.
+    val trashAccount: String? = null,
+    val localOwner: String? = null,
+    val initial: InitialSync? = null
 ) {
+    // Гостевой оригинал закрепляем за профилем до отправки, включая
+    // случай, когда соединение оборвалось до первого ответа.
+    fun startSync(account: String): Recording {
+        check(visible(account)) { "Запись принадлежит другому аккаунту." }
+        if (initial != null) return this
+        return copy(localOwner=account,initial=InitialSync(title,checkNotNull(local),
+            deleted.takeIf { trashAccount == account },duration))
+    }
+
+    fun mark(account: String?, field: String): Recording {
+        val copy = cloud(account)
+        if (account == null || copy == null)
+            return if (field == "trashedAt") copy(trashAccount = account.takeIf {
+                deleted != null && local != null && it !in suppressed
+            }) else this
+        val updated = copy.copy(pending = copy.pending + field, conflicts = copy.conflicts - field,
+            preferCloud = copy.preferCloud && field != "document")
+        return copy(cabinet = cabinet + (account to updated))
+    }
+
+    // Конфликт не означает разрешение перезаписать чужую версию. Обе
+    // копии уже сохранены на телефоне. Повторный запуск синхронизации
+    // отправит только явно выбранные пользователем местные изменения.
+    fun resolve(account: String, keepLocal: Boolean): Recording {
+        val remote = cloud(account) ?: return this
+        val fields = remote.conflicts
+        val selected = remote.copy(conflicts = emptySet(),
+            pending = if (keepLocal) remote.pending + fields else remote.pending,
+            preferCloud = if ("document" in fields) !keepLocal else remote.preferCloud)
+        return copy(cabinet = cabinet + (account to selected),
+            title = if (!keepLocal && "title" in fields) remote.title ?: title else title,
+            deleted = if (!keepLocal && "trashedAt" in fields) remote.trashedAt else deleted)
+    }
+
+
+    // Локальную копию в общей корзине нельзя очищать раньше публикации
+    // переноса. Иначе после перезапуска отправлять будет уже нечего.
+    val hasPendingTrash get() = trashAccount != null || initial != null || cabinet.values.any {
+        it.pending.isNotEmpty() || it.conflicts.isNotEmpty()
+    }
+    // Перед очисткой общей корзины ждём подтверждения окончательного
+    // удаления. За неделю без сети запись могли восстановить в кабинете.
+    val sharedTrash get() = hasPendingTrash || cabinet.any { (account,remote) ->
+        account !in suppressed && remote.trashedAt != null
+    }
+
     val recordedAt: Double? get() = if (owner == null) created / 1000.0 else cloudRecordedAt
-    fun visible(account: String?) = owner == null || owner == account
+    fun visible(account: String?): Boolean {
+        (owner ?: localOwner ?: trashAccount)?.let { return account == it }
+        // Миграция библиотек без localOwner. Старая версия разрешала
+        // несколько подключений. Не назначаем произвольный профиль и
+        // не отдаём записи новому аккаунту при смене пользователя.
+        if (cabinet.isNotEmpty() || jobs.isNotEmpty())
+            return account != null && (account in cabinet || account in jobs)
+        return suppressed.isEmpty() || account in suppressed
+    }
     // После удаления в кабинете оставляем последнюю локальную копию в
     // пределах того же аккаунта. Она доступна для чтения и экспорта, но
     // у неё уже нет ссылки на сервер, аудио или автоматической отправки.
@@ -114,7 +195,7 @@ data class Recording(
         val selected = text(account, preferCloud) ?: return null
         // Ненулевая версия кабинета означает правку в редакторе. Уважать
         // её надо только на вкладке этого документа, независимо от локального.
-        val edited = if (remote != null && (preferCloud || local == null)) remote.version > 0 else localEdited
+        val edited = if (remote != null && (preferCloud || local == null)) remote.documentVersion > 0 else localEdited
         return if (edited) selected else selected.paragraphs()
     }
 
@@ -124,9 +205,15 @@ data class Recording(
         val remote = cloud(account)
         val result = obj("id" to id, "title" to title, "created" to created, "duration" to duration,
             "audio" to (file != null), "text" to (text(account) != null), "deleted" to deleted,
+            "sharedTrash" to sharedTrash,
             "cloud" to (remote != null), "hasLocal" to (local != null),
             "cloudAudio" to (remote?.audio == true), "job" to (account != null && account in jobs))
+        if (remote != null && remote.conflicts.isNotEmpty()) {
+            result.put("conflicts", JSONArray(remote.conflicts))
+            result.put("remoteTitle", remote.title)
+        }
         if (detail) {
+            result.put("preferCloud", remote?.preferCloud == true)
             val primary = readingText(account)
             result.put("document", primary?.json())
             if (cabinet[account] != null && local != null) {
@@ -141,7 +228,8 @@ data class Recording(
         "file" to file, "local" to local?.json(), "saved" to saved, "deleted" to deleted,
         "owner" to owner, "cabinet" to JSONObject(cabinet.mapValues { it.value.json() }),
         "jobs" to JSONObject(jobs), "suppressed" to JSONArray(suppressed), "cloudRecordedAt" to cloudRecordedAt,
-        "localEdited" to localEdited)
+        "localEdited" to localEdited, "trashAccount" to trashAccount,
+        "localOwner" to localOwner, "initial" to initial?.json())
 
     companion object {
         fun read(o: JSONObject): Recording {
@@ -152,7 +240,8 @@ data class Recording(
                 o.optJSONObject("cabinet")?.mapValues { v,k -> CabinetCopy.read(v.getJSONObject(k)) }.orEmpty(),
                 o.optJSONObject("jobs")?.mapValues { v,k -> v.getString(k) }.orEmpty(),
                 skipped.list { skipped.getString(it) }.toSet(),
-                if (o.isNull("cloudRecordedAt")) null else o.getDouble("cloudRecordedAt"), o.optBoolean("localEdited"))
+                if (o.isNull("cloudRecordedAt")) null else o.getDouble("cloudRecordedAt"), o.optBoolean("localEdited"), o.stringOrNull("trashAccount"),
+                o.stringOrNull("localOwner"),o.optJSONObject("initial")?.let(InitialSync::read))
         }
     }
 }
@@ -291,7 +380,7 @@ class Library(private val root: File) {
         val keep = items.mapNotNull { row ->
             when {
                 row.id in busy -> row
-                row.deleted != null -> if (now - row.deleted >= 7 * DAY) {
+                row.deleted != null -> if (!row.sharedTrash && now - row.deleted >= 7 * DAY) {
                     retiring += row.id
                     null
                 } else row

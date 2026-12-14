@@ -1,0 +1,109 @@
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace Audio2TXT;
+
+// Сохраняем те же ключи настроек, которые уже читает диктовка. Каждый запуск
+// видит неизменный снимок, даже если пользователь редактирует словарь, пока
+// загружается модель или обрабатываются следующие фрагменты длинной записи.
+internal sealed class TranscriptionDictionary(Settings settings)
+{
+    private readonly string hints = settings.ActiveDictionary.Hints.ReplaceLineEndings("\n");
+    private readonly string spelling = settings.ActiveDictionary.Spelling.ReplaceLineEndings("\n");
+
+    // На сервер уходят исходные строки только при подтверждении цены. Без
+    // словаря SendAsync оставляет POST без тела, как у прежних клиентов.
+    internal bool IsEmpty => string.IsNullOrWhiteSpace(hints) && string.IsNullOrWhiteSpace(spelling);
+    internal object? StartPayload() => IsEmpty ? null : new { dictionary = new { hints, spelling } };
+
+    private static string Words(string phrase) =>
+        string.Join(" ", phrase.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+
+    // В формате Sherpa двоеточие задаёт вес. Как и в воркере диктовки,
+    // оставляем только текст и задаём единый вес в настройках модели.
+    internal string Hotwords => string.Join("\n", hints.ToLowerInvariant()
+        .Replace(':', ' ').Replace('\0', ' ').Split('\n').Select(Words)
+        .Where(x => x.Length != 0).Distinct(StringComparer.Ordinal));
+
+    internal Transcript Apply(Transcript document, bool speakers)
+    {
+        var pairs = new List<(string Source, string Target)>();
+        foreach (var line in spelling.Split('\n'))
+        {
+            var separator = line.IndexOfAny(['=', '→']);
+            if (separator < 0) continue;
+            var source = Words(line[..separator]);
+            var target = line[(separator + 1)..].Trim();
+            if (source.Length > 0 && target.Length > 0) pairs.Add((source, target));
+        }
+        if (pairs.Count == 0) return document;
+
+        // Первым подходит самое длинное совпадение, при равенстве сохраняем
+        // порядок из настроек. Сопоставляем лишь исходный текст за один проход.
+        var rules = pairs.OrderByDescending(pair => pair.Source.Length).ToArray();
+        var alternatives = rules.Select(pair =>
+            "(" + string.Join(@"\s+", pair.Source.Split(' ').Select(Regex.Escape)) + ")");
+        const string word = @"[\p{L}\p{M}\p{N}_]";
+        var pattern = new Regex($"(?<!{word})(?:{string.Join("|", alternatives)})(?!{word})",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        var cues = document.Cues;
+        var result = new List<Cue>(cues.Count);
+        for (int first = 0, next; first < cues.Count; first = next)
+        {
+            // При разделении голосов две неизвестные метки не подтверждают,
+            // что говорит один человек. Без разделения границы технические.
+            var speaker = cues[first].Speaker;
+            next = first + 1;
+            while (next < cues.Count && speaker == cues[next].Speaker &&
+                (!speakers || !string.IsNullOrWhiteSpace(speaker))) next++;
+
+            var run = cues.GetRange(first, next - first);
+            var text = string.Join(" ", run.Select(cue => cue.Text));
+            var match = pattern.Match(text);
+            if (!match.Success)
+            {
+                result.AddRange(run);
+                continue;
+            }
+            var output = new StringBuilder();
+            int offset = 0, boundary = 0;
+            for (int i = first; i < next; i++)
+            {
+                var cue = cues[i];
+                boundary += cue.Text.Length;
+                // Если замена захватывает следующий фрагмент, у результата
+                // будет интервал обеих реплик. Все остальные границы остаются
+                // на своих местах независимо от новой длины написания.
+                while (match.Success && match.Index < boundary)
+                {
+                    int group = 1;
+                    while (!match.Groups[group].Success) group++;
+                    var target = rules[group - 1].Target;
+                    if (match.ValueSpan.SequenceEqual(target))
+                    {
+                        // Фраза уже написана верно. Даже если правило нашло
+                        // её на стыке, склеивать соседние реплики не нужно.
+                        match = match.NextMatch();
+                        continue;
+                    }
+                    output.Append(text, offset, match.Index - offset);
+                    output.Append(target);
+                    offset = match.Index + match.Length;
+                    match = match.NextMatch();
+                    while (offset > boundary)
+                    {
+                        var following = cues[++i];
+                        boundary += 1 + following.Text.Length;
+                        cue = cue with { End = Math.Max(cue.End, following.End) };
+                    }
+                }
+                output.Append(text, offset, boundary - offset);
+                result.Add(cue with { Text = output.ToString() });
+                output.Clear();
+                offset = ++boundary; // Пропускаем пробел, добавленный string.Join.
+            }
+        }
+        return document with { Cues = result };
+    }
+}

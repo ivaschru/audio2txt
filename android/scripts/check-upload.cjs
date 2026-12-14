@@ -19,17 +19,55 @@ function video(tones) {
         "-movflags","frag_keyframe+empty_moov","-f","mp4","pipe:1"]);
 }
 
+// Переиспользуем тот же ролик и настоящий worker распознавания. Вместо
+// весов моделей подставляем ответы Kotlin и запрос на повторный проход
+// от Nemotron. Это проверяет и перенос MessagePort при разборе наложений.
+async function checkDictionaryBridge(page) {
+    await page.route("**/diarizer/worker-pcm-v3.js", route=>route.fulfill({
+        contentType:"text/javascript",
+        body:`self.onmessage = ({data})=>{
+            if (data.turnsOnly) return postMessage({type:"result",turns:[]});
+            data.asrPort.onmessage = ({data:reply})=>{
+                if (reply.error) return postMessage({type:"error",message:reply.error});
+                postMessage({type:"result",document:{cues:[...data.words,...reply.words]}});
+            };
+            const sample = new Float32Array(4000).fill(0.1);
+            data.asrPort.postMessage(sample,[sample.buffer]);
+        };`
+    }));
+    const result = await page.evaluate(async ()=>{
+        let calls = 0;
+        AndroidEngine.recognizeSpeech = ()=>{
+            calls++;
+            return JSON.stringify({result:{text:"Проверка словаря",tokens:["Проверка"," словаря"],timestamps:[0,.12]}});
+        };
+        // Обычная запись не должна запрашивать Silero. Для этой проверки
+        // тестовый сервер вообще не раздаёт модель и код диктовки.
+        await runAudio2TXT(false,false,true);
+        const plain = messages.at(-1);
+        await runAudio2TXT(true,false,true);
+        return {plain,split:messages.at(-1),calls};
+    });
+    assert.equal(result.plain.type,"result",result.plain.message);
+    assert.equal(result.plain.document.cues[0].text,"Проверка словаря");
+    assert.equal(result.split.type,"result",result.split.message);
+    assert.deepEqual(result.split.document.cues.map(word=>word.text),["Проверка","словаря","Проверка","словаря"]);
+    assert.equal(result.calls,3);
+}
+
 async function main() {
     let source = video([440,1320]);
     const server = http.createServer((request,response)=>{
         const types={"index.html":"text/html","host.js":"text/javascript","prepare.js":"text/javascript",
+            "worker-pcm-v3.js":"text/javascript","model-cache-v2.js":"text/javascript","pcm.js":"text/javascript",
             "decoder/portable-normalize.mjs":"text/javascript","decoder/ffmpeg-core.js":"text/javascript",
             "decoder/ffmpeg-core.wasm":"application/wasm"};
         const key = request.url.slice(prefix.length);
         if (key === "recording") return response.end(source);
         if (!Object.hasOwn(types,key)) return response.writeHead(404).end();
         response.writeHead(200,{"Content-Type":types[key]});
-        fs.createReadStream(path.join(key.startsWith("decoder/")?decoder:engine,key)).pipe(response);
+        const folder = fs.existsSync(path.join(engine,key)) ? engine : decoder;
+        fs.createReadStream(path.join(folder,key)).pipe(response);
     });
     let browser;
     await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
@@ -55,11 +93,12 @@ async function main() {
         for (let i=32000;i<64000;i+=2)
             if (pcm.readInt16LE(i-2)<=0 && pcm.readInt16LE(i)>0) positive++;
         assert(Math.abs(positive-440)<3,"Не выбрана первая дорожка: "+positive);
+        await checkDictionaryBridge(page);
         source = video([]);
         const silent = await run();
         assert.equal(silent.at(-1).type,"error");
         assert(!silent.some(m=>m.type==="pcm"));
-        console.log("Проверены первая аудиодорожка ("+positive+" Гц) и видео без звука");
+        console.log("Проверены первая аудиодорожка ("+positive+" Гц), передача подсказок и видео без звука");
     } finally {
         await browser?.close();
         server.close();

@@ -41,6 +41,22 @@ struct DictationSettings: Codable, Equatable {
     // Optional fields keep saved shortcuts readable when upgrading.
     var dictionaryHints: String?
     var dictionarySpelling: String?
+
+    static let key = "dictationSettings"
+
+    static func load(from defaults: UserDefaults = .standard) -> Self {
+        guard let data = defaults.data(forKey: key),
+              let saved = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
+        return saved
+    }
+}
+
+extension TranscriptionDictionary {
+    // Reuse the saved editor values even when the dictation shortcut is off.
+    static var legacy: Self {
+        let settings = DictationSettings.load()
+        return Self(hints: settings.dictionaryHints ?? "", spelling: settings.dictionarySpelling ?? "")
+    }
 }
 
 @MainActor
@@ -85,7 +101,7 @@ final class Dictation: ObservableObject {
     @Published var preferences: DictationSettings {
         didSet {
             if let data = try? JSONEncoder().encode(preferences) {
-                defaults.set(data, forKey: Self.settingsKey)
+                defaults.set(data, forKey: DictationSettings.key)
             }
             if oldValue.enabled != preferences.enabled || oldValue.shortcut != preferences.shortcut {
                 if !preferences.enabled { abort() }
@@ -122,17 +138,14 @@ final class Dictation: ObservableObject {
     static let copyMenuTitle = "Скопировать последнюю диктовку"
     static let insertionFailureMessage = "Текст не вставился"
     static let partialInsertionFailureMessage = "Часть текста не вставилась"
-    private static let settingsKey = "dictationSettings"
 
-    init(models: URL, defaults: UserDefaults = .standard) {
+    private let dictionary: DictionarySync
+
+    init(models: URL, dictionary: DictionarySync, defaults: UserDefaults = .standard) {
+        self.dictionary = dictionary
         self.defaults = defaults
         self.models = models
-        if let data = defaults.data(forKey: Self.settingsKey),
-           let saved = try? JSONDecoder().decode(DictationSettings.self, from: data) {
-            preferences = saved
-        } else {
-            preferences = DictationSettings()
-        }
+        preferences = DictationSettings.load(from: defaults)
         worker = Bundle.main.url(forResource: "dictation", withExtension: "py", subdirectory: "Dictation").map {
             DictationWorker(models: models, script: $0)
         }
@@ -232,8 +245,8 @@ final class Dictation: ObservableObject {
         }
         undelivered = nil
         let session = Session(mode: preferences.insertion)
-        let hints = preferences.dictionaryHints ?? ""
-        let spelling = preferences.dictionarySpelling ?? ""
+        let hints = dictionary.hints
+        let spelling = dictionary.spelling
         self.session = session
         unloadTask?.cancel()
         unloadTask = nil

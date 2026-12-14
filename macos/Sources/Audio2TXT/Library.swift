@@ -10,8 +10,16 @@ struct Item: Codable, Identifiable {
     var duration: Double
     var audioFile: String?
     var localText: Transcript?
+    var pendingEdits: [String: LibraryEdit]?
+    var sharedTrashOwner: String?
+    // Persist the intended owner before PUT. Its response can be lost even
+    // when the next delta already contains the recording under its localId.
+    var unconfirmedUploadOwner: String?
     var cabinetTexts: [String: Transcript] = [:]
     var accountScope: String?
+    // Keep originals visible locally without automatically uploading them
+    // under a different account after sign-out.
+    var sourceAccountID: String?
     // Локальное переименование разрывает связь с заголовком кабинета.
     // Для старых индексов неизвестно, было ли оно, их имена сохраняем.
     var followsCabinetTitle: Bool?
@@ -42,9 +50,19 @@ struct Item: Codable, Identifiable {
         let id: String
         var version: Int
         var audio: Bool
+        var documentVersion: Int? = nil
     }
 
     var durationMs: Int { Int((duration * 1000).rounded()) }
+
+    // Bulk transfers must never move a local copy from one account to
+    // another. Legacy unbound files can still be sent by a manual sync.
+    func includedInSync(for owner: String, automatic: Bool) -> Bool {
+        guard accountScope == nil, localText != nil, links[owner] == nil,
+              removedCabinetOwners?.contains(owner) != true else { return false }
+        if let sourceAccountID { return sourceAccountID == owner }
+        return !automatic && links.isEmpty && cloudJobs.isEmpty && removedCabinetOwners?.isEmpty != false
+    }
 
     // В API, в отличие от JSONEncoder для Date, начало отсчёта — 1970 год.
     var recordedAt: Double? {
@@ -75,6 +93,7 @@ struct Item: Codable, Identifiable {
         if followsCabinetTitle == true && accountScope == owner { title = entry.title }
         applyRecordedAt(entry)
         links[owner]?.audio = entry.audio
+        reconcileMetadata(entry, owner: owner)
     }
 
     mutating func apply(_ result: CloudDocument, owner: String) {
@@ -83,7 +102,9 @@ struct Item: Codable, Identifiable {
         if followsCabinetTitle == true && accountScope == owner { title = entry.title }
         applyRecordedAt(entry)
         if audioFile == nil { duration = Double(entry.duration) / 1000 }
-        links[owner] = Remote(id: entry.id, version: entry.version, audio: entry.audio)
+        reconcileMetadata(entry, owner: owner)
+        links[owner] = Remote(id: entry.id, version: entry.version, audio: entry.audio,
+                              documentVersion: entry.documentVersion)
         cabinetTexts[owner] = result.document
         detachedCabinetVersions?.removeValue(forKey: owner)
         removedCabinetOwners?.remove(owner)
@@ -119,6 +140,7 @@ final class Library: ObservableObject {
     @Published var selected: UUID? { didSet { if oldValue != selected { resetPlayer() } } }
     @Published private(set) var account: CloudAccount?
     @Published private(set) var recordingSince: Date?
+    private var recordingOwner: String?
     @Published private(set) var recordingStoppedAt: Date?
     @Published private(set) var recordingSavePercent: Int?
     @Published private(set) var captureBusy = false
@@ -165,6 +187,7 @@ final class Library: ObservableObject {
         let job: String
         let title: String
         let price: Int
+        let dictionary: TranscriptionDictionary
     }
 
     struct CabinetRemoval {
@@ -174,7 +197,8 @@ final class Library: ObservableObject {
 
     private let root: URL
     private var cursors = LibraryCursors()
-    private let cloud = Cloud()
+    let cloud = Cloud()
+    let dictionary = DictionarySync()
     private let detector = MeetingDetector()
     private var recorder: Recorder?
     private let makePlayer: (URL) throws -> any LibraryAudioPlayer
@@ -207,7 +231,11 @@ final class Library: ObservableObject {
                 cursors.load(in: root)
             }
         } catch { failure = "Не удалось открыть библиотеку. \(error.localizedDescription)" }
-        if restoreAccount { account = cloud.restore() }
+        if restoreAccount {
+            account = cloud.restore()
+            selectPreferences(account?.accountId)
+            cloud.selectDictionary(dictionary, account: account, legacy: .legacy)
+        }
         // A crash between persisting an explicit permanent-removal request
         // and unlinking its files should resume that exact deletion.
         for item in items where item.eraseRequested == true {
@@ -235,17 +263,19 @@ final class Library: ObservableObject {
     func cabinetText(for item: Item) -> Transcript? {
         // Keep each account's downloaded text separate from the local original.
         guard let owner = account?.accountId ?? item.accountScope else { return nil }
-        let version = item.detachedCabinetVersions?[owner] ?? item.links[owner]?.version
+        let version = item.detachedCabinetVersions?[owner] ?? item.links[owner]?.documentVersion ?? item.links[owner]?.version
         return item.cabinetTexts[owner]?.withCabinetVersion(version)
     }
 
     var activeItem: Item? { visibleItems.first { $0.id == selected } }
-    var pending: [Item] {
+    func pending(automatic: Bool = false) -> [Item] {
         guard let owner = account?.accountId else { return [] }
-        return visibleItems.filter {
-            $0.accountScope == nil && $0.localText != nil && $0.links[owner] == nil &&
-            $0.removedCabinetOwners?.contains(owner) != true
-        }
+        return visibleItems.filter { $0.includedInSync(for: owner, automatic: automatic) }
+    }
+
+    func usesSharedTrash(_ item: Item) -> Bool {
+        guard automaticSyncEnabled, let owner = account?.accountId else { return false }
+        return item.links[owner] != nil || item.includedInSync(for: owner, automatic: true)
     }
     var isRecording: Bool { recordingSince != nil }
     var canQuit: Bool { !captureBusy && !isRecording }
@@ -306,7 +336,54 @@ final class Library: ObservableObject {
         restartAutomaticSync()
     }
 
+    // A single response may cover both local and remote edits. Apply the
+    // acknowledged revision immediately, even when it predates our cursor.
+    private func sendEdits(_ account: CloudAccount) async throws {
+        let owner = account.accountId
+        for row in items {
+            guard let edit = row.pendingEdits?[owner] else { continue }
+            try Task.checkCancellation()
+            guard self.account?.accessToken == account.accessToken else { throw CancellationError() }
+            let saved: CloudDocument
+            if let link = row.links[owner] {
+                do {
+                    saved = try await cloud.patch(edit, id: link.id, version: link.version, account: account)
+                } catch let error as HTTPFailure where error.status == 404 {
+                    // A device may have been offline until after the purge.
+                    // Let the incoming deletion detach the row, never PUT it.
+                    continue
+                }
+            } else if let document = row.localText {
+                let date: Date?
+                if case .move(let moved) = edit.trash { date = moved } else { date = nil }
+                // A recording made and trashed offline must arrive in trash
+                // directly. Do not briefly expose it in the active library.
+                let first = try await cloud.saveText(id: row.id, title: row.title,
+                    duration: Int((row.duration * 1000).rounded()), recordedAt: row.recordedAt,
+                    document: document, trashedAt: date, account: account)
+                if (edit.title != nil && first.title != edit.title) ||
+                    (edit.trash != nil && (first.trashedAt == nil) != (date == nil)) {
+                    // A previous PUT may already have succeeded before its
+                    // response was lost. Reuse that job and its revision.
+                    saved = try await cloud.patch(edit, id: first.id, version: first.version, account: account)
+                } else {
+                    saved = try await cloud.document(first.id, account: account)
+                }
+            } else { continue }
+            try Task.checkCancellation()
+            guard self.account?.accessToken == account.accessToken else { throw CancellationError() }
+            try update(row.id) { row in
+                row.acknowledge(edit, owner: owner)
+                row.apply(saved, owner: owner)
+            }
+            if let local = edit.document, local != saved.document {
+                failure = "В кабинете текст изменился. Обе версии доступны в записи."
+            }
+        }
+    }
+
     private func restartAutomaticSync() {
+        dictionary.setAutomatic(automaticSyncEnabled && libraryVisible)
         let previous = automaticSyncTask
         previous?.cancel()
         guard libraryVisible, let id = account?.accountId, automaticSyncEnabled else { return }
@@ -316,12 +393,7 @@ final class Library: ObservableObject {
             await previous?.value
             while !Task.isCancelled {
                 guard let self, self.account?.accountId == id, self.automaticSyncEnabled else { return }
-                // Pull first to see deletions made in the cabinet. A failed
-                // read won't cause uploads based on a stale view of the account.
-                if await self.pull(showFeedback: false), !Task.isCancelled,
-                   self.account?.accountId == id, self.automaticSyncEnabled {
-                    await self.sendTexts(self.pending, showFeedback: false)
-                }
+                await self.synchronize(automatic: true)
                 do { try await Task.sleep(for: .seconds(120)) } catch { return }
             }
         }
@@ -398,6 +470,10 @@ final class Library: ObservableObject {
             try update(item.id) {
                 $0.title = String(text.prefix(160))
                 $0.followsCabinetTitle = false
+                if let owner = account?.accountId, $0.links[owner] != nil || $0.unconfirmedUploadOwner == owner {
+                    let title = $0.title
+                    $0.enqueue(owner) { $0.title = title }
+                }
             }
         }
     }
@@ -420,7 +496,14 @@ final class Library: ObservableObject {
     func removeFromMac(_ id: UUID) {
         guard let item = visibleItems.first(where: { $0.id == id }), canRemoveFromMac(item) else { return }
         report {
-            try update(id) { $0.moveToTrash(at: Date()) }
+            let date = Date()
+            try update(id) {
+                $0.moveToTrash(at: date)
+                if usesSharedTrash($0), let owner = account?.accountId {
+                    $0.sharedTrashOwner = owner
+                    $0.enqueue(owner) { $0.trash = .move(date) }
+                }
+            }
             selectAfterRemoving(id)
             notice = "Запись в «Недавно удалённых» на \(Item.trashDays) дней"
             undoRemoval = id
@@ -468,9 +551,11 @@ final class Library: ObservableObject {
         // local text back unless the user chooses the individual action.
         if let link = item.links.removeValue(forKey: owner), link.version > 0 {
             var versions = item.detachedCabinetVersions ?? [:]
-            versions[owner] = link.version
+            versions[owner] = link.documentVersion ?? link.version
             item.detachedCabinetVersions = versions
         }
+        item.pendingEdits?[owner] = nil
+        if item.sharedTrashOwner == owner { item.sharedTrashOwner = nil }
         item.removedCabinetOwners = (item.removedCabinetOwners ?? []).union([owner])
     }
 
@@ -483,14 +568,19 @@ final class Library: ObservableObject {
         let now = Date()
         // The user can reach Undo just after the deadline and before the next
         // maintenance pass. Resolve the deadline before restoring the item.
-        if let expires = item.trashExpiresAt, expires <= now {
+        if item.sharedTrashOwner == nil, let expires = item.trashExpiresAt, expires <= now {
             applyTrashRetention(now: now)
             return
         }
         report {
             // Обновления пропускались, пока запись была в корзине.
-            for owner in item.links.keys { try cursors.commit(nil, for: owner, in: root) }
+            for owner in item.links.keys where item.sharedTrashOwner != owner {
+                try cursors.commit(nil, for: owner, in: root)
+            }
             try update(id) {
+                if automaticSyncEnabled, let owner = account?.accountId, $0.sharedTrashOwner == owner {
+                    $0.enqueue(owner) { $0.trash = .restore }
+                }
                 $0.trashedAt = nil
                 $0.trashExpiresAt = nil
             }
@@ -527,10 +617,12 @@ final class Library: ObservableObject {
                 }
             }
         }
+        // The server may have restored this item while the device was
+        // offline. Only a confirmed purge releases the local copy for expiry.
         for item in items where item.trashedAt != nil && item.erasedAt == nil {
             if item.eraseRequested == true {
                 report { try finishErasing(item.id) }
-            } else if let expires = item.trashExpiresAt, expires <= now {
+            } else if item.sharedTrashOwner == nil, let expires = item.trashExpiresAt, expires <= now {
                 report { try eraseLocalCopy(item.id) }
             }
         }
@@ -623,6 +715,7 @@ final class Library: ObservableObject {
         defer { captureBusy = false }
         let id = UUID()
         let directory = folder(id)
+        let owner = account?.accountId
         let capture = Recorder(directory: directory)
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -641,6 +734,7 @@ final class Library: ObservableObject {
             }
             try await capture.start()
             recorder = capture
+            recordingOwner = owner
             recordingSince = Date()
             onRecording?(true)
         } catch {
@@ -668,6 +762,7 @@ final class Library: ObservableObject {
         captureBusy = true
         defer {
             recorder = nil
+            recordingOwner = nil
             recordingSince = nil
             recordingStoppedAt = nil
             recordingSavePercent = nil
@@ -686,7 +781,7 @@ final class Library: ObservableObject {
             let id = UUID(uuidString: capture.directory.lastPathComponent)!
             let text = started.formatted(.dateTime.day().month(.abbreviated).hour().minute().locale(Locale(identifier: "ru")))
             let item = Item(id: id, title: "Запись на Mac · \(text)", created: started,
-                            duration: result.duration, audioFile: "mix.m4a")
+                            duration: result.duration, audioFile: "mix.m4a", sourceAccountID: recordingOwner)
             try transaction { $0.append(item) }
             selected = id
         } catch {
@@ -708,6 +803,7 @@ final class Library: ObservableObject {
     }
 
     private func importAudio(from source: URL) async throws {
+        let owner = account?.accountId
         let metadata = try await AudioImport.inspect(source)
         guard metadata.duration.isFinite, metadata.duration > 0 else {
             throw AppError.message("Не удалось прочитать длительность.")
@@ -720,7 +816,7 @@ final class Library: ObservableObject {
         do {
             try files.copyItem(at: source, to: directory.appendingPathComponent(name))
             let item = Item(id: id, title: source.deletingPathExtension().lastPathComponent,
-                            duration: metadata.duration, audioFile: name)
+                            duration: metadata.duration, audioFile: name, sourceAccountID: owner)
             try transaction { $0.append(item) }
             selected = id
         } catch {
@@ -834,12 +930,14 @@ final class Library: ObservableObject {
         defer { working[item.id] = nil }
         let result = folder(item.id).appendingPathComponent(".transcription-incomplete.json")
         do {
+            let owner = account?.accountId
+            let dictionary = self.dictionary.value
             let data: Data
             if let engine = Offline.portableEngine {
                 // The system WebKit process owns the WASM modules. It reads
                 // disk-backed audio from this job only, even with the UI closed.
                 data = try await MacTranscriber.transcribe(file, models: models,
-                    resources: engine, speakers: speakers) { [weak self] stage, percent in
+                    resources: engine, speakers: speakers, hotwords: dictionary.hotwords) { [weak self] stage, percent in
                     let message = "\(stage) · \(percent)%"
                     if self?.working[item.id] != message { self?.working[item.id] = message }
                 }
@@ -847,7 +945,8 @@ final class Library: ObservableObject {
                 // Keep the development build without portable assets usable.
                 try await Offline.run(interpreter: models.appendingPathComponent("python/bin/python").path,
                                       mode: "recognize", models: models,
-                                      arguments: [file.path, result.path] + (speakers ? [] : ["--no-speakers"]))
+                                      arguments: [file.path, result.path] + (speakers ? [] : ["--no-speakers"]),
+                                      hotwords: dictionary.hotwords)
                 data = try Data(contentsOf: result)
             }
             let decoder = JSONDecoder()
@@ -864,11 +963,20 @@ final class Library: ObservableObject {
                     return end > cue.start ? .init(start: cue.start, end: end, speaker: cue.speaker, text: cue.text) : nil
                 })
             }
+            // Only newly recognized local text needs this pass. Server
+            // documents are final, including any manual edits.
+            text = dictionary.apply(to: text, distinguishSpeakers: speakers)
             // The shared decoder checks timestamps against the decoded
             // frame count. Playback metadata may round an AAC tail differently.
             try update(item.id) {
                 if let canonicalDuration { $0.duration = Double(canonicalDuration) / 1000 }
                 $0.localText = text
+                if let owner, let link = $0.links[owner] {
+                    $0.enqueue(owner) {
+                        $0.document = text
+                        $0.baseDocumentVersion = link.documentVersion ?? link.version
+                    }
+                }
                 $0.transcriptionSavedAt = Date()
             }
             try? FileManager.default.removeItem(at: result)
@@ -887,6 +995,8 @@ final class Library: ObservableObject {
         do {
             guard let signedIn = try await cloud.finishSignIn(url) else { return false }
             account = signedIn
+            cloud.selectDictionary(dictionary, account: account, legacy: .empty)
+            selectPreferences(account?.accountId)
             restartAutomaticSync()
             if activeItem == nil { selected = visibleItems.first?.id }
             notice = "Вход выполнен."
@@ -904,6 +1014,8 @@ final class Library: ObservableObject {
         do {
             try cloud.forget()
             account = nil
+            selectPreferences(nil)
+            dictionary.select(nil)
             restartAutomaticSync()
             try await cloud.revoke(current)
         } catch { failure = error.localizedDescription }
@@ -922,14 +1034,38 @@ final class Library: ObservableObject {
         if let link = remote(item) { NSWorkspace.shared.open(cloud.editor(link.id)) }
     }
 
-    func sendText(_ item: Item) async { await sendTexts([item]) }
-    func sendAllTexts() async { await sendTexts(pending) }
-
-    private func sendTexts(_ list: [Item], showFeedback: Bool = true) async {
-        guard let current = account, !syncBusy else { return }
+    func sendText(_ item: Item) async {
+        guard let user = account, !syncBusy else { return }
         syncBusy = true
         defer { syncBusy = false }
-        var saved = 0
+        if await upload([item], to: user, showFeedback: true) { notice = "Текст отправлен в кабинет." }
+    }
+
+    // The toolbar and timer run the same exchange, even when there are no
+    // pending uploads. A failed pull must not resurrect stale cabinet copies.
+    func synchronize(automatic: Bool = false) async {
+        guard let user = account, !syncBusy else { return }
+        syncBusy = true
+        defer { syncBusy = false }
+        do {
+            // Profile and library are independent. An old server without
+            // preference routes should still be able to transfer transcripts.
+            var profileOK = false
+            do { profileOK = try await syncProfile(user, automatic: automatic) }
+            catch { try Task.checkCancellation() }
+            try await sendEdits(user)
+            try await pull(user)
+            try Task.checkCancellation()
+            let success = await upload(pending(automatic: automatic), to: user, showFeedback: !automatic)
+            if !automatic && success {
+                notice = profileOK ? "Синхронизация завершена." : "Записи синхронизированы. Словарь или настройки не обновились."
+            }
+        } catch {
+            if !automatic, !Task.isCancelled { failure = error.localizedDescription }
+        }
+    }
+
+    private func upload(_ list: [Item], to current: CloudAccount, showFeedback: Bool) async -> Bool {
         var issues = [String]()
         for queued in list {
             guard !Task.isCancelled else { break }
@@ -939,78 +1075,69 @@ final class Library: ObservableObject {
                   let text = item.localText, item.links[current.accountId] == nil else { continue }
             working[item.id] = "Загружаем текст"
             do {
+                try update(item.id) { $0.beginUpload(owner: current.accountId) }
                 let entry = try await cloud.saveText(id: item.id, title: item.title,
                     duration: item.durationMs, recordedAt: item.recordedAt, document: text, account: current)
-                // A lost response can conceal a newer edited cloud copy. A
-                // negative cache revision makes the next pull fetch that copy.
+                // Idempotent PUT may have returned a newer edited document.
+                let result = try await cloud.document(entry.id, account: current)
                 try update(item.id) {
-                    $0.links[current.accountId] = .init(id: entry.id, version: -1, audio: entry.audio)
-                    $0.removedCabinetOwners?.remove(current.accountId)
+                    if $0.title != item.title {
+                        let title = $0.title
+                        $0.enqueue(current.accountId) { $0.title = title }
+                    }
+                    $0.apply(result, owner: current.accountId)
                 }
-                saved += 1
             } catch {
                 issues.append("\(item.title) — \(error.localizedDescription)")
             }
             working[item.id] = nil
         }
-        if showFeedback {
-            notice = "Загружено текстов: \(saved)."
-            if !issues.isEmpty { failure = issues.joined(separator: "\n") }
-        }
+        if showFeedback && !issues.isEmpty { failure = issues.joined(separator: "\n") }
+        return issues.isEmpty && !Task.isCancelled
     }
 
-    @discardableResult
-    func pull(showFeedback: Bool = true) async -> Bool {
-        guard let current = account, !syncBusy else { return false }
-        syncBusy = true
-        defer { syncBusy = false }
-        do {
-            let owner = current.accountId
-            let linked = Set(items.compactMap { $0.links[owner]?.id })
-            let changes = try await cloud.changes(account: current, cursor: cursors[owner])
-            let removed = changes.removals(from: linked)
-            var byID = [UUID: Item]()
-            var byRemote = [String: UUID]()
-            for item in items {
-                byID[item.id] = item
-                if let id = item.links[owner]?.id { byRemote[id] = item.id }
-                if let job = item.cloudJobs[owner] { byRemote[job] = item.id }
-            }
-            var metadata = [UUID: CloudEntry]()
-            var documents = [(UUID?, CloudDocument)]()
-            for var entry in changes.entries.values {
-                try Task.checkCancellation()
-                let match = (byRemote[entry.id] ?? entry.localId).flatMap { byID[$0] }
-                if match?.trashedAt != nil { continue }
-                if let date = match?.missingDate(for: entry) {
-                    entry = try await cloud.setRecordedAt(date, for: entry.id, account: current)
-                }
-                if let match, let link = match.links[owner], link.id == entry.id, link.version == entry.version {
-                    if match.needsMetadata(entry, owner: owner) { metadata[match.id] = entry }
-                } else {
-                    let result = try await cloud.document(entry.id, account: current)
-                    documents.append((match?.id, result))
-                }
-            }
-            // Повторная отправка с тем же localId после потери ответа
-            // может вернуть существующий текст, уже позади курсора.
-            for item in items where item.trashedAt == nil {
-                guard let link = item.links[owner], link.version < 0,
-                      changes.entries[link.id] == nil, !removed.contains(link.id) else { continue }
-                try Task.checkCancellation()
-                let result = try await cloud.document(link.id, account: current)
-                documents.append((item.id, result))
-            }
-            try Task.checkCancellation()
-            try applyChanges(owner: owner, metadata: metadata, documents: documents, removed: removed)
-            try cursors.commit(changes.nextCursor, for: owner, in: root)
-            if selected == nil { selected = visibleItems.first?.id }
-            if showFeedback { notice = "Получено новых и обновлённых текстов: \(documents.count)." }
-            return true
-        } catch {
-            if showFeedback { failure = error.localizedDescription }
-            return false
+    private func pull(_ current: CloudAccount) async throws {
+        let owner = current.accountId
+        let linked = Set(items.compactMap { $0.links[owner]?.id })
+        let changes = try await cloud.changes(account: current, cursor: cursors[owner])
+        let removed = changes.removals(from: linked)
+        var byID = [UUID: Item]()
+        var byRemote = [String: UUID]()
+        for item in items {
+            byID[item.id] = item
+            if let id = item.links[owner]?.id { byRemote[id] = item.id }
+            if let job = item.cloudJobs[owner] { byRemote[job] = item.id }
         }
+        var metadata = [UUID: CloudEntry]()
+        var documents = [(UUID?, CloudDocument)]()
+        for var entry in changes.entries.values {
+            try Task.checkCancellation()
+            let match = (byRemote[entry.id] ?? entry.localId).flatMap { byID[$0] }
+            if let match, match.trashedAt != nil,
+               match.sharedTrashOwner != owner || match.erasedAt != nil { continue }
+            if let date = match?.missingDate(for: entry) {
+                entry = try await cloud.setRecordedAt(date, for: entry.id, account: current)
+            }
+            if let match, let link = match.links[owner], link.id == entry.id, link.version == entry.version {
+                if match.needsMetadata(entry, owner: owner) { metadata[match.id] = entry }
+            } else {
+                let result = try await cloud.document(entry.id, account: current)
+                documents.append((match?.id, result))
+            }
+        }
+        // Повторная отправка с тем же localId после потери ответа
+        // может вернуть существующий текст, уже позади курсора.
+        for item in items where item.trashedAt == nil {
+            guard let link = item.links[owner], link.version < 0,
+                  changes.entries[link.id] == nil, !removed.contains(link.id) else { continue }
+            try Task.checkCancellation()
+            let result = try await cloud.document(link.id, account: current)
+            documents.append((item.id, result))
+        }
+        try Task.checkCancellation()
+        try applyChanges(owner: owner, metadata: metadata, documents: documents, removed: removed)
+        try cursors.commit(changes.nextCursor, for: owner, in: root)
+        if activeItem == nil { selected = visibleItems.first?.id }
     }
 
     func applyChanges(owner: String, metadata: [UUID: CloudEntry],
@@ -1071,7 +1198,7 @@ final class Library: ObservableObject {
         return item.cloudJobs[owner] != nil
     }
 
-    func cloudTranscribe(_ item: Item, submit: Bool = false) async {
+    func cloudTranscribe(_ item: Item, confirmed: Quote? = nil) async {
         guard let current = account, let file = audio(item), working[item.id] == nil, !syncBusy else { return }
         let speakers = distinguishSpeakers
         syncBusy = true
@@ -1080,7 +1207,9 @@ final class Library: ObservableObject {
             let job: String
             if let prior = item.cloudJobs[current.accountId] {
                 job = prior
-                if submit { try await cloud.start(job, account: current) }
+                if let confirmed, confirmed.job == job {
+                    try await cloud.start(job, account: current, dictionary: confirmed.dictionary)
+                }
             } else {
                 working[item.id] = "Готовим звук"
                 job = try await AudioImport.withUploadAudio(from: file) { audio in
@@ -1103,7 +1232,7 @@ final class Library: ObservableObject {
                     notice = "Облачная расшифровка готова."
                     return
                 case "priced":
-                    quote = Quote(id: item.id, job: job, title: item.title, price: status.priceKopecks ?? 0)
+                    quote = Quote(id: item.id, job: job, title: item.title, price: status.priceKopecks ?? 0, dictionary: dictionary.value)
                     return
                 case "failed", "cancelled":
                     try update(item.id) { $0.cloudJobs.removeValue(forKey: current.accountId) }
@@ -1165,11 +1294,20 @@ enum Offline {
         try await launch("/bin/bash", [setup.path, uv.path, script.path, models.path], onProgress: onProgress)
     }
 
-    static func run(interpreter: String, mode: String, models: URL, arguments: [String] = []) async throws {
+    static func run(interpreter: String, mode: String, models: URL, arguments: [String],
+                    hotwords: String) async throws {
         guard let script = Bundle.main.url(forResource: "offline", withExtension: "py") else {
             throw AppError.message("В сборке отсутствует локальный движок.")
         }
-        try await launch(interpreter, ["-I", script.path, mode, models.path] + arguments)
+        // The development Python engine consumes the same plain hint file.
+        // Never put personal terms on the process command line.
+        var command = ["-I", script.path, mode, models.path] + arguments
+        if hotwords.isEmpty { return try await launch(interpreter, command) }
+        let hints = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try (hotwords + "\n").write(to: hints, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: hints) }
+        command += ["--hotwords-file", hints.path]
+        try await launch(interpreter, command)
     }
 
     private static func launch(_ executable: String, _ arguments: [String],

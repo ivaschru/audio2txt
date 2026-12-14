@@ -6,6 +6,9 @@ engine="${1:?Pass the verified portable engine directory}"
 # Compile the production menu alongside a small host window. Both CI and
 # release packaging use this smoke test after their built-in --self-test.
 mkdir -p .build/smoke
+xcrun swiftc -parse-as-library Sources/Audio2TXT/{Transcript,TranscriptionDictionary,DictionarySync}.swift \
+    Tests/TranscriptionDictionarySmoke.swift -o .build/smoke/TranscriptionDictionarySmoke
+.build/smoke/TranscriptionDictionarySmoke
 xcrun swiftc -parse-as-library Sources/Audio2TXT/LibrarySync.swift Tests/LibrarySyncSmoke.swift \
     -o .build/smoke/LibrarySyncSmoke
 .build/smoke/LibrarySyncSmoke

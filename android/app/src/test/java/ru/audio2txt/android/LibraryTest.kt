@@ -98,7 +98,7 @@ class LibraryTest {
         assertEquals(raw,Transcript.read(view.getJSONObject("alternative")))
         assertEquals(raw,both.readingText("user",true))
         assertEquals(raw,both.copy(local=null).readingText("user"))
-        assertEquals(doc,both.copy(cabinet=mapOf("user" to edited.copy(version=0))).readingText("user",true))
+        assertEquals(doc,both.copy(cabinet=mapOf("user" to edited.copy(version=0,documentVersion=0))).readingText("user",true))
         assertEquals(raw,Recording.read(row.copy(localEdited=true).json()).readingText(null))
     }
 

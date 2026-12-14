@@ -10,7 +10,7 @@ namespace Audio2TXT;
 /// the segmentation, token stitching, speaker history and overlap policy.
 /// This class can only run the three fixed graphs packaged for this release.
 /// </summary>
-internal sealed class NativeInference(string resources, string models) : IDisposable
+internal sealed class NativeInference(string resources, string models, string hotwords = "") : IDisposable
 {
     private readonly object speechLock = new(), voicesLock = new();
     private OfflineRecognizer? speech;
@@ -60,6 +60,19 @@ internal sealed class NativeInference(string resources, string models) : IDispos
         config.ModelConfig.Provider = "cpu";
         config.ModelConfig.NumThreads = 3;
         config.DecodingMethod = "greedy_search";
+        if (hotwords.Length > 0)
+        {
+            // Подсказки действуют и на обычный проход, и на разбор перебиваний.
+            // Sherpa читает UTF-8 без BOM при создании модели. LoadGraph затем
+            // удалит файл вместе с временным графом, в том числе при ошибке.
+            var file = Path.Combine(Path.GetDirectoryName(encoder)!, "hints.txt");
+            File.WriteAllText(file, hotwords + "\n");
+            config.ModelConfig.ModelingUnit = "bpe";
+            config.ModelConfig.BpeVocab = Path.Combine(resources, "Dictation", "bpe.vocab");
+            config.HotwordsFile = file;
+            config.HotwordsScore = 1.5f;
+            config.DecodingMethod = "modified_beam_search";
+        }
         return new OfflineRecognizer(config);
     }
 

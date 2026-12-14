@@ -12,6 +12,10 @@ struct CloudEntry: Codable {
     let version: Int
     let audio: Bool
     let localId: UUID?
+    // Older servers only exposed a document revision. New servers increment
+    // version for every edit, including renames and moves to the shared trash.
+    var documentVersion: Int? = nil
+    var trashedAt: Double? = nil
 }
 
 struct LibraryPage: Decodable {

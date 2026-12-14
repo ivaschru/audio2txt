@@ -6,6 +6,10 @@ on:
       - ios/**
       - macos/Sources/Audio2TXT/Transcript.swift
       - macos/Sources/Audio2TXT/LibrarySync.swift
+      - macos/Sources/Audio2TXT/TranscriptionDictionary.swift
+      - macos/Sources/Audio2TXT/AccountSync.swift
+      - macos/Sources/Audio2TXT/DictionarySync.swift
+      - macos/NativeInference/SpeechHints.hpp
       - android/**
       - windows/**
       - shared/transcription/**
@@ -16,6 +20,10 @@ on:
       - ios/**
       - macos/Sources/Audio2TXT/Transcript.swift
       - macos/Sources/Audio2TXT/LibrarySync.swift
+      - macos/Sources/Audio2TXT/TranscriptionDictionary.swift
+      - macos/Sources/Audio2TXT/AccountSync.swift
+      - macos/Sources/Audio2TXT/DictionarySync.swift
+      - macos/NativeInference/SpeechHints.hpp
       - android/**
       - windows/**
       - shared/transcription/**

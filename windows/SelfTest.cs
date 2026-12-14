@@ -118,6 +118,55 @@ internal static class SelfTest
             throw new InvalidDataException("Перемотка не должна переезжать в другую запись.");
     }
 
+    private static void CheckDictionary()
+    {
+        var settings = new Settings
+        {
+            DictationHints = "  ПУЛ:  реквест\r\nпул реквест\rФиппо\0 ",
+            DictationSpelling = "пул = пулл\r\nпул  реквест → pull request\npull request = каскад\n" +
+                "фипо = Fippo\nзнак = $1\nдва слова = два слова\n= пусто\nпул = "
+        };
+        var dictionary = new TranscriptionDictionary(settings);
+        // Правка после начала работы относится уже к следующей расшифровке.
+        settings.DictationHints = "другая";
+        if (dictionary.Hotwords != "пул реквест\nфиппо" ||
+            new TranscriptionDictionary(settings).Hotwords != "другая")
+            throw new InvalidDataException("Проверьте подготовку подсказок GigaAM.");
+
+        var payload = JsonSerializer.SerializeToElement(dictionary.StartPayload(), Library.Json);
+        var body = payload.GetProperty("dictionary");
+        if (body.GetProperty("hints").GetString() != "  ПУЛ:  реквест\nпул реквест\nФиппо\0 " ||
+            body.GetProperty("spelling").GetString() != settings.DictationSpelling.ReplaceLineEndings("\n") ||
+            new TranscriptionDictionary(new Settings { DictationSpelling = "  \r\n" }).StartPayload() != null)
+            throw new InvalidDataException("Проверьте словарь в запросе на запуск облачной расшифровки.");
+
+        // Соседние замены, в том числе через границу фрагмента, не должны
+        // смещать остальные реплики или объединять разных говорящих.
+        var doc = new Transcript(new() { ["1"] = "А", ["2"] = "Б" }, [
+            new(0, 100, "1", "ФИПО, знак."),
+            new(100, 350, "1", "Проверь «пул"),
+            new(200, 300, "1", "РЕКВЕСТ»."),
+            new(350, 400, "1", "пул"),
+            new(400, 500, "2", "реквест и фипос."),
+            new(500, 600, null, "пул"),
+            new(600, 700, null, "реквест"),
+            new(700, 800, "1", "два"),
+            new(800, 900, "1", "слова")
+        ]) { DurationMs = 1000 };
+        var actual = dictionary.Apply(doc, speakers: true);
+        if (actual.Speakers != doc.Speakers || actual.DurationMs != 1000 || !actual.Cues.SequenceEqual([
+            new Cue(0, 100, "1", "Fippo, $1."),
+            new Cue(100, 350, "1", "Проверь «pull request»."),
+            new Cue(350, 400, "1", "пулл"),
+            doc.Cues[4], doc.Cues[5] with { Text = "пулл" }, doc.Cues[6], doc.Cues[7], doc.Cues[8]
+        ])) throw new InvalidDataException("Проверьте границы и порядок замен с разделением голосов.");
+
+        var plain = doc with { Cues = doc.Cues.GetRange(5, 2) };
+        if (!dictionary.Apply(plain, speakers: false).Cues.SequenceEqual([new Cue(500, 700, null, "pull request")]) ||
+            new TranscriptionDictionary(new Settings()).Apply(plain, speakers: false) != plain)
+            throw new InvalidDataException("Проверьте замены без разделения голосов и пустой словарь.");
+    }
+
     private static void CheckReadingParagraphs()
     {
         // Одна фраза проходит через техническую границу 15 секунд и паузу
@@ -189,6 +238,7 @@ internal static class SelfTest
             CheckAutoSync();
             CheckRecordingDate();
             CheckReadingParagraphs();
+            CheckDictionary();
             CheckRecordingSwipe();
             CheckPlaybackSeek();
             var library = new Library(root);

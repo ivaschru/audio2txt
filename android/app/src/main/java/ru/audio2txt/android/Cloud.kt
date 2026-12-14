@@ -32,7 +32,7 @@ const val ORIGIN = "https://audio2txt.ru"
 const val CALLBACK = "ru.audio2txt.android://oauth/callback"
 const val CLIENT_ID = "audio2txt-android"
 
-class CloudError(val status: Int, message: String) : IOException(message)
+class CloudError(val status: Int, message: String, val conflict: JSONObject? = null) : IOException(message)
 
 class Account(val id: String, val email: String, val bearer: String, val expires: Long) {
     fun json() = obj("account" to id, "email" to email, "token" to bearer, "expires" to expires)
@@ -116,7 +116,8 @@ class Api(private val origin: String = ORIGIN) {
             404 -> "Запись или задание отсутствует в кабинете."
             else -> "Кабинет не выполнил запрос. Код HTTP " + response.code
         }
-        throw CloudError(response.code,body?.stringOrNull("message") ?: body?.stringOrNull("error") ?: fallback)
+        throw CloudError(response.code,body?.stringOrNull("message") ?: body?.stringOrNull("error") ?: fallback,
+            body.takeIf { response.code == 409 })
     }
 
     private fun call(path: String, user: Account? = null, method: String = "GET", data: JSONObject? = null,
@@ -153,14 +154,62 @@ class Api(private val origin: String = ORIGIN) {
     // облачной копии это сохраняет различие между датой записи и загрузки.
     fun put(user: Account, row: Recording) = call(library + "/" + row.id,user,"PUT",obj(
         "title" to row.title,"duration" to row.duration,"document" to checkNotNull(row.local).json())
-        .put("recordedAt", row.recordedAt)).getString("id")
+        .put("recordedAt", row.recordedAt)
+        .put("trashedAt", row.deleted?.takeIf { row.trashAccount == user.id }?.div(1000.0))).getString("id")
     fun setRecordedAt(user: Account, id: String, seconds: Double) =
         call("$library/$id/recorded-at", user, "PATCH", obj("recordedAt" to seconds))
     fun remove(user: Account, id: String) {
         if (!call("$library/$id",user,"DELETE").getBoolean("ok")) throw IOException("Кабинет не подтвердил удаление.")
     }
     fun job(user: Account,id: String) = call("/api/v1/jobs/$id",user)
-    fun start(user: Account,id: String) { call("/api/v1/macos/jobs/$id/start",user,"POST") }
+    fun patch(user: Account, id: String, data: JSONObject) = call("$library/$id", user, "PATCH", data)
+
+    // У словаря и настроек одинаковый протокол сравнения версий. При
+    // конфликте повторяем только явный отказ сервера, а не сетевые ошибки.
+    private suspend fun reconcile(user: Account, path: String, method: String,
+                                  delta: (JSONObject) -> JSONObject?): JSONObject? {
+        var remote = try {
+            call(path,user)
+        } catch (e: CloudError) {
+            // Старый кабинет не знает маршрут. Оставляем локальную копию
+            // и последнюю общую базу без изменений до обновления сервера.
+            if (e.status == 404 || e.status == 405) return null
+            throw e
+        }
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val changes = delta(remote) ?: return remote
+            try {
+                return call(path,user,method,changes)
+            } catch (e: CloudError) {
+                val fresh = e.conflict ?: throw e
+                if (fresh.getLong("revision") == remote.getLong("revision")) throw e
+                remote = fresh
+            }
+        }
+    }
+
+    internal suspend fun synchronizeDictionary(user: Account, local: DictationDictionary,
+                                               base: DictionaryRevision?): DictionaryRevision? =
+        reconcile(user,"/api/v1/macos/dictionary","POST") { result ->
+            val remote = DictionaryRevision.read(result)
+            val merged = local.merge(remote.value, base?.value)
+            if (merged == remote.value) null else DictionaryRevision(remote.revision,merged).json()
+        }?.let(DictionaryRevision::read)
+
+    internal suspend fun synchronizePreferences(user: Account, local: CommonPreferences,
+                                                base: CommonPreferences?): CommonPreferences? =
+        reconcile(user,"/api/v1/macos/preferences","PATCH") { result ->
+            local.patch(base,CommonPreferences.read(result),result.getLong("revision")).takeIf { it.length() > 1 }
+        }?.let(CommonPreferences::read)
+
+    internal fun start(user: Account, id: String, dictionary: DictationDictionary) {
+        // У задания собственный снимок словаря на момент запуска. Он
+        // работает и при выключенной синхронизации с личным кабинетом.
+        val body = if (dictionary.hints.isBlank() && dictionary.spelling.isBlank()) null else
+            obj("dictionary" to dictionary.json())
+        call("/api/v1/macos/jobs/$id/start",user,"POST",body)
+    }
 
     suspend fun download(user: Account,id: String, dest: File) {
         val context = currentCoroutineContext()
@@ -226,35 +275,108 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
         return copy(created = (seconds * 1000).roundToLong(), cloudRecordedAt = seconds)
     }
 
-    private fun accept(user: Account, result: JSONObject, match: String? = null) {
+    private fun snapshot(entry: JSONObject, text: Transcript): CabinetCopy {
+        val version = entry.getLong("version")
+        return CabinetCopy(entry.getString("id"),version,entry.getBoolean("audio"),text,
+            documentVersion=entry.optLong("documentVersion",version),
+            title=entry.stringOrNull("title"),
+            trashedAt=if (entry.isNull("trashedAt")) null else (entry.getDouble("trashedAt")*1000).roundToLong())
+    }
+
+    /** Сопоставляем каждое поле с последней общей версией. Если два
+     * устройства меняли разные поля, они объединяются автоматически.
+     * Одинаковые изменения, включая повтор после потери ответа, погашают
+     * очередь. Изменения одного поля с разным результатом храним обеими
+     * версиями, пока пользователь сам не выберет одну из них. */
+    private fun Recording.receive(account: String, entry: JSONObject, remote: CabinetCopy,
+                                  acknowledged: Recording? = null): Recording {
+        // Если PUT успел создать запись, а ответ потерялся, у нас ещё нет
+        // CabinetCopy. Привязываем изменения к отправленному снимку. Для
+        // локального удаления с выключенной синхронизацией не создаём PATCH.
+        val sent = initial?.takeIf { localOwner == account && (
+            entry.stringOrNull("localId")?.equals(id,ignoreCase=true) == true || acknowledged?.initial != null) }
+        val old = cloud(account)?.takeIf { it.id == remote.id } ?: sent?.let { base ->
+            val changes = buildSet {
+                if (title != base.title) add("title")
+                if (local != base.text) add("document")
+                if (deleted != base.deleted && (trashAccount == account || deleted == null)) add("trashedAt")
+            }
+            CabinetCopy(remote.id,0,false,base.text,title=base.title,trashedAt=base.deleted,pending=changes)
+        }
+        val pending = old?.pending.orEmpty().toMutableSet()
+        val conflicts = old?.conflicts.orEmpty().toMutableSet()
+        fun field(name: String, here: Any?, there: Any?, previous: Any?, sent: Any?): Boolean {
+            if (here == there) {
+                pending.remove(name)
+                conflicts.remove(name)
+                return true
+            }
+            if (name in conflicts) return false
+            if (name !in pending) return true
+            // Сохраняем изменения, сделанные во время HTTP-запроса.
+            if (acknowledged != null && name in acknowledged.cloud(account)?.pending.orEmpty()) {
+                if (sent != here) return false
+                pending.remove(name)
+                return true
+            }
+            // У старой библиотеки нет предыдущего названия. Нельзя
+            // считать различие безопасным для перезаписи после 409.
+            if (there != previous) {
+                pending.remove(name)
+                conflicts.add(name)
+            }
+            return false
+        }
+        val takeTitle = field("title",title,remote.title,old?.title,acknowledged?.title)
+        val takeTrash = field("trashedAt",deleted,remote.trashedAt,old?.trashedAt,acknowledged?.deleted)
+        val takeDocument = field("document",local,remote.text,old?.text,acknowledged?.local)
+        val next = remote.copy(pending=pending,conflicts=conflicts,preferCloud=takeDocument &&
+            (old?.preferCloud == true || old?.text != remote.text || old.documentVersion != remote.documentVersion))
+        // Старую корзину Android нельзя автоматически выталкивать в кабинет
+        // или оживлять при переименовании записи на другом устройстве.
+        val localTrash = deleted != null && old?.trashedAt == null && trashAccount == null
+        return withRecordedAt(entry).copy(
+            title=if (takeTitle && entry.has("documentVersion")) remote.title ?: title else title,
+            deleted=if (takeTrash && !localTrash && entry.has("trashedAt")) remote.trashedAt else deleted,
+            trashAccount=if (entry.has("trashedAt")) null else trashAccount,
+            initial=if (sent != null) null else initial,
+            cabinet=cabinet + (account to next),suppressed=suppressed - account,
+            jobs=if (jobs[account] == remote.id) jobs - account else jobs,
+            saved=saved ?: System.currentTimeMillis().takeIf { remote.text.cues.isNotEmpty() })
+    }
+
+    private fun accept(user: Account, result: JSONObject, match: String? = null, sent: Recording? = null) {
         val entry = result.getJSONObject("entry")
         val text = Transcript.read(result.getJSONObject("document"))
-        val copy = CabinetCopy(entry.getString("id"),entry.getLong("version"),entry.getBoolean("audio"),text)
+        val copy = snapshot(entry,text)
         val local = entry.stringOrNull("localId")?.let { UUID.fromString(it).toString() }
         synchronized(db) {
             val row = db.items.firstOrNull { it.visible(user.id) && (it.id == match ||
                 it.cloud(user.id)?.id == copy.id || (match == null && it.id == local)) }
-            if (row?.deleted != null) return
             if (row != null) {
-                db.change(row.id) {
-                    it.withRecordedAt(entry).copy(cabinet=it.cabinet + (user.id to copy),suppressed=it.suppressed - user.id,
-                        saved=it.saved ?: System.currentTimeMillis().takeIf { text.cues.isNotEmpty() })
+                db.change(row.id) { live ->
+                    live.receive(user.id,entry,copy,sent)
                 }
             } else {
                 // A server localId may refer to a different account's cached
                 // row. Never use it to reveal or overwrite that user's audio.
                 val id = local?.takeIf { db.get(it) == null } ?: UUID.randomUUID().toString()
                 db.add(Recording(entry.getString("title"),id=id,created=(entry.getDouble("created")*1000).roundToLong(),
-                    duration=entry.getLong("duration"),owner=user.id,cabinet=mapOf(user.id to copy)).withRecordedAt(entry))
+                    duration=entry.getLong("duration"),owner=user.id,deleted=copy.trashedAt,cabinet=mapOf(user.id to copy)).withRecordedAt(entry))
             }
         }
     }
 
-    fun send(user: Account, row: Recording) {
-        val id = api.put(user,row)
-        // The server can return an existing, edited document for this UUID.
-        // Fetch its real version rather than assuming it equals our own text.
-        accept(user,api.get(user,id),row.id)
+    private suspend fun send(user: Account, row: Recording) {
+        val marked = db.change(row.id) { it.startSync(user.id) }
+        val first = checkNotNull(marked.initial)
+        // Повторяем то же создание по локальному UUID. Новые правки
+        // отправляются отдельно после сверки с фактической версией.
+        val request = marked.copy(title=first.title,local=first.text,duration=first.duration,
+            deleted=first.deleted,trashAccount=user.id.takeIf { first.deleted != null })
+        val id = api.put(user,request)
+        accept(user,api.get(user,id),row.id,request)
+        publish(user,row.id)
     }
 
     // Значения в одной выдаче могут прийти на разных страницах. Храним
@@ -351,22 +473,21 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
             } else {
                 val result = api.get(user,id)
                 entry = result.getJSONObject("entry")
-                CabinetCopy(id,entry.getLong("version"),entry.getBoolean("audio"),
-                    Transcript.read(result.getJSONObject("document")))
+                snapshot(entry,Transcript.read(result.getJSONObject("document")))
             }
             if (row == null) {
                 // localId другого аккаунта не даёт права открыть его файл.
                 added += Recording(entry.getString("title"),id=local?.takeUnless { it in current } ?: UUID.randomUUID().toString(),
                     created=(entry.getDouble("created")*1000).roundToLong(),duration=entry.getLong("duration"),
-                    owner=account,cabinet=mapOf(account to copy)).withRecordedAt(entry)
+                    owner=account,deleted=copy.trashedAt,cabinet=mapOf(account to copy)).withRecordedAt(entry)
             } else {
                 // Применяем правку к актуальной строке, сохраняя переименование
                 // и состояние корзины, даже если они изменились во время запроса.
                 updates[row.id] = { live ->
-                    live.withRecordedAt(entry).copy(cabinet=live.cabinet + (account to copy),
-                        suppressed=live.suppressed - account,
-                        jobs=if (live.jobs[account] == id) live.jobs - account else live.jobs,
-                        saved=live.saved ?: System.currentTimeMillis().takeIf { unchanged == null && copy.text.cues.isNotEmpty() })
+                    if (unchanged == null) live.receive(account,entry,copy)
+                    else live.withRecordedAt(entry).copy(
+                        cabinet=live.cabinet + (account to (live.cloud(account) ?: copy).copy(audio=copy.audio)),
+                        jobs=if (live.jobs[account] == id) live.jobs - account else live.jobs)
                 }
             }
         }
@@ -380,7 +501,10 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
                 val remote = updated.cloud(account)
                 val result = if (remote != null && (remote.id in batch.removed ||
                         (batch.snapshot && remote.id !in batch.entries))) {
-                    updated.copy(suppressed=updated.suppressed + account)
+                    // Больше нет объекта, к которому можно отправить
+                    // отложенные изменения. Сохраняем обе версии текста.
+                    updated.copy(suppressed=updated.suppressed + account,
+                        cabinet=updated.cabinet + (account to remote.copy(pending=emptySet(),conflicts=emptySet())))
                 } else updated
                 if (result !== row) changed = true
                 result
@@ -389,16 +513,52 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
         }
     }
 
+    private suspend fun publish(user: Account, id: String) {
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val row = db.require(id)
+            val old = row.cloud(user.id) ?: return
+            if (old.pending.isEmpty()) return
+            val data = obj("version" to old.version)
+            if ("title" in old.pending) data.put("title",row.title)
+            if ("document" in old.pending) data.put("document",checkNotNull(row.local).json())
+            // JSON null означает восстановление. Отсутствие поля означает
+            // отсутствие действия с корзиной, даже при изменении текста.
+            if ("trashedAt" in old.pending) data.put("trashedAt",row.deleted?.div(1000.0) ?: JSONObject.NULL)
+            val entry = try {
+                api.patch(user,old.id,data)
+            } catch (e: CloudError) {
+                if (e.status == 404 || e.status == 405) return // Удаление или старый API. Сверяем в pull.
+                if (e.status != 409) throw e
+                val result = api.get(user,old.id)
+                if (result.getJSONObject("entry").getLong("version") == old.version) throw e
+                accept(user,result,row.id)
+                continue
+            }
+            val saved = snapshot(entry,if ("document" in old.pending) checkNotNull(row.local) else old.text)
+            db.change(id) { it.receive(user.id,entry,saved,row) }
+            return
+        }
+    }
+
     suspend fun synchronize(user: Account, report: Progress) {
         val context = currentCoroutineContext()
+        // Сначала отправляем изменения относительно сохранённой версии.
+        // Устройство без локальных правок всё равно получает дельту.
+        for (row in db.items) if (row.visible(user.id) && row.cloud(user.id)?.pending?.isNotEmpty() == true)
+            publish(user,row.id)
+        val interrupted = db.items.filter { it.initial != null && it.localOwner == user.id }
         pull(user)
-        val candidates = db.items.filter { it.visible(user.id) && it.deleted == null && it.local != null &&
+        // Если дельта уже содержит созданный localId, не нужен повторный
+        // PUT. Завершаем обмен новыми изменениями в этом же цикле.
+        for (row in interrupted) if (db.get(row.id)?.cloud(user.id) != null) publish(user,row.id)
+        val candidates = db.items.filter { it.visible(user.id) && (it.deleted == null || it.trashAccount == user.id) && it.local != null &&
             it.cloud(user.id) == null && user.id !in it.suppressed && user.id !in it.jobs }
         for ((index,candidate) in candidates.withIndex()) {
             context.ensureActive()
             val row = db.get(candidate.id) ?: continue
-            if (row.deleted != null) continue
-            report("Синхронизация текстов",index*100/candidates.size)
+            if (row.deleted != null && row.trashAccount != user.id) continue
+            report("Синхронизация",index*100/candidates.size)
             send(user,row)
         }
     }
@@ -417,12 +577,14 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
         // deleted remote document on the next automatic text sync.
         db.change(row.id) {
             it.copy(cabinet=it.cabinet - user.id, suppressed=it.suppressed + user.id,
-                local=it.local ?: copy.text, localEdited=if (it.local == null) copy.version > 0 else it.localEdited,
+                local=it.local ?: copy.text, localEdited=if (it.local == null) copy.documentVersion > 0 else it.localEdited,
                 deleted=if (both) System.currentTimeMillis() else it.deleted)
         }
     }
 
-    suspend fun transcribe(user: Account,row: Recording,speakers: Boolean,approved: Price?,report: Progress): Price? {
+    internal suspend fun transcribe(user: Account, row: Recording, speakers: Boolean, approved: Price?,
+                                    dictionary: DictationDictionary = DictationDictionary("", ""),
+                                    report: Progress): Price? {
         val existing = row.jobs[user.id]
         if (approved != null) check(approved.account == user.id && approved.job == existing && approved.row == row.id) {
             "Задание изменилось. Снова проверьте стоимость."
@@ -433,7 +595,8 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
             api.upload(user, row, file, speakers, report)
         }.also { job ->
             // Persist first, before any status read, charge or cancellation.
-            db.change(row.id) { it.copy(jobs=it.jobs + (user.id to job)) }
+            db.change(row.id) { it.copy(jobs=it.jobs + (user.id to job),
+                localOwner=if (it.owner == null) user.id else it.localOwner) }
         }
         var consent = approved
         repeat(90) {
@@ -457,7 +620,9 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
                     // Even a lost response must not trigger a second POST.
                     currentCoroutineContext().ensureActive()
                     consent = null
-                    api.start(user,id)
+                    // Сервер сохраняет готовый текст с заменами. При получении
+                    // и синхронизации его повторно через словарь не пропускаем.
+                    api.start(user,id,dictionary)
                     report("Расшифровка в облаке",-1)
                 }
                 "failed","cancelled" -> {

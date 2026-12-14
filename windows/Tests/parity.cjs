@@ -42,11 +42,13 @@ async function main() {
     page.on("console", event => {
       if (event.type() === "error") console.error(event.text().replaceAll(pageUrl, "<local>/"));
     });
-    // Pipe only inference requests through the same C# implementation as WebView2.
+    // The WPF host handles native inference and the optional spelling pass.
     lines.on("line", line => {
-      if (JSON.parse(line).type === "saved") return resolve();
-      if (JSON.parse(line).error) console.error("Native inference:", JSON.parse(line).error);
-      page.evaluate(data => window.nativeReply({data}), JSON.parse(line)).catch(reject);
+      const reply = JSON.parse(line);
+      if (reply.type === "saved") return resolve();
+      if (reply.transcript) return resolve(reply.transcript);
+      if (reply.error) console.error("Native inference:", reply.error);
+      page.evaluate(data => window.nativeReply({data}), reply).catch(reject);
     });
     await page.exposeFunction("receive", message => {
       if (["infer", "pcm", "extracted"].includes(message.type)) host.stdin.write(JSON.stringify(message) + "\n");
@@ -55,7 +57,12 @@ async function main() {
         else page.evaluate(speakers => { void window.runAudio2TXT(speakers); }, mode !== "off").catch(reject);
       }
       if (message.type === "error") reject(new Error(message.message));
-      if (message.type === "result") resolve(message.document);
+      if (message.type === "result") {
+        // Отправляем собранный документ на тот же проход замен, что и в WPF.
+        if (process.env.AUDIO2TXT_TEST_DICTIONARY) {
+          host.stdin.write(JSON.stringify({document: message.document, speakers: mode !== "off"}) + "\n");
+        } else resolve(message.document);
+      }
     });
     await page.addInitScript(() => {
       window.chrome.webview = {

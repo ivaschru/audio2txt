@@ -136,12 +136,18 @@ fun WebView.localOnly(client: WebViewClient) {
 data class Recognized(val document: Transcript, val duration: Long)
 
 class LocalEngine(private val app: Context, private val models: Models) {
-    suspend fun run(file: File, speakers: Boolean, dictation: Boolean, hotwords: String, report: Progress): Recognized {
-        val native = if (dictation && hotwords.isNotEmpty()) NativeDictation(app, models, hotwords) else null
+    internal suspend fun run(file: File, speakers: Boolean, dictation: Boolean,
+                             dictionary: DictationDictionary, report: Progress): Recognized {
+        // Подсказки выбирают декодер независимо от режима. При наличии только
+        // правил написания оставляем обычный WASM, включая обработку наложений.
+        val hotwords = dictionary.hotwords
+        val native = if (hotwords.isNotEmpty()) NativeDictation(app, models, hotwords) else null
         try {
             return execute(file, "window.runAudio2TXT($speakers,$dictation,${native != null})", report, native = native) { msg ->
                 val doc = msg.getJSONObject("document")
-                Recognized(Transcript.read(doc), doc.getLong("duration_ms"))
+                // Замены выполняются на потоке моста один раз после сборки
+                // всех фрагментов, когда уже известны границы говорящих.
+                Recognized(dictionary.apply(Transcript.read(doc), diarized = speakers && !dictation), doc.getLong("duration_ms"))
             }
         } finally {
             if (native != null) withContext(NonCancellable + Dispatchers.IO) { native.close() }
@@ -182,7 +188,7 @@ class LocalEngine(private val app: Context, private val models: Models) {
                         check(result.isActive)
                         obj("result" to checkNotNull(native).recognize(samples)).toString()
                     } catch (_: Exception) {
-                        obj("error" to "Не удалось распознать диктовку с подсказками.").toString()
+                        obj("error" to "Не удалось распознать речь с подсказками.").toString()
                     }
                 }
 

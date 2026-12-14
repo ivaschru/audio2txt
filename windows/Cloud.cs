@@ -24,7 +24,7 @@ internal sealed class CloudHttpException(HttpStatusCode status, string message) 
     public HttpStatusCode Status { get; } = status;
 }
 
-internal sealed class Cloud : ILibraryCloud
+internal sealed class Cloud : IRecordCloud, IDictionaryCloud, IPreferenceCloud
 {
     private const string Client = "audio2txt-windows";
     private const string Native = "/api/v1/macos";
@@ -151,6 +151,46 @@ internal sealed class Cloud : ILibraryCloud
         File.Delete(sessionPath);
     }
 
+    public Task<DictionaryRevision> ReadDictionaryAsync(CloudAccount account) =>
+        SendAsync<DictionaryRevision>(Native + "/dictionary", HttpMethod.Get, account);
+
+    public Task<(DictionaryRevision Current, bool Conflict)> SaveDictionaryAsync(
+        CloudAccount account, DictionaryRevision input) =>
+        SaveRevisionAsync<DictionaryRevision>("/dictionary", HttpMethod.Post, account, input);
+
+    public Task<PreferenceRevision> ReadPreferencesAsync(CloudAccount account) =>
+        SendAsync<PreferenceRevision>(Native + "/preferences", HttpMethod.Get, account);
+
+    public Task<(PreferenceRevision Current, bool Conflict)> SavePreferencesAsync(
+        CloudAccount account, Dictionary<string, object> changes) =>
+        SaveRevisionAsync<PreferenceRevision>("/preferences", HttpMethod.Patch, account, changes);
+
+    private async Task<(T Current, bool Conflict)> SaveRevisionAsync<T>(
+        string path, HttpMethod method, CloudAccount account, object body)
+    {
+        using var request = Request(Native + path, method, account);
+        request.Content = JsonContent.Create(body, options: Library.Json);
+        using var response = await http.SendAsync(request);
+        // Для профиля 409 возвращает текущие значения вместе с ревизией.
+        bool conflict = response.StatusCode == HttpStatusCode.Conflict;
+        if (!conflict) await CheckAsync(response);
+        var snapshot = await response.Content.ReadFromJsonAsync<T>(Library.Json)
+            ?? throw new InvalidDataException("Сервер не вернул настройки.");
+        return (snapshot, conflict);
+    }
+
+    public async Task<CloudEntry?> PatchAsync(string id, Dictionary<string, object?> changes, CloudAccount account)
+    {
+        using var request = Request(Resource(id), HttpMethod.Patch, account);
+        request.Content = JsonContent.Create(changes, options: Library.Json);
+        using var response = await http.SendAsync(request);
+        // При конфликте записи для сравнения потребуется весь документ.
+        if (response.StatusCode == HttpStatusCode.Conflict) return null;
+        await CheckAsync(response);
+        return await response.Content.ReadFromJsonAsync<CloudEntry>(Library.Json)
+            ?? throw new InvalidDataException("Сервер не вернул запись.");
+    }
+
     public Task<LibraryPage> EntriesAsync(CloudAccount account, string query) =>
         SendAsync<LibraryPage>(Native + "/library" + query, HttpMethod.Get, account);
 
@@ -159,7 +199,7 @@ internal sealed class Cloud : ILibraryCloud
 
     public Task<CloudEntry> SaveAsync(Recording item, CloudAccount account) =>
         SendAsync<CloudEntry>(Resource(item.Id.ToString()), HttpMethod.Put, account,
-            new DocumentPayload(item.Title, item.Duration, item.Local, item.RecordedAt));
+            new DocumentPayload(item.Title, item.Duration, item.Local, item.RecordedAt, item.Pending?.TrashedAt));
 
     // Исправляем только метаданные. Повторный PUT затёр бы правки в кабинете.
     public Task<CloudEntry> SetRecordedAtAsync(string id, double recordedAt, CloudAccount account) =>
@@ -183,8 +223,9 @@ internal sealed class Cloud : ILibraryCloud
     public Task<CloudJob> JobAsync(string id, CloudAccount account) =>
         SendAsync<CloudJob>("/api/v1/jobs/" + Uri.EscapeDataString(id), HttpMethod.Get, account);
 
-    public Task<Receipt> StartAsync(string id, CloudAccount account) =>
-        SendAsync<Receipt>(Native + "/jobs/" + Uri.EscapeDataString(id) + "/start", HttpMethod.Post, account);
+    public Task<Receipt> StartAsync(string id, CloudAccount account, TranscriptionDictionary dictionary) =>
+        SendAsync<Receipt>(Native + "/jobs/" + Uri.EscapeDataString(id) + "/start", HttpMethod.Post, account,
+            dictionary.StartPayload());
 
     public async Task<string> UploadAsync(string path, Recording item, bool speakers, CloudAccount account, Action<double> progress)
     {

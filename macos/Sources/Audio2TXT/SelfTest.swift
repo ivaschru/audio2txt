@@ -469,6 +469,7 @@ enum SelfTest {
     }
 
     private static func checkRecordingDates(_ text: Transcript, in directory: URL) throws {
+        try checkSharedSync(text, in: directory)
         let root = directory.appendingPathComponent("recording-dates")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         let owner = "test"
@@ -523,6 +524,60 @@ enum SelfTest {
               let local = updated.items.first(where: { $0.id == original.id }),
               local.title == original.title, local.localText == text, local.links[owner]?.version == 4 else {
             throw AppError.message("Сверка изменила локальный оригинал или потеряла скачанную копию.")
+        }
+    }
+
+    private static func checkSharedSync(_ text: Transcript, in directory: URL) throws {
+        let root = directory.appendingPathComponent("shared-sync")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        let owner = "a"
+        let old = Date(timeIntervalSince1970: 1_700_000_000)
+        var item = Item(title: "До отправки", duration: 5, audioFile: "local.m4a", localText: text)
+        item.beginUpload(owner: owner)
+        guard item.includedInSync(for: owner, automatic: true),
+              !item.includedInSync(for: "b", automatic: true),
+              !item.includedInSync(for: "b", automatic: false) else {
+            throw AppError.message("Запись попала в очередь другого аккаунта.")
+        }
+        item.title = "После отправки"
+        item.enqueue(owner) { $0.title = "После отправки" }
+        let sent = item.pendingEdits![owner]!
+        item.moveToTrash(at: old)
+        item.sharedTrashOwner = owner
+        item.enqueue(owner) { $0.trash = .move(old) }
+        var remote = CloudEntry(id: "server", title: "До отправки", duration: 5000,
+                                created: old.timeIntervalSince1970, recordedAt: nil, needsRecordedAt: nil,
+                                version: 1, audio: false, localId: item.id, documentVersion: 0)
+        item.apply(.init(entry: remote, document: text), owner: owner)
+        guard item.title == "После отправки", item.trashedAt == old, item.sourceAccountID == owner else {
+            throw AppError.message("Привязка по localId потеряла правки после сбоя отправки.")
+        }
+        item.acknowledge(sent, owner: owner)
+        guard item.pendingEdits?[owner]?.trash == .move(old), item.pendingEdits?[owner]?.title == nil else {
+            throw AppError.message("Ответ переименования отменил более позднее удаление.")
+        }
+        // Reload the index after a long offline period. A restore on another
+        // device must be applied before deleting the original on this Mac.
+        item.acknowledge(.init(trash: .move(old)), owner: owner)
+        try JSONEncoder().encode([item]).write(to: root.appendingPathComponent("library.json"))
+        let library = Library(libraryRoot: root, restoreAccount: false)
+        library.applyTrashRetention(now: old.addingTimeInterval(2 * Item.trashLifetime))
+        remote.documentVersion = 2
+        try library.applyChanges(owner: owner, metadata: [:],
+                                 documents: [(item.id, CloudDocument(entry: remote, document: text))], removed: [])
+        guard let restored = library.visibleItems.first, restored.audioFile == item.audioFile,
+              restored.sharedTrashOwner == nil, restored.trashExpiresAt == nil else {
+            throw AppError.message("Не восстановилась запись из общей корзины.")
+        }
+        let restore = try LibraryEdit(trash: .restore).body(version: 3)
+        let rename = try sent.body(version: 3)
+        guard (try JSONSerialization.jsonObject(with: restore) as? [String: Any])?["trashedAt"] is NSNull,
+              (try JSONSerialization.jsonObject(with: rename) as? [String: Any])?["trashedAt"] == nil else {
+            throw AppError.message("Переименование изменило корзину.")
+        }
+        let merged = AccountPreferences(textSize: "large").overlay(on: .init(revision: 5, theme: "dark"), base: .init())
+        guard merged == AccountPreferences(revision: 5, theme: "dark", textSize: "large") else {
+            throw AppError.message("Не объединены параллельные изменения разных настроек.")
         }
     }
 

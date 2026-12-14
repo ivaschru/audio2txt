@@ -31,7 +31,7 @@ struct Application {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, SPUUpdaterDelegate {
     private let model = Library()
-    private lazy var dictation = Dictation(models: model.models)
+    private lazy var dictation = Dictation(models: model.models, dictionary: model.dictionary)
     private let onboarding = Onboarding()
     private let mainNavigation = MainWindowNavigation()
     private var canQuit: Bool { model.canQuit && !dictation.inProgress }

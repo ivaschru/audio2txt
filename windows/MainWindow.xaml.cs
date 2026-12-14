@@ -53,7 +53,7 @@ public partial class MainWindow : Window
 
     // Версия относится только к документу из кабинета, даже когда у той же
     // записи одновременно есть локальная автоматическая расшифровка.
-    private bool Edited => Item is { ServerVersion: > 0 } item && ReferenceEquals(Text, item.Cabinet);
+    private bool Edited => Item is { DocumentVersion: > 0 } item && ReferenceEquals(Text, item.Cabinet);
 
     internal MainWindow(Library library)
     {
@@ -64,6 +64,7 @@ public partial class MainWindow : Window
         account = cloud.Restore();
         library.SwitchAccount(account?.AccountId);
         InitializeComponent();
+        App.Theme(library.Preferences);
         var icon = Path.Combine(AppContext.BaseDirectory, "Resources", "Audio2TXT.ico");
         SpeakersBox.IsChecked = library.Preferences.Speakers;
         SpeakersBox.Click += (_, _) => { library.Preferences.Speakers = SpeakersBox.IsChecked == true; library.SaveSettings(); };
@@ -187,6 +188,9 @@ public partial class MainWindow : Window
         {
             var item = Item;
             AccountButton.Content = account?.Email ?? "Войти в Audio2TXT";
+            AccountButton.ToolTip = account?.Email;
+            SyncButton.Visibility = account == null ? Visibility.Collapsed : Visibility.Visible;
+            SyncButton.IsEnabled = !updatingCloud;
             Detail.Visibility = item is null ? Visibility.Collapsed : Visibility.Visible;
             Empty.Visibility = item is null ? Visibility.Visible : Visibility.Collapsed;
             if (item is null) return;
@@ -210,6 +214,7 @@ public partial class MainWindow : Window
             var quote = quotes.GetValueOrDefault(item.Id);
             QuoteButton.Visibility = quote is null ? Visibility.Collapsed : Visibility.Visible;
             QuoteButton.IsEnabled = !working;
+            RefreshDictionaryNotice();
             if (quote?.PriceKopecks is long price) QuoteButton.Content = $"Расшифровать за {price / 100m:0.##} ₽";
             TextControls.Visibility = item.HasTranscript ? Visibility.Visible : Visibility.Collapsed;
             TextMode.Visibility = item.Local is not null && item.Cabinet is not null && !Equivalent(item.Local, item.Cabinet)
@@ -231,15 +236,20 @@ public partial class MainWindow : Window
 
     private bool CanUse(Recording item) => item.VisibleFor(account?.AccountId);
 
+    private int PreferredMode => Item?.Local == null ||
+        Item is { Cabinet: not null, DocumentVersion: > 0 } && Item.Pending?.Document == null ? 1 : 0;
+
     private void AccountChanged()
     {
         StopPlayer();
         library.SwitchAccount(account?.AccountId);
+        App.Theme(library.Preferences);
+        SpeakersBox.IsChecked = library.Preferences.Speakers;
         quotes.Clear();
         _ = CheckAutoSync();
         visible.Refresh();
         if (Item == null && Recordings.Items.Count > 0) Recordings.SelectedIndex = 0;
-        TextMode.SelectedIndex = Item?.Local == null ? 1 : 0;
+        TextMode.SelectedIndex = PreferredMode;
         UpdateText();
     }
 
@@ -252,7 +262,7 @@ public partial class MainWindow : Window
     {
         if (rendering) return;
         StopPlayer();
-        TextMode.SelectedIndex = Item?.Local is not null ? 0 : 1;
+        TextMode.SelectedIndex = PreferredMode;
         Refresh();
     }
 
@@ -335,7 +345,7 @@ public partial class MainWindow : Window
         }
         if (capture is not null || dictation.Busy) return;
         var now = DateTimeOffset.Now;
-        var created = new Recording { Created = now, Title = $"Запись на Windows · {now:dd.MM.yyyy HH:mm}" };
+        var created = new Recording { Created = now, LocalOwner = account?.AccountId, Title = $"Запись на Windows · {now:dd.MM.yyyy HH:mm}" };
         capture = new AudioCapture(library.Folder(created), systemAudio: true);
         capturing = created;
         try { await capture.StartAsync(); EmptyRecord.Content = "Остановить запись"; ShowCapture(); trayStatus.Visible = true; }
@@ -493,9 +503,9 @@ public partial class MainWindow : Window
         {
             Status(engine.IsReady ? "Расшифровка на компьютере…" : "Загрузка локального движка и моделей…");
             Transcript document;
-            try { document = await engine.RecognizeAsync(audio, speakers); }
+            try { document = await engine.RecognizeAsync(audio, speakers, new TranscriptionDictionary(library.Preferences)); }
             finally { JobProgress.Visibility = Visibility.Collapsed; }
-            item.Local = document;
+            item.SetLocalText(document);
             item.Duration = document.DurationMs > 0 ? document.DurationMs : Math.Max(item.Duration, document.Cues.Select(x => x.End).DefaultIfEmpty().Max());
             item.Transcribed = DateTimeOffset.Now;
             library.Save();
@@ -519,7 +529,7 @@ public partial class MainWindow : Window
         dialog.Loaded += (_, _) => { Keyboard.Focus(field); field.SelectAll(); };
         dialog.PreviewKeyDown += (_, e) => { if (e.Key == Key.Escape) dialog.DialogResult = false; };
         if (dialog.ShowDialog() != true) return;
-        item.Title = field.Text.Trim();
+        item.Rename(field.Text.Trim());
         library.Save();
         Refresh(true);
     }
@@ -527,11 +537,7 @@ public partial class MainWindow : Window
     private void AccountClick(object sender, RoutedEventArgs e)
     {
         if (account is not { } current) { _ = SignIn(); return; }
-        int count = library.Items.Count(x => !x.Removed && !x.CloudDeleted && x.Local != null &&
-            x.AccountScope == null && x.ServerId == null && x.JobId == null);
         Menu(AccountButton, ("Перейти в кабинет", () => Cloud.Open(cloud.Cabinet)),
-            ("Загрузить из кабинета", () => _ = Sync(true, false)),
-            ($"Загрузить в облако ({count})", () => _ = Sync(false, true)),
             ("Выйти", () => _ = SignOut(current)));
     }
 
@@ -578,13 +584,17 @@ public partial class MainWindow : Window
         });
     }
 
+    private void RefreshDictionaryNotice() =>
+        DictionaryNotice.Visibility = QuoteButton.Visibility == Visibility.Visible &&
+            !new TranscriptionDictionary(library.Preferences).IsEmpty ? Visibility.Visible : Visibility.Collapsed;
+
     private async void ConfirmQuoteClick(object sender, RoutedEventArgs e)
     {
         if (account is not { } current || Item is not { JobId: { } id } item ||
             !CanUse(item) || !quotes.ContainsKey(item.Id)) return;
         await Work(item, async () =>
         {
-            await cloud.StartAsync(id, current);
+            await cloud.StartAsync(id, current, new TranscriptionDictionary(library.Preferences));
             quotes.Remove(item.Id);
             Status("Запись в очереди.");
         });
@@ -609,38 +619,75 @@ public partial class MainWindow : Window
 
     private Task CheckAutoSync() =>
         syncSchedule.TryStart(DateTimeOffset.UtcNow, AutoSyncVisible, updatingCloud)
-            ? Sync(true, true, true) : Task.CompletedTask;
+            ? Sync(automatic: true) : Task.CompletedTask;
 
-    private async Task Sync(bool pull, bool push, bool automatic = false)
+    private async void SyncClick(object sender, RoutedEventArgs e) => await Sync();
+
+    private async Task Sync(bool automatic = false)
     {
         if (updatingCloud || account is not { } current) return;
+        bool Active() => account == current && (!automatic || AutoSyncVisible);
         updatingCloud = true;
+        SyncButton.IsEnabled = false;
+        if (!automatic) Status("Синхронизация…");
+        var selected = Item;
+        var previousText = selected?.Cabinet;
+        var issues = new List<string>();
+        bool conflictNotice = false;
+        // Отсутствие одного маршрута на старом сервере не должно помешать
+        // остальным операциям. Ручной запуск сообщает о частичном результате.
+        async Task Attempt(string area, Func<Task> operation)
+        {
+            if (!Active()) return;
+            try { await operation(); }
+            catch (Exception ex) { issues.Add(area + " — " + ex.Message); }
+        }
         try
         {
-            if (pull)
+            await Attempt("Словарь", () => library.SyncDictionaryAsync(cloud, current, Active));
+            await Attempt("Настройки", async () =>
             {
-                // Один протокол для кнопки и таймера. Если во время загрузки
-                // окно ушло в трей, следующий проход продолжит со старого курсора.
-                if (!await library.PullAsync(cloud, current, () => !automatic || AutoSyncVisible, busy))
-                    return;
-                if (Item == null && Recordings.Items.Count > 0) Recordings.SelectedIndex = 0;
-            }
-            if (push)
-            {
-                var candidates = library.Items.Where(x => !x.Removed && !x.CloudDeleted && x.Local is not null &&
-                    CanUse(x) && x.AccountScope == null && x.ServerId is null && x.JobId is null).ToArray();
-                foreach (var item in candidates)
+                var before = PreferenceRevision.From(library.Preferences);
+                if (await library.SyncPreferencesAsync(cloud, current, Active))
                 {
-                    if (automatic && !AutoSyncVisible) return;
-                    if (item.Removed || item.ServerId != null || item.JobId != null || item.CloudDeleted || !busy.Add(item.Id)) continue;
-                    try { await Push(item, current); }
-                    finally { busy.Remove(item.Id); }
+                    conflictNotice = true;
+                    issues.Add("Настройки изменили на двух устройствах. При совпадении полей оставлены значения из кабинета.");
                 }
-            }
-            if (!automatic) Status("Синхронизация завершена.");
+                if (before == PreferenceRevision.From(library.Preferences)) return;
+                App.Theme(library.Preferences);
+                SpeakersBox.IsChecked = library.Preferences.Speakers;
+            });
+            // Сначала отправляем сохранённые на ПК изменения. При конфликте
+            // сохраняем отдельный вариант на ПК, затем принимаем снимок кабинета.
+            await Attempt("Отправка записей", async () =>
+            {
+                int conflicts = await library.PushChangesAsync(cloud, current, Active, busy);
+                if (conflicts > 0)
+                {
+                    conflictNotice = true;
+                    issues.Add($"Есть правки на двух устройствах. Сохранено на ПК без замены в кабинете — {conflicts}.");
+                }
+            });
+            await Attempt("Получение записей", async () =>
+            {
+                if (!await library.PullAsync(cloud, current, Active, busy))
+                    issues.Add("Часть записей занята. Повторите синхронизацию.");
+            });
+            if (playing?.Removed == true) StopPlayer();
+            visible.Refresh();
+            if (Item == null && Recordings.Items.Count > 0) Recordings.SelectedIndex = 0;
+            // Обновление из редактора показываем сразу. Переключатель
+            // сохраняет доступ к первому распознаванию на этом ПК.
+            if (selected == Item && selected?.Cabinet != previousText && PreferredMode == 1)
+                TextMode.SelectedIndex = 1;
+            if (issues.Count > 0 && (!automatic || conflictNotice)) Status(string.Join(" ", issues));
+            else if (!automatic) Status("Синхронизация завершена.");
         }
-        catch (Exception ex) { if (!automatic) Status(ex.Message); }
-        finally { updatingCloud = false; Refresh(true); }
+        finally
+        {
+            updatingCloud = false;
+            Refresh(true);
+        }
     }
 
     private async Task CloudTick()
@@ -653,15 +700,16 @@ public partial class MainWindow : Window
         }
         if (updatingCloud || account is not { } current) return;
         // Опрос уже отправленных заданий не зависит от автосинхронизации.
-        if (!library.Items.Any(x => !x.Removed && x.JobId != null && CanUse(x)))
+        if (!library.Items.Any(x => (!x.Removed || x.Pending?.TrashChanged == true) && x.JobId != null && CanUse(x)))
         {
             await CheckAutoSync();
             return;
         }
         updatingCloud = true;
+        SyncButton.IsEnabled = false;
         try
         {
-            foreach (var item in library.Items.Where(x => !x.Removed && x.JobId is not null && CanUse(x)).ToArray())
+            foreach (var item in library.Items.Where(x => (!x.Removed || x.Pending?.TrashChanged == true) && x.JobId is not null && CanUse(x)).ToArray())
             {
                 if (!busy.Add(item.Id)) continue;
                 try
@@ -706,17 +754,21 @@ public partial class MainWindow : Window
     {
         var actions = new List<(string, Action)> { ("Переименовать", () => RenameClick(this, new RoutedEventArgs())) };
         if (library.Audio(item) is { } path) actions.Add(("Показать аудио в Проводнике", () => Explore(path, select: true)));
+        bool shared = account != null && library.Preferences.AutoSyncAccounts.Contains(account.AccountId);
         if (account != null && item.ServerId is { } id && CanUse(item))
         {
             actions.Add(("Открыть в кабинете", () => Cloud.Open(cloud.Editor(id))));
             if (account is not null && !busy.Contains(item.Id))
             {
                 if (item.CloudAudio && library.Audio(item) is null) actions.Add(("Скачать аудио", () => _ = Download(item)));
-                actions.Add(("Удалить из кабинета…", () => _ = RemoveCloud(item, false)));
-                actions.Add(("Удалить с ПК и из кабинета…", () => _ = RemoveCloud(item, true)));
+                if (!shared)
+                {
+                    actions.Add(("Удалить из кабинета…", () => _ = RemoveCloud(item, false)));
+                    actions.Add(("Удалить с ПК и из кабинета…", () => _ = RemoveCloud(item, true)));
+                }
             }
         }
-        if (!busy.Contains(item.Id)) actions.Add(("Удалить с ПК", () => RemoveLocal(item)));
+        if (!busy.Contains(item.Id)) actions.Add((shared ? "Переместить в корзину" : "Удалить с ПК", () => RemoveLocal(item)));
         return actions.ToArray();
     }
 
@@ -746,6 +798,7 @@ public partial class MainWindow : Window
         visible.Refresh();
         if (Item is null && Recordings.Items.Count > 0) Recordings.SelectedIndex = 0;
         Status("Запись перемещена в «Недавно удалённые».");
+        if (AutoSyncVisible) _ = Sync(automatic: true);
         Refresh();
     }
 
@@ -772,7 +825,7 @@ public partial class MainWindow : Window
         panel.Children.Add(new TextBlock { Text = "Записи можно восстановить в течение 7 дней.", TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0,0,0,10) });
         panel.Children.Add(list);
         var restore = new Button { Content = "Восстановить" };
-        var purge = new Button { Content = "Удалить навсегда" };
+        var purge = new Button { Content = "Удалить навсегда с ПК" };
         panel.Children.Add(new WrapPanel { Children = { restore, purge }, Margin = new Thickness(0, 10, 0, 0) });
         restore.Click += (_, _) =>
         {
@@ -780,6 +833,7 @@ public partial class MainWindow : Window
             try { library.SetRemoved(item, false); } catch (Exception ex) { Status(ex.Message); Reload(); return; }
             visible.Refresh();
             Recordings.SelectedItem = item;
+            if (AutoSyncVisible) _ = Sync(automatic: true);
             Reload();
         };
         purge.Click += (_, _) =>
