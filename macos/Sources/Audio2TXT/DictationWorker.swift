@@ -10,6 +10,14 @@ final class DictationWorker {
         let trailingOverlap: Int
     }
 
+    private struct SessionStart: Encodable {
+        struct Dictionary: Encodable {
+            let hints: String
+            let spelling: String
+        }
+        let start: Dictionary
+    }
+
     private struct Reply: Decodable {
         var ready: Bool?
         var text: String?
@@ -29,22 +37,24 @@ final class DictationWorker {
         self.script = script
     }
 
-    func warm(_ done: @escaping (Result<Void, Error>) -> Void) {
-        perform({ try self.open() }, done)
+    func warm(hints: String, spelling: String, _ done: @escaping (Result<Void, Error>) -> Void) {
+        perform({
+            try self.open()
+            let request = SessionStart(start: .init(hints: hints, spelling: spelling))
+            guard try self.exchange(request).ready == true else { throw Self.disconnected }
+        }, done)
     }
 
     func recognize(_ chunk: DictationChunk, done: @escaping (Result<String, Error>) -> Void) {
         perform({
-            try self.open()
-            guard let input = self.input else { throw Self.disconnected }
+            // The serial queue completes warm-up before decoding. A failed
+            // worker must never restart partway through and lose the phrase.
             // JSON keeps the exact overlap sample counts with the PCM. Data's
             // standard base64 encoding preserves the private line protocol.
             let pcm = chunk.samples.withUnsafeBytes { Data($0) }
-            var line = try JSONEncoder().encode(Request(pcm: pcm, leadingOverlap: chunk.leadingOverlap,
-                                                        trailingOverlap: chunk.trailingOverlap))
-            line.append(10)
-            try input.write(contentsOf: line)
-            let response = try self.receive()
+            let request = Request(pcm: pcm, leadingOverlap: chunk.leadingOverlap,
+                                  trailingOverlap: chunk.trailingOverlap)
+            let response = try self.exchange(request)
             guard let text = response.text else { throw Self.disconnected }
             return text
         }, done)
@@ -79,6 +89,14 @@ final class DictationWorker {
         if let input { _ = fcntl(input.fileDescriptor, F_SETNOSIGPIPE, 1) }
         output = stdout.fileHandleForReading
         guard try receive().ready == true else { throw Self.disconnected }
+    }
+
+    private func exchange(_ request: some Encodable) throws -> Reply {
+        guard let input else { throw Self.disconnected }
+        var line = try JSONEncoder().encode(request)
+        line.append(10)
+        try input.write(contentsOf: line)
+        return try receive()
     }
 
     private func receive() throws -> Reply {
