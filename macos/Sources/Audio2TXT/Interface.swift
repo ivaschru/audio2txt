@@ -1067,8 +1067,20 @@ struct SettingsView: View {
         case .dictionary: dictionarySettings
         case .updates:
             UpdatesSettings(updater: updater, schedule: updateSchedule,
-                            canRestart: model.canQuit && !dictation.inProgress, checkForUpdates: checkForUpdates)
+                            captureBlockReason: updateCaptureBlockReason, checkForUpdates: checkForUpdates)
         }
+    }
+
+    private var updateCaptureBlockReason: String? {
+        // A manual Sparkle check can resume an already downloaded update. Keep
+        // the reason in sync with the same capture state that guards the action.
+        if !model.canQuit {
+            if model.recordingStoppedAt != nil { return "Дождитесь сохранения записи, чтобы проверить обновления." }
+            if model.isRecording { return "Проверка обновлений станет доступна после окончания записи." }
+            return "Audio2TXT запускает запись. Проверка обновлений будет доступна после её завершения."
+        }
+        if dictation.inProgress { return "Проверка обновлений станет доступна после завершения диктовки." }
+        return nil
     }
 
     private var generalSettings: some View {
@@ -1227,10 +1239,11 @@ struct SettingsView: View {
 private struct UpdatesSettings: View {
     let updater: SPUUpdater
     @ObservedObject var schedule: UpdateSchedule
-    let canRestart: Bool
+    let captureBlockReason: String?
     let checkForUpdates: () -> Void
     @State private var lastCheck: Date?
     @State private var canCheck = false
+    @State private var updateSessionInProgress = false
     @State private var automaticChecks = false
     @State private var automaticInstallation = false
     @State private var allowsAutomaticInstallation = false
@@ -1248,15 +1261,32 @@ private struct UpdatesSettings: View {
         return "Около \(date.formatted(date: .abbreviated, time: .shortened))"
     }
 
+    private var checkBlockReason: String? {
+        if let captureBlockReason { return captureBlockReason }
+        guard !canCheck else { return nil }
+        // Sparkle can be fetching the feed or downloading a release while
+        // there is no update window to show the user what is happening.
+        return updateSessionInProgress ? "Идёт проверка или загрузка обновления."
+            : "Проверка обновлений сейчас недоступна."
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
             LabeledContent("Версия Audio2TXT", value: version)
             LabeledContent("Последняя проверка", value: lastCheck?.formatted(date: .abbreviated, time: .shortened)
                            ?? "Ещё не проверяли")
             LabeledContent("Следующая автопроверка", value: nextCheckText)
-            Button("Проверить обновления…", action: checkForUpdates)
-                .buttonStyle(ActionButtonStyle(.secondary))
-                .disabled(!canCheck || !canRestart)
+            let reason = checkBlockReason
+            VStack(alignment: .leading, spacing: 6) {
+                Button("Проверить обновления…", action: checkForUpdates)
+                    .buttonStyle(ActionButtonStyle(.secondary))
+                    .disabled(reason != nil)
+                if let reason {
+                    Text(reason)
+                        .audioFont(.caption).foregroundStyle(secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
             Divider()
             Toggle("Проверять обновления автоматически", isOn: Binding(get: { automaticChecks }, set: {
                 updater.automaticallyChecksForUpdates = $0
@@ -1274,6 +1304,7 @@ private struct UpdatesSettings: View {
         // check button, including checks begun from the status menu.
         .onReceive(updater.publisher(for: \.lastUpdateCheckDate)) { lastCheck = $0 }
         .onReceive(updater.publisher(for: \.canCheckForUpdates)) { canCheck = $0 }
+        .onReceive(updater.publisher(for: \.sessionInProgress)) { updateSessionInProgress = $0 }
         .onReceive(updater.publisher(for: \.automaticallyChecksForUpdates)) { automaticChecks = $0 }
         .onReceive(updater.publisher(for: \.automaticallyDownloadsUpdates)) { automaticInstallation = $0 }
         .onReceive(updater.publisher(for: \.allowsAutomaticUpdates)) { allowsAutomaticInstallation = $0 }

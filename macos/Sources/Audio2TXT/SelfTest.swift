@@ -462,8 +462,12 @@ enum SelfTest {
               detector.observe([], recording: false, now: 52) == nil,
               detector.observe(safari, recording: true, now: 54) == nil,
               detector.observe(safari, recording: true, now: 58) == nil,
-              detector.observe(safari, recording: false, now: 60) == .show(safari[0]),
-              detector.observe([], recording: false, now: 62) == .dismiss else {
+              detector.observe(safari, recording: false, now: 60) == nil,
+              detector.observe([], recording: false, now: 62) == nil,
+              detector.observe(safari, recording: false, now: 64) == nil,
+              detector.observe(safari, recording: false, now: 68) == .show(safari[0]),
+              detector.observe(safari, recording: true, now: 70) == .dismiss,
+              detector.observe(safari, recording: false, now: 72) == nil else {
             throw AppError.message("Подсказка звонка нарушила задержку или повторно открылась в том же звонке.")
         }
     }
