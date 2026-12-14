@@ -214,7 +214,6 @@ public partial class MainWindow : Window
             var quote = quotes.GetValueOrDefault(item.Id);
             QuoteButton.Visibility = quote is null ? Visibility.Collapsed : Visibility.Visible;
             QuoteButton.IsEnabled = !working;
-            RefreshDictionaryNotice();
             if (quote?.PriceKopecks is long price) QuoteButton.Content = $"Расшифровать за {price / 100m:0.##} ₽";
             TextControls.Visibility = item.HasTranscript ? Visibility.Visible : Visibility.Collapsed;
             TextMode.Visibility = item.Local is not null && item.Cabinet is not null && !Equivalent(item.Local, item.Cabinet)
@@ -583,10 +582,6 @@ public partial class MainWindow : Window
             Status("Запись отправлена. Проверяем состояние обработки.");
         });
     }
-
-    private void RefreshDictionaryNotice() =>
-        DictionaryNotice.Visibility = QuoteButton.Visibility == Visibility.Visible &&
-            !new TranscriptionDictionary(library.Preferences).IsEmpty ? Visibility.Visible : Visibility.Collapsed;
 
     private async void ConfirmQuoteClick(object sender, RoutedEventArgs e)
     {

@@ -132,6 +132,46 @@ class AccountSyncTest {
         }
     }
 
+    @Test fun dictionarySwitchMigratesAndSyncsIndependentlyOfPersonalRules() {
+        val enabled = DictationDictionary("", "")
+        val disabled = enabled.copy(builtinsEnabled = false)
+        val legacy = obj("revision" to 4, "hints" to "", "spelling" to "")
+        assertEquals(enabled, DictionaryRevision.read(legacy).value)
+        assertEquals(disabled, disabled.merge(enabled, null))
+        assertEquals(disabled, enabled.merge(disabled, null))
+        assertEquals(enabled, enabled.merge(disabled, disabled))
+        assertEquals(enabled, disabled.merge(enabled, disabled))
+
+        val data = mutableMapOf<String,String>()
+        val store = DictionaryStore(data::get) { changes ->
+            for ((k,v) in changes) if (v == null) data.remove(k) else data[k] = v
+        }
+        assertEquals(enabled, store.current(null))
+        store.edit(null,"builtinsEnabled","false")
+        store.signIn("a")
+        store.signIn("b")
+        assertEquals(disabled, store.current("a"))
+        assertEquals(enabled, store.current("b"))
+        // Включение во время синхронизации не теряется при приёме её ответа.
+        store.edit("a","builtinsEnabled","true")
+        val saved = DictionaryRevision(5,disabled.copy(hints = "Вера"))
+        store.accept("a",disabled,saved)
+        assertEquals(saved,store.base("a"))
+        assertEquals(enabled.copy(hints = "Вера"),store.current("a"))
+    }
+
+    @Test fun concurrentRulesWithSameSourceKeepCabinetOrderAndApplyFirstMatch() {
+        val base = DictationDictionary("", "фипо = Старое")
+        val here = base.copy(spelling = "фипо = Локальное")
+        val there = base.copy(spelling = "фипо = Облачное")
+        val document = Transcript(emptyMap(), listOf(Cue(0, 1000, null, "ФИПО.")))
+        for (before in listOf(null, base)) {
+            val merged = here.merge(there,before)
+            assertEquals("фипо = Облачное\nфипо = Локальное",merged.spelling)
+            assertEquals("Облачное.",merged.apply(document,false).cues.single().text)
+        }
+    }
+
     @Test fun dictionaryIsAccountScopedAndPreservesConcurrentChanges() = runBlocking {
         val data = mutableMapOf<String,String>()
         val store = DictionaryStore(data::get) { changes ->

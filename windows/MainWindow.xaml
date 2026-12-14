@@ -110,10 +110,6 @@
                                     <Button x:Name="CloudButton" Click="CloudClick">В облаке</Button>
                                     <Button x:Name="QuoteButton" Visibility="Collapsed" Click="ConfirmQuoteClick">Подтвердить обработку</Button>
                                 </WrapPanel>
-                                <TextBlock x:Name="DictionaryNotice" Visibility="Collapsed"
-                                           Text="При подтверждении цены словарь отправится на сервер Audio2TXT."
-                                           TextWrapping="Wrap" Foreground="{DynamicResource Secondary}"
-                                           FontSize="{DynamicResource SmallSize}" Margin="0,6,0,0"/>
                             </StackPanel>
                         </Expander>
                         </Border>

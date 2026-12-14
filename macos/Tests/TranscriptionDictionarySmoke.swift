@@ -2,14 +2,67 @@ import Foundation
 
 @main
 struct TranscriptionDictionarySmoke {
+    // The short preposition can have no speaker even though its neighbors
+    // both carry the same, only speaker in the recording. Keep source cues
+    // intact, including when a previously synced machine transcript is read.
+    static func checkReadingParagraphs() {
+        func phrase(_ word: String = "в", left: String = "Поставь задачу",
+                    start: Int = 3560, end: Int = 3600, right: Int = 4160,
+                    speaker: String? = "a") -> Transcript {
+            Transcript(speakers: ["a": "Имя", "b": "Имя"], cues: [
+                .init(start: 1680, end: 2960, speaker: "a", text: left),
+                .init(start: start, end: end, speaker: nil, text: word),
+                .init(start: right, end: right + 600, speaker: speaker, text: "Fippo.")
+            ])
+        }
+        let sample = phrase()
+        let joined = Transcript.Cue(start: 1680, end: 4760, speaker: "a", text: "Поставь задачу в Fippo.")
+        precondition(sample.joinedCues == [joined])
+        precondition(sample.withCabinetVersion(0).joinedCues == [joined])
+        precondition(sample.readingParagraphs.flatMap(\.cues) == sample.cues)
+        precondition(phrase(" ЧЕРЕЗ ", right: 5960).readingParagraphs.map(\.text) == ["Поставь задачу ЧЕРЕЗ Fippo."])
+        var dialogue = sample.cues
+        dialogue.append(.init(start: 5000, end: 6000, speaker: "b", text: "Да."))
+        for separate in [sample.withCabinetVersion(1), phrase("да"), phrase("в том"), phrase("в."),
+                         phrase(left: "«Поставь задачу!»"), phrase(start: 2959), phrase(end: 4161),
+                         phrase(right: 5961), phrase(speaker: "b"), phrase(speaker: nil),
+                         Transcript(speakers: sample.speakers, cues: dialogue)] {
+            precondition(separate.joinedCues == separate.cues)
+            precondition(separate.readingParagraphs.count == separate.cues.count)
+        }
+    }
+
     @MainActor static func main() async throws {
+        checkReadingParagraphs()
         let terms = TranscriptionDictionary(hints: "Фиппо\nFippo\n ФИППО \nметка: тест",
                                             spelling: "фипо = Fippo\nFippo = продукт\nпул реквест → pull request")
         precondition(terms.hotwords == "фиппо\nfippo\nметка тест")
-        let empty = try TranscriptionDictionary.empty.cloudStartBody()
-        let body = try terms.cloudStartBody()!
-        let request = try JSONDecoder().decode([String: TranscriptionDictionary].self, from: body)
-        precondition(empty == nil && request == ["dictionary": terms])
+        let disabled = TranscriptionDictionary(hints: "", spelling: "", builtinsEnabled: false)
+        // Check the actual wire keys: a round trip alone would mask an
+        // omitted true via the backwards-compatible decoder.
+        for value in [terms, .empty, disabled] {
+            let body = try value.cloudStartBody()
+            let request = try JSONSerialization.jsonObject(with: body) as! [String: [String: Any]]
+            let snapshot = request["dictionary"]!
+            precondition(snapshot["hints"] as? String == value.hints)
+            precondition(snapshot["spelling"] as? String == value.spelling)
+            precondition(snapshot["builtinsEnabled"] as? Bool == value.builtinsEnabled)
+        }
+
+        // Use the same input for dictation and diarized recordings. Neither
+        // the built-in nor a personal rule may rewrite another rule's output.
+        let sample = Transcript(speakers: [:], cues: [
+            .init(start: 10, end: 100, speaker: "a", text: "ФИПО, Фипо, фипотест. Фиппо.")
+        ])
+        for diarize in [true, false] {
+            let result = TranscriptionDictionary.empty.apply(to: sample, distinguishSpeakers: diarize)
+            precondition(result.cues.first?.text == "Fippo, Fippo, фипотест. Фиппо.")
+            precondition(disabled.apply(to: sample, distinguishSpeakers: diarize) == sample)
+            let override = TranscriptionDictionary(hints: "", spelling: "Фипо = Моё\nМоё = Продукт")
+            precondition(override.apply(to: sample, distinguishSpeakers: diarize).cues.first?.text == "Моё, Моё, фипотест. Фиппо.")
+            let chain = TranscriptionDictionary(hints: "", spelling: "Fippo = Продукт\nФиппо = фипо")
+            precondition(chain.apply(to: sample, distinguishSpeakers: diarize).cues.first?.text == "Fippo, Fippo, фипотест. фипо.")
+        }
 
         // Recreate a word from a real dictation and a phrase spanning chunks.
         // Never feed replacement text back through the same set of rules.
@@ -57,14 +110,39 @@ struct TranscriptionDictionarySmoke {
         precondition(second && server.hints == "remote\nlocal" && server.revision == 3)
         device.select(nil)
         device.select("b")
-        precondition(device.value.isEmpty)
+        precondition(device.value == .empty)
         let restored = DictionarySync(defaults: defaults)
         restored.select("a", transfer: exchange)
         precondition(restored.value == server.value)
         server = .init(.empty, revision: 4)
         let cleared = await restored.sync()
-        precondition(cleared && restored.value.isEmpty)
+        precondition(cleared && restored.value == .empty)
         restored.forget("a")
+
+        // A pre-switch draft and its base both survive the upgrade. A
+        // remote opt-out must win while the old draft changes only text.
+        let legacy = #"{"local":{"hints":"term","spelling":"x = y"},"base":{"revision":4,"hints":"","spelling":""}}"#
+        defaults.set(Data(legacy.utf8), forKey: "transcriptionDictionary.account.legacy")
+        restored.select("legacy", transfer: exchange)
+        precondition(restored.value == .init(hints: "term", spelling: "x = y"))
+        server = .init(disabled, revision: 5)
+        let migrated = await restored.sync()
+        precondition(migrated && server.value == .init(hints: "term", spelling: "x = y", builtinsEnabled: false))
+        let saved = try JSONEncoder().encode(server)
+        let decoded = try JSONDecoder().decode(DictionaryRevision.self, from: saved)
+        precondition(decoded == server)
+
+        // Either side may disable on first sync and re-enable on a later
+        // revision. Editing personal fields cannot reset the switch.
+        precondition(disabled.merged(with: .empty, base: .empty) == disabled)
+        precondition(TranscriptionDictionary.empty.merged(with: disabled, base: .empty) == disabled)
+        precondition(disabled.merged(with: .empty, base: disabled) == .empty)
+        restored.hints = "updated"
+        restored.spelling = ""
+        precondition(!restored.builtinsEnabled)
+        restored.builtinsEnabled = true
+        let enabled = await restored.sync()
+        precondition(enabled && server.value == .init(hints: "updated", spelling: ""))
         print("Dictionary smoke passed")
     }
 }

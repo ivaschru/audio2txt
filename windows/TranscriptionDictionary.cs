@@ -11,10 +11,18 @@ internal sealed class TranscriptionDictionary(Settings settings)
     private readonly string hints = settings.ActiveDictionary.Hints.ReplaceLineEndings("\n");
     private readonly string spelling = settings.ActiveDictionary.Spelling.ReplaceLineEndings("\n");
 
-    // На сервер уходят исходные строки только при подтверждении цены. Без
-    // словаря SendAsync оставляет POST без тела, как у прежних клиентов.
-    internal bool IsEmpty => string.IsNullOrWhiteSpace(hints) && string.IsNullOrWhiteSpace(spelling);
-    internal object? StartPayload() => IsEmpty ? null : new { dictionary = new { hints, spelling } };
+    private readonly bool builtinsEnabled = settings.ActiveDictionary.BuiltinsEnabled;
+    private const string BuiltinSpelling = "фипо = Fippo";
+
+    // Личные правила идут первыми. При совпадении источника и диктовка,
+    // и локальная расшифровка применяют первое правило за один проход.
+    // Заводские строки никогда не попадают в личный редактор и синхронизацию.
+    internal string EffectiveSpelling => !builtinsEnabled ? spelling :
+        spelling.Length == 0 ? BuiltinSpelling : spelling + "\n" + BuiltinSpelling;
+
+    // Пустой снимок тоже важен. Без тела /start возьмёт настройки кабинета,
+    // которые могут отличаться от выбранных для этой расшифровки на ПК.
+    internal object StartPayload() => new { dictionary = new { hints, spelling, builtinsEnabled } };
 
     private static string Words(string phrase) =>
         string.Join(" ", phrase.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
@@ -28,7 +36,7 @@ internal sealed class TranscriptionDictionary(Settings settings)
     internal Transcript Apply(Transcript document, bool speakers)
     {
         var pairs = new List<(string Source, string Target)>();
-        foreach (var line in spelling.Split('\n'))
+        foreach (var line in EffectiveSpelling.Split('\n'))
         {
             var separator = line.IndexOfAny(['=', '→']);
             if (separator < 0) continue;

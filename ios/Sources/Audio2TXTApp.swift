@@ -248,7 +248,7 @@ struct Home: View {
             Button("Отмена", role: .cancel) { library.confirmation = nil }
         } message: {
             if let quote = library.confirmation {
-                Text("Стоимость \(Double(quote.price) / 100, format: .currency(code: "RUB")).\(quote.dictionary.cloudNotice)")
+                Text("Стоимость \(Double(quote.price) / 100, format: .currency(code: "RUB")).")
             }
         }
         .sheet(isPresented: Binding(get: { library.dictation != nil }, set: { if !$0 { library.dictation = nil } })) {
@@ -942,7 +942,12 @@ private struct DictionarySettings: View {
             } header: {
                 Text("Точное написание")
             } footer: {
-                Text("По одной замене на строку. Например, ФИПО = Fippo заменит распознанное «ФИПО» на «Fippo».")
+                Text("По одной замене на строку. Например, пул реквест = pull request.")
+            }
+            Section {
+                Toggle("Встроенный словарь", isOn: $dictionary.builtinsEnabled)
+            } footer: {
+                Text("Заменяет «фипо» на Fippo. Ваши правила имеют приоритет.")
             }
             Section {
                 Text("Словарь работает при диктовке и расшифровке записей. При синхронизации и запуске облачной расшифровки отправим его на audio2txt.ru.")

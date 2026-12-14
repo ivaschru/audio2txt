@@ -133,7 +133,7 @@ struct MainWindowView: View {
             }
             Button("Позже", role: .cancel) {}
         } message: { quote in
-            Text(quote.title + "\nСтоимость по тарифу Audio2TXT — " + (Double(quote.price) / 100).formatted(.currency(code: "RUB")) + quote.dictionary.cloudNotice)
+            Text(quote.title + "\nСтоимость по тарифу Audio2TXT — " + (Double(quote.price) / 100).formatted(.currency(code: "RUB")))
         }
     }
 }
@@ -1131,8 +1131,16 @@ struct SettingsView: View {
                              value: $dictionary.hints)
             Divider()
             dictionaryEditor("Точное написание",
-                             "По одной замене на строку. Например, ФИПО = Fippo заменит распознанное «ФИПО» на «Fippo».",
+                             "По одной замене на строку. Например, пул реквест = pull request.",
                              value: $dictionary.spelling)
+            Divider()
+            VStack(alignment: .leading, spacing: 7) {
+                Toggle("Встроенный словарь", isOn: $dictionary.builtinsEnabled)
+                    .toggleStyle(.switch)
+                    .audioFont(.section, weight: .semibold)
+                Text("Заменяет «фипо» на Fippo. Ваши правила имеют приоритет.")
+                    .audioFont(.caption).foregroundStyle(secondary)
+            }
             Text("Словарь работает при диктовке и расшифровке записей. При синхронизации и запуске облачной расшифровки отправим его на audio2txt.ru.")
                 .audioFont(.caption).foregroundStyle(secondary)
         }

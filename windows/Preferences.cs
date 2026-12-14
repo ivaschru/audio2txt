@@ -141,8 +141,6 @@ public partial class MainWindow
         FinishAssignment();
         SettingsView.Visibility = Visibility.Collapsed;
         SettingsView.Content = null;
-        // Пользователь мог изменить словарь после получения цены.
-        RefreshDictionaryNotice();
         TopBar.Visibility = LibraryView.Visibility = Visibility.Visible;
     }
 
@@ -292,6 +290,9 @@ public partial class MainWindow
                 };
                 body.Children.Add(input);
             }
+            Toggle("Встроенный словарь", prefs.ActiveDictionary.BuiltinsEnabled,
+                value => prefs.ActiveDictionary.BuiltinsEnabled = value);
+            Line("Заменяет «ФИПО» на «Fippo». Ваши правила точного написания имеют приоритет.", true);
             Editor("Подсказки", "Имена и термины, которые модели стоит искать в речи. По одной подсказке на строку.",
                 prefs.ActiveDictionary.Hints, value => prefs.ActiveDictionary.Hints = value);
             Editor("Точное написание", "Заменяет распознанные слова и фразы. По одной замене на строку, например: пул реквест = pull request.",

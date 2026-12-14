@@ -30,6 +30,14 @@ struct Transcript: Codable, Equatable, Sendable {
 // Оба приложения Apple читают один документ. Для чтения и экспорта объединяем
 // части одной фразы, оставляя исходные интервалы в хранилище и синхронизации.
 extension Transcript {
+    // Короткое служебное слово может попасть в зазор между двумя
+    // интервалами диаризации. Не распространяем правило на произвольные
+    // ответы без говорящего, например «да» или «нет».
+    private static let prepositions: Set<String> = [
+        "в", "во", "к", "ко", "с", "со", "у", "о", "об", "из", "на", "по",
+        "за", "от", "до", "для", "под", "при", "без", "про", "над", "через"
+    ]
+
     struct ReadingParagraph {
         let cues: ArraySlice<Cue>
         let text: String
@@ -59,20 +67,42 @@ extension Transcript {
         if editedInCabinet {
             return cues.indices.map { ReadingParagraph(cues: cues[$0...$0], text: cues[$0].text) }
         }
+        // Смотрим на метки реальных реплик, включая старые расшифровки.
+        // В справочнике могут оставаться неиспользуемые имена. Обходим
+        // документ дополнительно только при подходящем разрыве фразы.
+        lazy var singleSpeaker = Set(cues.lazy.compactMap(\.speaker).filter {
+            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }).count == 1
         var result: [ReadingParagraph] = []
         var first = cues.startIndex
+        var joinedPreposition: Int?
         for index in cues.indices {
+            // С обеих сторон предлога уже проверены границы. Сам фрагмент
+            // остаётся в исходном срезе вместе со временем и пустой меткой.
+            if index == joinedPreposition { continue }
             let current = cues[index]
             let text = current.text.trimmingCharacters(in: .whitespacesAndNewlines)
             let nextIndex = index + 1
+            // Кавычка после точки не отменяет границу предложения.
+            let last = text.last { !"»”’\"')]".contains($0) }
             if nextIndex < cues.endIndex, let speaker = current.speaker,
                !speaker.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               speaker == cues[nextIndex].speaker,
-               cues[nextIndex].start - current.end <= 3_000 {
-                // Проверяем только стык. Внутри фрагмента нет таймкода
-                // каждого предложения. Кавычка после точки её не отменяет.
-                let last = text.last { !"»”’\"')]".contains($0) }
-                if last.map({ !".!?…".contains($0) }) ?? true { continue }
+               last.map({ !".!?…".contains($0) }) ?? true {
+                let next = cues[nextIndex]
+                if speaker == next.speaker, next.start - current.end <= 3_000 { continue }
+                // Три секунды считаем на весь зазор, включая предлог.
+                // При наложении или в диалоге нельзя приписать его соседу.
+                if nextIndex + 1 < cues.endIndex,
+                   next.speaker?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true,
+                   Self.prepositions.contains(next.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()),
+                   current.end <= next.start {
+                    let right = cues[nextIndex + 1]
+                    if right.speaker == speaker, next.end <= right.start,
+                       right.start - current.end <= 3_000, singleSpeaker {
+                        joinedPreposition = nextIndex
+                        continue
+                    }
+                }
             }
             // Срез удерживает исходные метки. Соединяем строки ровно один
             // раз на абзац, даже если монолог длинный и без пунктуации.
