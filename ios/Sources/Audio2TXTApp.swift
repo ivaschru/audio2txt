@@ -940,14 +940,18 @@ private struct LibraryScroll<Content: View>: View {
     @ViewBuilder let content: () -> Content
     @State private var distance: CGFloat = 0
     @State private var refreshing = false
-    @ScaledMetric(relativeTo: .footnote) private var threshold: CGFloat = 84
+    // У стрелки и индикатора загрузки одна ось, в 18 пунктах от шапки.
+    // Высота подписи влияет только на порог при крупном системном шрифте.
+    private let indicatorHeight: CGFloat = 36
+    @State private var labelHeight: CGFloat = 0
+    private var threshold: CGFloat { max(84, indicatorHeight + labelHeight + 8) }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(spacing: 0) {
             if refreshing {
                 ProgressView("Синхронизация").labelsHidden()
-                    .frame(height: 36)
+                    .frame(height: indicatorHeight)
             }
             ScrollView {
                 content()
@@ -968,31 +972,34 @@ private struct LibraryScroll<Content: View>: View {
             .overlay(alignment: .top) {
                 if distance > 0, !busy, !refreshing, accountID != nil {
                     let progress = min(1, distance / threshold)
-                    let arrow = Image(systemName: "arrow.clockwise")
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(Palette.accent)
-                        .rotationEffect(.degrees(reduceMotion ? 0 : (progress - 1) * 270))
-                        .accessibilityHidden(true)
-                    // При коротком движении показываем только стрелку.
-                    // SwiftUI измеряет подпись целиком с учётом размера шрифта.
-                    ViewThatFits(in: .vertical) {
-                        VStack(spacing: 6) {
-                            arrow
-                            // Сохраняем геометрию стрелки при смене состояния.
-                            // Подпись и запуск используют один порог.
-                            Text("Отпустите, чтобы синхронизировать тексты с личным кабинетом")
-                                .font(.footnote)
-                                .foregroundStyle(Palette.secondary)
-                                .multilineTextAlignment(.center)
-                                .opacity(distance >= threshold ? 1 : 0)
-                                .accessibilityHidden(distance < threshold)
-                        }
-                        .fixedSize(horizontal: false, vertical: true)
-                        arrow.scaleEffect(min(1, progress * 2.5))
+                    // Сначала центр следует за серединой открывшегося зазора,
+                    // затем остаётся на месте. Подпись всегда под стрелкой.
+                    // Замена всей разметки через ViewThatFits сдвигала центр
+                    // вверх в момент, когда начинал помещаться скрытый текст.
+                    let reveal = min(1, distance / indicatorHeight)
+                    VStack(spacing: 0) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(Palette.accent)
+                            .rotationEffect(.degrees(reduceMotion ? 0 : (progress - 1) * 270))
+                            .scaleEffect(reveal)
+                            .frame(height: indicatorHeight)
+                            .offset(y: (reveal - 1) * indicatorHeight / 2)
+                            .opacity(reveal)
+                            .accessibilityHidden(true)
+                        Text("Отпустите, чтобы синхронизировать тексты с личным кабинетом")
+                            .font(.footnote)
+                            .foregroundStyle(Palette.secondary)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+                                labelHeight = $0
+                            }
+                            .opacity(distance >= threshold ? 1 : 0)
+                            .accessibilityHidden(distance < threshold)
                     }
                     .padding(.horizontal, 18)
-                    .opacity(min(1, progress * 2))
-                    .frame(height: distance)
+                    .frame(maxWidth: .infinity, alignment: .top)
                     .allowsHitTesting(false)
                 }
             }
