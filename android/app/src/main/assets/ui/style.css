@@ -114,8 +114,11 @@ i { font-style:normal; }
 .detail-title { font-size:30px; }
 details summary { cursor:pointer; min-height:42px; padding:9px 0; font-weight:650; }
 .transcript { display:grid; gap:15px; }
-.cue { display:grid; gap:4px; }
+.cue { display:grid; min-width:0; gap:4px; }
 .cue-meta { min-height:26px; gap:10px; color:var(--accent); font-size:13px; }
+.cue-meta b { flex:none; max-width:50%; overflow-wrap:anywhere; }
+.cue-times { overflow-x:auto; }
+.cue-times > * { flex:none; }
 .cue .stamp { min-height:32px; min-width:0; color:inherit; padding-right:4px; font-weight:650; }
 .cue p { user-select:text; line-height:1.5; }
 .segment { background:var(--card); display:grid; grid-template-columns:repeat(2,1fr); gap:3px; border-radius:12px; padding:3px; }

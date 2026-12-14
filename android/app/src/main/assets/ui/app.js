@@ -241,18 +241,37 @@ function actionPanel(row) {
     return details;
 }
 
-function populateCues(root,row,doc) {
+// Границы движка нужны для точного перехода и субтитров. Для чтения
+// собираем отдельное представление, не меняя ни документ, ни его реплики.
+// Сравниваем ID, поскольку одним именем могут подписать разных людей.
+function readingParagraphs(doc) {
+    const paragraphs = [];
+    let previous, current;
+    for (const cue of doc.cues) {
+        const continues = cue.speaker?.trim() && cue.speaker === previous?.speaker
+            && cue.start - previous.end <= 3000
+            && !/[.!?…][»”’"')\]]*$/u.test(previous.text.trimEnd());
+        if (!continues) {
+            current = {name:doc.speakers[cue.speaker] || "", starts:[], parts:[]};
+            paragraphs.push(current);
+        }
+        current.starts.push(cue.start);
+        current.parts.push(cue.text.trim());
+        previous = cue;
+    }
+    return paragraphs.map(({name,starts,parts})=>({name,starts,text:parts.join(" ")}));
+}
+function populateCues(root,row,paragraphs) {
     const filter = transcriptQuery.trim().toLocaleLowerCase("ru");
     let count = 0;
     const fragment = document.createDocumentFragment();
-    for (const cue of doc.cues) {
-        const name = doc.speakers[cue.speaker] || "";
-        if (filter && !(name+" "+cue.text).toLocaleLowerCase("ru").includes(filter)) continue;
+    for (const {name,starts,text} of paragraphs) {
+        if (filter && !(name+" "+text).toLocaleLowerCase("ru").includes(filter)) continue;
         count++;
-        const stamp = row.audio ? btn(clock(cue.start),"stamp",
-            ()=>native("play",{id:row.id,position:cue.start})) : el("span","numeric",clock(cue.start));
-        fragment.append(el("div","cue",el("div","row cue-meta",stamp,name ? el("b",null,name) : null),
-            el("p",null,cue.text)));
+        const stamps = starts.map(position => row.audio ? btn(clock(position),"stamp numeric",
+            ()=>native("play",{id:row.id,position})) : el("span","numeric",clock(position)));
+        fragment.append(el("div","cue",el("div","row cue-meta",el("div","row cue-times",stamps),
+            name ? el("b",null,name) : null),el("p",null,text)));
     }
     if (!count) fragment.append(el("p","muted","Ничего не найдено"));
     root.replaceChildren(fragment);
@@ -261,7 +280,9 @@ function documentPanel(row) {
     if (!row.document) return null;
     const doc = alternative && row.alternative ? row.alternative : row.document;
     const cues = el("div","transcript");
-    populateCues(cues,row,doc);
+    // Поиск по готовому абзацу находит и фразы на стыке двух реплик.
+    const paragraphs = readingParagraphs(doc);
+    populateCues(cues,row,paragraphs);
     const exportBtn = btn("Экспорт","circle",()=>show("export",{row}),"share",true);
     const panel = el("section","stack",el("div","row spread",el("h2",null,"Расшифровка"),exportBtn));
     if (row.alternative) {
@@ -274,7 +295,7 @@ function documentPanel(row) {
         panel.append(tabs);
     }
     panel.append(search(transcriptQuery,"Поиск в расшифровке",v=>{
-        transcriptQuery=v; populateCues(cues,row,doc);
+        transcriptQuery=v; populateCues(cues,row,paragraphs);
     }),cues);
     return panel;
 }

@@ -217,18 +217,12 @@ public partial class MainWindow : Window
         Refresh();
     }
 
-    private sealed record DisplayCue(Cue Cue, string Speaker)
-    {
-        public string Time => Cue.Time;
-        public string Text => Cue.Text;
-    }
-
     private void UpdateText()
     {
         var document = Text;
         if (ReferenceEquals(displayedDocument, document)) return;
         displayedDocument = document;
-        TranscriptRows.ItemsSource = document?.Cues.Select(c => new DisplayCue(c, document.SpeakerName(c))).ToArray();
+        TranscriptRows.ItemsSource = document is null ? null : ReadingParagraph.From(document).ToArray();
     }
 
     private void TextModeChanged(object sender, SelectionChangedEventArgs e)
@@ -382,17 +376,30 @@ public partial class MainWindow : Window
     }
     private void TimeClick(object sender, RoutedEventArgs e)
     {
-        TranscriptRows.SelectedItem = ((Button)sender).DataContext;
-        JumpToCue();
+        var button = (Button)sender;
+        if (TranscriptRows.ContainerFromElement(button) is ListBoxItem row) row.IsSelected = true;
+        JumpToCue((Cue)button.DataContext);
     }
 
-    private void CueClick(object sender, MouseButtonEventArgs e) => JumpToCue();
-    private void CueKey(object sender, KeyEventArgs e) { if (e.Key == Key.Enter) JumpToCue(); }
-    private void JumpToCue()
+    // У кнопки внутри абзаца свой таймкод. Двойной щелчок или Enter на ней
+    // не должен дополнительно перематывать к первой реплике абзаца.
+    private void CueClick(object sender, MouseButtonEventArgs e)
     {
-        if (TranscriptRows.SelectedItem is DisplayCue cue && OpenPlayer())
+        if (e.OriginalSource is FrameworkElement { DataContext: ReadingParagraph paragraph })
+            JumpToCue(paragraph.Cues[0]);
+    }
+
+    private void CueKey(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter && e.OriginalSource is ListBoxItem { DataContext: ReadingParagraph paragraph })
+            JumpToCue(paragraph.Cues[0]);
+    }
+
+    private void JumpToCue(Cue cue)
+    {
+        if (OpenPlayer())
         {
-            player.Position = TimeSpan.FromMilliseconds(cue.Cue.Start);
+            player.Position = TimeSpan.FromMilliseconds(cue.Start);
             player.Play();
             isPlaying = true;
             PlayButton.Content = "Пауза";

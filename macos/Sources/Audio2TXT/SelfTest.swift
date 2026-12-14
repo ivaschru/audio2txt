@@ -78,6 +78,7 @@ enum SelfTest {
         let json = try JSONEncoder().encode(input)
         let decoded = try JSONDecoder().decode(Transcript.self, from: json)
         guard decoded == input else { throw AppError.message("Длинная расшифровка не прошла проверку сохранения.") }
+        try checkReadingParagraphs()
         try checkExport(input)
         try checkCopyTranscriptPath(input, in: directory)
         try checkRemoval(input, in: directory)
@@ -616,6 +617,38 @@ enum SelfTest {
         model.copyTranscriptPath(first, for: invalid, clipboard: clipboard)
         guard clipboard.string(forType: .string) == target.path, model.failure != nil else {
             throw AppError.message("Неудачная запись TXT заменила содержимое буфера обмена.")
+        }
+    }
+
+    private static func checkReadingParagraphs() throws {
+        // Один и тот же заголовок у разных людей не должен скрыть смену
+        // говорящего. Проверяем ещё и срез, который начинается не с нуля.
+        let document = Transcript(speakers: ["a": "Имя", "b": "Имя"], cues: [
+            .init(start: 0, end: 15_000, speaker: "a", text: "Говорил с "),
+            .init(start: 15_021, end: 18_000, speaker: "a", text: " ним."),
+            .init(start: 18_000, end: 19_000, speaker: "a", text: "«Закончил?»"),
+            .init(start: 19_000, end: 20_000, speaker: "a", text: "Ещё"),
+            .init(start: 23_000, end: 24_000, speaker: "a", text: "слово"),
+            .init(start: 27_001, end: 28_000, speaker: "a", text: "После паузы"),
+            .init(start: 28_000, end: 29_000, speaker: "b", text: "Ответ"),
+            .init(start: 29_000, end: 30_000, speaker: nil, text: "Раз"),
+            .init(start: 30_000, end: 31_000, speaker: nil, text: "Два")
+        ])
+        let rows = document.readingParagraphs
+        guard rows.map(\.text) == ["Говорил с ним.", "«Закончил?»", "Ещё слово", "После паузы", "Ответ", "Раз", "Два"],
+              rows.flatMap(\.cues) == document.cues,
+              rows[0].cues.map(\.start) == [0, 15_021],
+              rows[2].cues.map(\.start) == [19_000, 23_000] else {
+            throw AppError.message("Неверные границы абзацев или потеряны таймкоды.")
+        }
+
+        // В субтитрах остаются отдельные интервалы даже для одной фразы.
+        let export = TranscriptExport(document, title: "Тест", includeSpeakers: false, includeTimes: false)
+        let srt = String(decoding: try export.data(for: .srt), as: UTF8.self)
+        let vtt = String(decoding: try export.data(for: .vtt), as: UTF8.self)
+        guard srt.contains("\n2\n00:00:15,021 --> 00:00:18,000"),
+              vtt.contains("\n2\n00:00:15.021 --> 00:00:18.000") else {
+            throw AppError.message("Группировка на экране изменила интервалы субтитров.")
         }
     }
 

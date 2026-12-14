@@ -147,11 +147,6 @@ struct LibraryView: View {
     @State private var tab = TextTab.local
     @State private var removal: PendingRemoval?
     @State private var showRecentlyRemoved = false
-    @AppStorage("exportSpeakers") private var exportSpeakers = true
-    @AppStorage("exportTimes") private var exportTimes = false
-
-    private enum TextTab { case local, cabinet }
-
     private struct RenameDraft {
         let id: UUID
         var title: String
@@ -592,52 +587,60 @@ struct LibraryView: View {
     @ViewBuilder private func transcript(_ item: Item) -> some View {
         let cabinet = model.cabinetText(for: item)
         if let text = (tab == .cabinet ? cabinet ?? item.localText : item.localText ?? cabinet) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Расшифровка").audioFont(.section, weight: .semibold)
-                        .accessibilityAddTraits(.isHeader)
-                    Text("· \(text.cues.count) реплик").audioFont(.callout).foregroundStyle(secondary)
-                    Spacer()
-                    exportMenu(text, item: item)
-                }
-                // A just-synced copy is identical. The picker only adds a
-                // choice when both copies exist and contain different data.
-                if let local = item.localText, let cabinet, local != cabinet {
-                    ActionSegments("Версия", selection: $tab, options: [.local, .cabinet]) {
-                        $0 == .local ? "На Mac" : "Из кабинета"
-                    }.frame(maxWidth: 238)
-                }
-            }.padding(.horizontal, 19).padding(.vertical, 12)
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(text.cues.indices, id: \.self) { i in
-                        let cue = text.cues[i]
-                        HStack(alignment: .top, spacing: 15) {
-                            if item.audioFile != nil {
-                                Button(clockLabel(Double(cue.start) / 1000)) {
-                                    model.seek(item, time: Double(cue.start) / 1000, autoplay: true)
-                                }.buttonStyle(ActionButtonStyle(.timestamp)).help("Слушать с этого места")
-                            } else {
-                                Text(clockLabel(Double(cue.start) / 1000)).foregroundStyle(secondary)
-                            }
-                            VStack(alignment: .leading, spacing: 4) {
-                                if !text.speakers.isEmpty {
-                                    Text(cue.speaker.flatMap { text.speakers[$0] } ?? "Говорящий не определён")
-                                        .audioFont(.caption, weight: .semibold).foregroundStyle(positive)
-                                }
-                                Text(cue.text).audioFont(.body).textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                        }.monospacedDigit().padding(.horizontal, 19).padding(.vertical, 11)
-                        Divider().padding(.horizontal, 19).opacity(0.75)
-                    }
-                }
-            }.id(tab)
+            // Сразу после синхронизации версии совпадают, выбирать пока нечего.
+            TranscriptPanel(model: model, item: item, text: text,
+                            hasVersions: item.localText != nil && cabinet != nil && item.localText != cabinet,
+                            tab: $tab)
         } else {
             ContentUnavailableView("Расшифровки пока нет", systemImage: "text.quote",
                 description: Text("Выберите обработку на Mac или в облаке Audio2TXT."))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+}
+
+private enum TextTab { case local, cabinet }
+
+// Плеер обновляет библиотеку десять раз в секунду. Панель не наблюдает
+// за позицией плеера, поэтому пересобирает абзацы только при изменении
+// своих входных данных. При смене версии текст и его метки меняются вместе.
+private struct TranscriptPanel: View {
+    let model: Library
+    let item: Item
+    let text: Transcript
+    let hasVersions: Bool
+    @Binding var tab: TextTab
+    @AppStorage("exportSpeakers") private var exportSpeakers = true
+    @AppStorage("exportTimes") private var exportTimes = false
+
+    var body: some View {
+        let paragraphs = text.readingParagraphs
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Расшифровка").audioFont(.section, weight: .semibold)
+                    .accessibilityAddTraits(.isHeader)
+                Text("· Абзацев: \(paragraphs.count)").audioFont(.callout).foregroundStyle(secondary)
+                Spacer()
+                exportMenu(text, item: item)
+            }
+            if hasVersions {
+                ActionSegments("Версия", selection: $tab, options: [.local, .cabinet]) {
+                    $0 == .local ? "На Mac" : "Из кабинета"
+                }.frame(maxWidth: 238)
+            }
+        }.padding(.horizontal, 19).padding(.vertical, 12)
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(paragraphs, id: \.cues.startIndex) { paragraph in
+                    TranscriptParagraphRow(paragraph: paragraph, speakers: text.speakers,
+                                           hasAudio: item.audioFile != nil) { time in
+                        model.seek(item, time: time, autoplay: true)
+                    }
+                    Divider().padding(.horizontal, 19).opacity(0.75)
+                }
+            }
+        }
+        .id(tab)
     }
 
     private func exportMenu(_ text: Transcript, item: Item) -> some View {
@@ -661,6 +664,52 @@ struct LibraryView: View {
             Label("Экспорт", systemImage: "square.and.arrow.up")
         }
         .onboardingTarget(.export)
+    }
+}
+
+private struct TranscriptParagraphRow: View {
+    let paragraph: Transcript.ReadingParagraph
+    let speakers: [String: String]
+    let hasAudio: Bool
+    let seek: (Double) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 10) {
+                if !speakers.isEmpty {
+                    Text(paragraph.speaker.flatMap { speakers[$0] } ?? "Говорящий не определён")
+                        .audioFont(.caption, weight: .semibold).foregroundStyle(positive)
+                        .lineLimit(1)
+                }
+                // Все исходные позиции доступны и в длинном монологе. Прокрутка
+                // нужна только когда метки шире панели, например при крупном шрифте.
+                ViewThatFits(in: .horizontal) {
+                    timestamps
+                    ScrollView(.horizontal) { timestamps }
+                }
+            }
+            Text(paragraph.text).audioFont(.body).textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 19).padding(.vertical, 11)
+    }
+
+    private var timestamps: some View {
+        HStack(spacing: 4) {
+            // Индексы среза принадлежат исходной расшифровке. Позиции для
+            // прослушивания сохраняют миллисекунды даже при одинаковых подписях.
+            ForEach(paragraph.cues.indices, id: \.self) { index in
+                let time = Double(paragraph.cues[index].start) / 1000
+                if hasAudio {
+                    Button(clockLabel(time)) { seek(time) }
+                        .buttonStyle(ActionButtonStyle(.timestamp)).help("Слушать с этого места")
+                } else {
+                    Text(clockLabel(time)).audioFont(.callout).foregroundStyle(secondary)
+                        .padding(.horizontal, 5)
+                }
+            }
+        }
+        .monospacedDigit().fixedSize()
     }
 }
 

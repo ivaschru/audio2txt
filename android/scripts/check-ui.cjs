@@ -83,6 +83,57 @@ async function main() {
         assert.equal(await page.locator("img").count(),0);
         await button("00:02").click();
         assert.equal(await page.evaluate(()=>commands.at(-1).position),2300);
+        // Разрез в 15 секунд не дробит фразу на экране. Обе исходные
+        // позиции должны оставаться доступными даже в результатах поиска.
+        const joined = {speakers:{a:"Анна"},cues:[
+            {start:0,end:15000,speaker:"a",text:" Говорили с "},
+            {start:15040,end:21000,speaker:"a",text:" ним вчера. "}
+        ]};
+        await render({...empty,rows:[row],selected:{...full,document:joined,alternative:full.document}});
+        const blocks = page.locator(".cue p");
+        assert.deepEqual(await blocks.allTextContents(),["Говорили с ним вчера."]);
+        assert.deepEqual(await page.locator(".cue-meta b").allTextContents(),["Анна"]);
+        const findText = page.getByRole("searchbox",{name:"Поиск в расшифровке"});
+        await findText.fill("С НИМ");
+        assert.equal(await blocks.count(),1);
+        for (const [label,position] of [["00:00",0],["00:15",15040]]) {
+            await button(label).click();
+            assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"play",id:row.id,position});
+        }
+        await button("Из кабинета").click();
+        assert.equal(await blocks.count(),0);
+        await findText.fill("");
+        assert.deepEqual(await blocks.allTextContents(),["Привет <img>"]);
+        await button("На Android").click();
+        assert.deepEqual(await page.evaluate(()=>state.selected.document),joined);
+
+        // Два одинаковых имени не гарантируют один голос. Пустая
+        // метка и конец фразы также сохраняют границу между репликами.
+        const cues = [
+            [0,100,"a","Начало"], [3100,3200,"a","продолжение"],
+            [6201,6300,"a","Пауза"], [6300,6500,"b","Другой"],
+            [6500,6600,null,"Без"], [6600,6700,null,"метки"],
+            [6700,6800,"a","«Готово!» "], [6800,6900,"a","Да?"],
+            [6900,7000,"a","Да…"], [7000,7100,"a","Конец."], [7100,7200,"a","Дальше"]
+        ].map(([start,end,speaker,text])=>({start,end,speaker,text}));
+        const sample = {speakers:{a:"Анна",b:"Анна"},cues};
+        await render({...empty,rows:[row],selected:{...cloudOnly,document:sample}});
+        assert.deepEqual(await blocks.allTextContents(),["Начало продолжение","Пауза","Другой",
+            "Без","метки","«Готово!»","Да?","Да…","Конец.","Дальше"]);
+        assert.equal(await page.locator(".cue-times button").count(),0);
+        assert.equal(await page.locator(".cue-times span").count(),cues.length);
+        // При длинном монологе прокручиваются только таймкоды.
+        // Метка говорящего остаётся видимой в узком окне.
+        const long = {speakers:{a:"Говорящий 1"},cues:Array.from({length:20},(_,i)=>({
+            start:i*15000,end:(i+1)*15000,speaker:"a",text:"слово"
+        }))};
+        await render({...empty,dark:true,rows:[row],selected:{...full,duration:300000,document:long}});
+        assert.equal(await blocks.count(),1);
+        assert(await page.locator(".cue-times").evaluate(el=>el.scrollWidth>el.clientWidth));
+        await button("04:45").click();
+        assert.equal(await page.evaluate(()=>commands.at(-1).position),285000);
+        assert(await page.locator("main").evaluate(el=>el.scrollWidth===el.clientWidth));
+        await render({...empty,rows:[row],selected:full});
         await button("Экспорт").click();
         for(const format of ["TXT","DOCX","PDF","CSV","JSON","SRT","VTT"]) {
             await button(format).click();

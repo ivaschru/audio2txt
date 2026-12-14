@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - ios/**
+      - macos/Sources/Audio2TXT/Transcript.swift
       - android/**
       - windows/**
       - shared/transcription/**
@@ -12,6 +13,7 @@ on:
     branches: [main]
     paths:
       - ios/**
+      - macos/Sources/Audio2TXT/Transcript.swift
       - android/**
       - windows/**
       - shared/transcription/**
