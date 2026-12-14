@@ -334,10 +334,10 @@ class MainActivity : Activity() {
             "erase" -> app.erase(id)
             "models" -> app.getModels()
             "transcribe" -> app.transcribe(id,speakers)
-            "cancelWork" -> app.cancelWork()
+            "cancelWork" -> app.cancelWork(request.getString("ticket"))
             "setting" -> app.setting(request.getString("name"),request)
             "dismiss" -> app.clearMessage()
-            "clearPrice" -> app.clearQuote()
+            "clearPrice" -> app.clearQuote(id,request.getString("token"))
             "clearDictation" -> app.clearDictation()
             "login" -> browser(app.beginLogin())
             "logout" -> app.logout()
@@ -348,7 +348,7 @@ class MainActivity : Activity() {
             "exportAudio" -> exportAudio(id, request.optBoolean("save"))
             "deleteCloud" -> app.deleteCloud(id,request.getBoolean("both"))
             "cloud" -> app.cloud(id,speakers)
-            "pay" -> app.cloud(id,speakers,approve=true)
+            "pay" -> app.cloud(id,speakers,request.getString("token"))
             "copy" -> clip(app.exporter(id,prefer).plain)
             "copyDictation" -> { clip(app.snapshot().getString("dictation")); app.clearDictation() }
             "shareDictation" -> {

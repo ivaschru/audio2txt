@@ -20,6 +20,12 @@ struct MenuSmoke {
         app.setActivationPolicy(.accessory)
         Task { @MainActor in
             do {
+                // Exercise AppKit in the existing GUI smoke host. Returning
+                // to accessory mode must not prevent a subsequent reopen.
+                for open in [true, true, false, true, false] {
+                    ApplicationMenu.setLibraryOpen(open)
+                    precondition(app.activationPolicy() == (open ? .regular : .accessory))
+                }
                 try await run()
                 try await checkAppShortcuts()
                 print("Native menu smoke passed.")

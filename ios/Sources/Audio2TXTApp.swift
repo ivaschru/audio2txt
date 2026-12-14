@@ -239,18 +239,6 @@ struct Home: View {
             Button("Удалить", role: .destructive) { if let item = eraseItem { library.erase(item) }; eraseItem = nil }
             Button("Отмена", role: .cancel) { eraseItem = nil }
         } message: { Text(eraseItem?.title ?? "") }
-        .alert("Запустить облачную расшифровку?", isPresented: Binding(get: { library.confirmation != nil }, set: { if !$0 { library.confirmation = nil } })) {
-            Button("Расшифровать") {
-                guard let quote = library.confirmation, let item = library.item(quote.id) else { return }
-                library.confirmation = nil
-                Task { await library.cloudTranscribe(item, for: quote.accountID, confirmed: quote) }
-            }
-            Button("Отмена", role: .cancel) { library.confirmation = nil }
-        } message: {
-            if let quote = library.confirmation {
-                Text("Стоимость \(Double(quote.price) / 100, format: .currency(code: "RUB")).")
-            }
-        }
         .sheet(isPresented: Binding(get: { library.dictation != nil }, set: { if !$0 { library.dictation = nil } })) {
             NavigationStack {
                 ScrollView {
@@ -334,7 +322,8 @@ struct Home: View {
                         HStack(spacing: 6) {
                             Text(clock(item.duration))
                             Text("·").accessibilityHidden(true)
-                            Text(library.running[item.id] ?? item.created.formatted(date: .abbreviated, time: .shortened))
+                            Text(library.running[item.id] ?? library.cloudStatus[item.id]?.summary
+                                 ?? item.created.formatted(date: .abbreviated, time: .shortened))
                         }.font(.caption).foregroundStyle(Palette.secondary)
                     }
                     Spacer(minLength: 4)
@@ -537,7 +526,14 @@ private struct RecordingDetail: View {
                 }
                 if let busy = library.running[item.id] {
                     HStack(spacing: 10) { ProgressView(); Text(busy).font(.subheadline) }.frame(minHeight: 44)
-                } else if item.audioFile != nil { recognition }
+                } else if case .priced(let quote) = library.cloudStatus[item.id] {
+                    priceConfirmation(quote)
+                } else {
+                    if case .message(let text) = library.cloudStatus[item.id] {
+                        Text(text).font(.subheadline)
+                    }
+                    if item.audioFile != nil { recognition }
+                }
                 if let transcript = library.text(for: item, preferCabinet: preferCabinet) {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(alignment: .firstTextBaseline) {
@@ -703,6 +699,27 @@ private struct RecordingDetail: View {
         }
     }
 
+    // Каждое подтверждение находится внутри своей карточки. Если цена
+    // другой записи придёт во время нажатия, действие и сумма не изменятся.
+    private func priceConfirmation(_ quote: Library.Quote) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Запустить облачную расшифровку?").font(.headline)
+            Text("Стоимость \(Double(quote.price) / 100, format: .currency(code: "RUB")).")
+            HStack(spacing: 9) {
+                Button("Отмена") { library.dismissQuote(quote) }
+                    .frame(minHeight: 44).buttonStyle(.bordered)
+                Button("Расшифровать") {
+                    Task { await library.cloudTranscribe(item, for: quote.accountID, confirmed: quote) }
+                }
+                .frame(minHeight: 44).buttonStyle(.borderedProminent)
+                .tint(Color(uiColor: Palette.action)).foregroundStyle(.white)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(15)
+        .background(Palette.card, in: RoundedRectangle(cornerRadius: 18))
+    }
+
     private var recognition: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(item.hasText ? "Расшифровать заново" : "Расшифровать").font(.headline)
@@ -711,8 +728,10 @@ private struct RecordingDetail: View {
                 HStack(spacing: 9) { localButton; cloudButton }
                 VStack(spacing: 9) { localButton; cloudButton }
             }
-            Text("Для расчёта стоимости отправим только звук.")
-                .font(.footnote).foregroundStyle(Palette.secondary)
+            if !hasCloudJob {
+                Text("Для расчёта стоимости отправим только звук.")
+                    .font(.footnote).foregroundStyle(Palette.secondary)
+            }
         }.padding(15)
             .background(Palette.card, in: RoundedRectangle(cornerRadius: 18))
     }
@@ -730,6 +749,13 @@ private struct RecordingDetail: View {
             .disabled(library.modelActivity != nil)
     }
 
+    private var hasCloudJob: Bool {
+        guard let id = library.account?.accountId else { return false }
+        // Карточка могла открыться до окончания отправки. Проверяем
+        // актуальную ссылку на задание, в том числе после отмены цены.
+        return library.item(item.id)?.jobs[id] != nil
+    }
+
     private var cloudButton: some View {
         Button {
             guard let account = library.account else {
@@ -738,10 +764,11 @@ private struct RecordingDetail: View {
             }
             // Повторное нажатие проверяет существующее задание. Оплата
             // остаётся отдельным действием после получения точной цены.
-            let upload = item.jobs[account.accountId] == nil ? speakers : nil
+            let upload = hasCloudJob ? nil : speakers
             Task { await library.cloudTranscribe(item, for: account.accountId, uploadWithSpeakers: upload) }
         } label: {
-            Label("В облаке", systemImage: "icloud").frame(maxWidth: .infinity, minHeight: 44)
+            Label(hasCloudJob ? "Проверить статус" : "В облаке", systemImage: "icloud")
+                .frame(maxWidth: .infinity, minHeight: 44)
         }.buttonStyle(.bordered)
     }
 }

@@ -47,7 +47,7 @@ public partial class MainWindow : Window
     private bool updatingCloud;
     private DateTimeOffset nextMaintenance;
     private readonly AutoSyncSchedule syncSchedule = new();
-    private readonly Dictionary<Guid, CloudJob> quotes = [];
+    private readonly CloudJobs jobs;
     private Recording? Item => Recordings.SelectedItem as Recording;
     private Transcript? Text => Item is { } item && TextMode.SelectedIndex == 1 ? item.Cabinet : Item?.Local ?? Item?.Cabinet;
 
@@ -61,6 +61,12 @@ public partial class MainWindow : Window
         scrub = new(player.Pause, SeekTo, PlayWhenReady);
         engine = new LocalEngine(library.EngineDirectory);
         cloud = new Cloud(library.Root);
+        jobs = new CloudJobs(library, busy, item =>
+        {
+            // Проценты остальных записей обновляются через привязку строки.
+            // Их ответы не меняют кнопки и выбранную версию текущего текста.
+            if (Item == item) Refresh(true);
+        });
         account = cloud.Restore();
         library.SwitchAccount(account?.AccountId);
         InitializeComponent();
@@ -208,13 +214,12 @@ public partial class MainWindow : Window
             LocalButton.IsEnabled = audio && !working;
             ProcessingCard.Visibility = audio || item.JobId != null ? Visibility.Visible : Visibility.Collapsed;
             CloudButton.Content = item.JobId == null ? "В облаке" : "Обновить статус";
-            CloudButton.IsEnabled = (audio || item.JobId != null) && !working && !updatingCloud;
+            CloudButton.IsEnabled = (audio || item.JobId != null) && !working;
             RecognizePanel.Header = item.HasTranscript ? "Расшифровать заново" : "Расшифровать";
             if (!preserveExpansion) RecognizePanel.IsExpanded = !item.HasTranscript || item.JobId is not null;
-            var quote = quotes.GetValueOrDefault(item.Id);
-            QuoteButton.Visibility = quote is null ? Visibility.Collapsed : Visibility.Visible;
+            QuoteButton.Visibility = item.Quote is null ? Visibility.Collapsed : Visibility.Visible;
             QuoteButton.IsEnabled = !working;
-            if (quote?.PriceKopecks is long price) QuoteButton.Content = $"Расшифровать за {price / 100m:0.##} ₽";
+            QuoteButton.Content = item.QuoteTitle;
             TextControls.Visibility = item.HasTranscript ? Visibility.Visible : Visibility.Collapsed;
             TextMode.Visibility = item.Local is not null && item.Cabinet is not null && !Equivalent(item.Local, item.Cabinet)
                 ? Visibility.Visible : Visibility.Collapsed;
@@ -244,7 +249,6 @@ public partial class MainWindow : Window
         library.SwitchAccount(account?.AccountId);
         App.Theme(library.Preferences);
         SpeakersBox.IsChecked = library.Preferences.Speakers;
-        quotes.Clear();
         _ = CheckAutoSync();
         visible.Refresh();
         if (Item == null && Recordings.Items.Count > 0) Recordings.SelectedIndex = 0;
@@ -563,36 +567,25 @@ public partial class MainWindow : Window
     private async void CloudClick(object sender, RoutedEventArgs e)
     {
         if (account is not { } current) { await SignIn(); return; }
-        if (Item?.JobId != null) { await CloudTick(); return; }
-        if (Item is not { } item || !CanUse(item) || library.Audio(item) is not { } audio) return;
+        if (Item is not { } item || !CanUse(item)) return;
+        if (item.JobId != null) { await PollJob(item, current); return; }
+        if (library.Audio(item) is not { } audio) return;
         var speakers = SpeakersBox.IsChecked == true;
-        await Work(item, async () =>
+        await jobs.UploadAsync(item, () => CloudAudio.UploadAsync(audio, wave =>
         {
-            item.JobId = await CloudAudio.UploadAsync(audio, wave =>
-            {
-                Status("Извлекаем звуковую дорожку…");
-                return engine.ExtractAudioAsync(audio, wave);
-            }, path =>
-            {
-                Status("Загрузка записи…");
-                return cloud.UploadAsync(path, item, speakers, current, x => Status($"Загрузка записи {x:P0}"));
-            });
-            item.AccountId = current.AccountId;
-            library.Save();
-            Status("Запись отправлена. Проверяем состояние обработки.");
-        });
+            item.CloudStatus = "Извлекаем звуковую дорожку…";
+            return engine.ExtractAudioAsync(audio, wave);
+        }, path =>
+        {
+            item.CloudStatus = "Загрузка записи…";
+            return cloud.UploadAsync(path, item, speakers, current, x => item.CloudStatus = $"Загрузка записи {x:P0}");
+        }));
     }
 
     private async void ConfirmQuoteClick(object sender, RoutedEventArgs e)
     {
-        if (account is not { } current || Item is not { JobId: { } id } item ||
-            !CanUse(item) || !quotes.ContainsKey(item.Id)) return;
-        await Work(item, async () =>
-        {
-            await cloud.StartAsync(id, current, new TranscriptionDictionary(library.Preferences));
-            quotes.Remove(item.Id);
-            Status("Запись в очереди.");
-        });
+        if (account is not { } current || Item is not { } item || !CanUse(item)) return;
+        await jobs.ConfirmAsync(item, id => cloud.StartAsync(id, current, new TranscriptionDictionary(library.Preferences)));
     }
 
     private async void UploadTextClick(object sender, RoutedEventArgs e)
@@ -694,44 +687,17 @@ public partial class MainWindow : Window
             Refresh(true);
         }
         if (updatingCloud || account is not { } current) return;
-        // Опрос уже отправленных заданий не зависит от автосинхронизации.
-        if (!library.Items.Any(x => (!x.Removed || x.Pending?.TrashChanged == true) && x.JobId != null && CanUse(x)))
-        {
-            await CheckAutoSync();
-            return;
-        }
-        updatingCloud = true;
-        SyncButton.IsEnabled = false;
-        try
-        {
-            foreach (var item in library.Items.Where(x => (!x.Removed || x.Pending?.TrashChanged == true) && x.JobId is not null && CanUse(x)).ToArray())
-            {
-                if (!busy.Add(item.Id)) continue;
-                try
-                {
-                    var job = await cloud.JobAsync(item.JobId!, current);
-                    if (job.State == "done")
-                    {
-                        library.Accept(item, await cloud.DocumentAsync(job.JobId, current));
-                        quotes.Remove(item.Id);
-                        Status("Облачная расшифровка готова.");
-                    }
-                    else if (job.State == "priced") quotes[item.Id] = job;
-                    else if (job.State is "failed" or "cancelled")
-                    {
-                        item.JobId = null;
-                        quotes.Remove(item.Id);
-                        library.Save();
-                        Status(job.Message ?? "Облачная расшифровка не завершена.");
-                    }
-                }
-                catch (Exception ex) { if (Item == item) Status(ex.Message); }
-                finally { busy.Remove(item.Id); }
-            }
-        }
-        finally { updatingCloud = false; Refresh(true); }
+        // Каждая запись опрашивается независимо. Даже если сервер медленно
+        // отдаёт один документ, следующий тик подхватит новые задания.
+        // Снимок списка нужен из-за возможного обновления библиотеки во время await.
+        var pending = library.Items.Where(x => (!x.Removed || x.Pending?.TrashChanged == true) &&
+            x.JobId != null && CanUse(x)).ToArray();
+        await Task.WhenAll(pending.Select(item => PollJob(item, current)));
         await CheckAutoSync();
     }
+
+    private Task PollJob(Recording item, CloudAccount current) =>
+        jobs.PollAsync(item, id => cloud.JobAsync(id, current), id => cloud.DocumentAsync(id, current));
 
     private void DetailMenu(object sender, RoutedEventArgs e) { if (Item is { } item) Menu((Button)sender, Actions(item)); }
     private void RecordingMenu(object sender, MouseButtonEventArgs e)

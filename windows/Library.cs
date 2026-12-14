@@ -97,7 +97,17 @@ internal sealed partial class Recording
     [JsonIgnore] public int? ServerVersion { get => Current?.ServerVersion; set => Link.ServerVersion = value; }
     [JsonIgnore] public bool CloudAudio { get => Current?.CloudAudio == true; set => Link.CloudAudio = value; }
     [JsonIgnore] public bool CloudDeleted { get => Current?.CloudDeleted == true; set => Link.CloudDeleted = value; }
-    [JsonIgnore] public string? JobId { get => Current?.JobId; set => Link.JobId = value; }
+    [JsonIgnore] public string? JobId
+    {
+        get => Current?.JobId;
+        set
+        {
+            Link.JobId = value;
+            // Задание может завершиться и через обычную синхронизацию.
+            // Цена предыдущего задания не должна остаться в карточке.
+            ClearCloudStatus();
+        }
+    }
     public bool VisibleFor(string? owner)
     {
         if ((AccountScope ?? LocalOwner) is { } bound) return owner == bound;
@@ -140,7 +150,7 @@ internal sealed partial class Recording
     [JsonIgnore] public bool HasTranscript => Local is not null || Cabinet is not null;
     [JsonIgnore] public string Subtitle => (Created is { } date ? $"{date.ToLocalTime():dd.MM.yyyy HH:mm}  ·  " : "")
         + TimeSpan.FromMilliseconds(Duration).ToString(@"hh\:mm\:ss");
-    [JsonIgnore] public string State => JobId is not null ? "Обработка в облаке" : HasTranscript ? "Готово" : "Аудио";
+    [JsonIgnore] public string State => CloudStatus ?? (HasTranscript ? "Готово" : "Аудио");
 }
 
 // Скрытое окно не синхронизирует библиотеку. Сброс расписания позволяет
@@ -271,7 +281,11 @@ internal sealed partial class Library
                 recording.LocalOwner = owner;
                 assigned = true;
             }
-            recording.AccountId = owner;
+            if (recording.AccountId != owner)
+            {
+                recording.AccountId = owner;
+                recording.ClearCloudStatus();
+            }
         }
         if (assigned) Save();
     }

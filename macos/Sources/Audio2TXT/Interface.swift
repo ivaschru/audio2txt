@@ -124,17 +124,6 @@ struct MainWindowView: View {
         .alert("Audio2TXT", isPresented: Binding(get: { model.failure != nil }, set: { if !$0 { model.failure = nil } })) {
             Button("Закрыть", role: .cancel) { model.failure = nil }
         } message: { Text(model.failure ?? "") }
-        .alert("Облачная расшифровка", isPresented: Binding(get: { model.quote != nil }, set: { if !$0 { model.quote = nil } }),
-               presenting: model.quote) { quote in
-            Button("Запустить") {
-                if let item = model.items.first(where: { $0.id == quote.id }) {
-                    Task { await model.cloudTranscribe(item, confirmed: quote) }
-                }
-            }
-            Button("Позже", role: .cancel) {}
-        } message: { quote in
-            Text(quote.title + "\nСтоимость по тарифу Audio2TXT — " + (Double(quote.price) / 100).formatted(.currency(code: "RUB")))
-        }
     }
 }
 
@@ -406,7 +395,9 @@ struct LibraryView: View {
 
     private func status(_ item: Item) -> String? {
         if let message = model.working[item.id] { return message }
-        if model.hasCloudJob(item) { return "В очереди Audio2TXT" }
+        if model.cloudErrors[item.id] != nil { return "Ошибка расшифровки в облаке" }
+        if model.quote(for: item) != nil { return "Ожидает подтверждения" }
+        if model.hasCloudJob(item) { return "Обновите статус" }
         // The cloud mark already communicates the cabinet link. Keep a text
         // status above it only when the user needs processing feedback.
         if model.remote(item) != nil { return nil }
@@ -532,7 +523,7 @@ struct LibraryView: View {
             let hasText = item.localText != nil || model.cabinetText(for: item) != nil
             // Expose an ongoing cloud job even if a local transcript already
             // exists. A completed recording can otherwise show the text first.
-            if hasText && !working && !model.hasCloudJob(item) {
+            if hasText && !working && !model.hasCloudJob(item) && model.cloudErrors[item.id] == nil {
                 DisclosureGroup("Расшифровать заново") {
                     transcriptionControls(item, working: working, showTitle: false)
                 }
@@ -576,6 +567,8 @@ struct LibraryView: View {
                     ProgressView().controlSize(.small)
                     Text(message).audioFont(.callout).foregroundStyle(secondary)
                 }.accessibilityLabel(message)
+            } else if let error = model.cloudErrors[item.id] {
+                Text(error).audioFont(.callout).foregroundStyle(.red)
             }
         }
         .padding(12)
@@ -589,17 +582,28 @@ struct LibraryView: View {
     @ViewBuilder private func transcriptionButtons(_ item: Item, working: Bool) -> some View {
         Button("На Mac", systemImage: "laptopcomputer") { Task { await model.transcribe(item) } }
             .disabled(working || model.installingModels).help("Расшифровка на этом Mac")
-        Button(model.hasCloudJob(item) ? "Обновить статус" : "В облаке", systemImage: "cloud") {
-            Task {
-                // Sign-in only establishes the account. Upload begins on a
-                // later explicit click so logging in cannot send audio.
-                if model.account == nil { model.signIn() }
-                else { await model.cloudTranscribe(item) }
+        if let quote = model.quote(for: item) {
+            // Inline confirmation keeps a late price from another recording
+            // from replacing the amount or the action under the pointer.
+            Text("Стоимость — " + (Double(quote.price) / 100).formatted(.currency(code: "RUB")))
+            Button("Запустить в облаке") {
+                Task { await model.cloudTranscribe(item, confirmed: quote) }
             }
+            .disabled(working || !model.canStartCloud)
+            Button("Позже") { model.postpone(quote) }
+        } else {
+            Button(model.hasCloudJob(item) ? "Обновить статус" : "В облаке", systemImage: "cloud") {
+                Task {
+                    // Sign-in only establishes the account. Upload begins on a
+                    // later explicit click so logging in cannot send audio.
+                    if model.account == nil { model.signIn() }
+                    else { await model.cloudTranscribe(item) }
+                }
+            }
+            .disabled(working || !model.canStartCloud)
+            .help(model.account == nil ? "Войти в Audio2TXT для серверной расшифровки" :
+                                         "Отправить аудио в выбранный аккаунт Audio2TXT")
         }
-        .disabled(working || model.syncBusy || model.authBusy)
-        .help(model.account == nil ? "Войти в Audio2TXT для серверной расшифровки" :
-                                     "Отправить аудио в выбранный аккаунт Audio2TXT")
     }
 
     @ViewBuilder private func transcript(_ item: Item) -> some View {

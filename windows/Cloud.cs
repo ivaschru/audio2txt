@@ -10,15 +10,6 @@ using System.Text.Json.Serialization;
 
 namespace Audio2TXT;
 
-internal sealed record CloudJob(string JobId, string State, string? Message, long? PriceKopecks)
-{
-    // Match the native Mac client's decoder: the upload and job APIs
-    // have used both camelCase and snake_case response fields.
-    [JsonPropertyName("job_id")]
-    public string? JobSnake { init { if (value is not null) JobId = value; } }
-    [JsonPropertyName("price_kopecks")]
-    public long? PriceSnake { init => PriceKopecks = value; }
-}
 internal sealed class CloudHttpException(HttpStatusCode status, string message) : Exception(message)
 {
     public HttpStatusCode Status { get; } = status;

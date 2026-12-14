@@ -108,8 +108,21 @@
                                 <WrapPanel>
                                     <Button x:Name="LocalButton" Style="{StaticResource Primary}" Click="LocalClick">На этом ПК</Button>
                                     <Button x:Name="CloudButton" Click="CloudClick">В облаке</Button>
-                                    <Button x:Name="QuoteButton" Visibility="Collapsed" Click="ConfirmQuoteClick">Подтвердить обработку</Button>
+                                    <Button x:Name="QuoteButton" Visibility="Collapsed" Click="ConfirmQuoteClick"/>
                                 </WrapPanel>
+                                <TextBlock Text="{Binding SelectedItem.CloudStatus, ElementName=Recordings}"
+                                           Foreground="{DynamicResource Secondary}" FontSize="{DynamicResource SmallSize}"
+                                           TextWrapping="Wrap">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Style.Triggers>
+                                                <Trigger Property="Text" Value="">
+                                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                                </Trigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
                             </StackPanel>
                         </Expander>
                         </Border>

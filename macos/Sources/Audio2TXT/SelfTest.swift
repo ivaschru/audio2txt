@@ -469,6 +469,7 @@ enum SelfTest {
     }
 
     private static func checkRecordingDates(_ text: Transcript, in directory: URL) throws {
+        try checkCloudRequests()
         try checkSharedSync(text, in: directory)
         let root = directory.appendingPathComponent("recording-dates")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
@@ -527,6 +528,48 @@ enum SelfTest {
         }
     }
 
+    private static func checkCloudRequests() throws {
+        var requests = CloudTranscriptions()
+        let a = CloudTranscriptions.Quote(id: UUID(), job: "first", price: 7,
+            dictionary: .init(hints: "A", spelling: ""))
+        let b = CloudTranscriptions.Quote(id: UUID(), job: "second", price: 95,
+            dictionary: .init(hints: "B", spelling: ""))
+        // Delay A until B has a price. Double clicks, stale views, switching
+        // rows and postponing B must never transfer consent to another job.
+        guard requests.begin(a.id, job: nil, confirmed: nil),
+              !requests.begin(a.id, job: nil, confirmed: nil),
+              requests.begin(b.id, job: nil, confirmed: nil) else {
+            throw AppError.message("Облачная загрузка заблокирована или продублирована.")
+        }
+        requests.offer(b)
+        requests.finish(b.id)
+        guard requests.hasActiveRequests else { throw AppError.message("Потерян активный запрос.") }
+        requests.offer(a)
+        requests.finish(a.id)
+        guard !requests.hasActiveRequests, requests.quotes == [a.id: a, b.id: b],
+              !requests.begin(a.id, job: a.job, confirmed: b),
+              !requests.begin(a.id, job: "changed", confirmed: a),
+              requests.begin(a.id, job: a.job, confirmed: a),
+              !requests.begin(a.id, job: a.job, confirmed: a) else {
+            throw AppError.message("Неверное подтверждение цены.")
+        }
+        requests.dismiss(b)
+        guard !requests.begin(b.id, job: b.job, confirmed: b),
+              requests.begin(b.id, job: b.job, confirmed: nil) else {
+            throw AppError.message("Не удалось повторно запросить цену.")
+        }
+        requests.offer(b)
+        requests.finish(b.id)
+        guard requests.begin(b.id, job: b.job, confirmed: b) else {
+            throw AppError.message("Вторая запись не стартовала во время обработки первой.")
+        }
+        requests.finish(a.id)
+        requests.finish(b.id)
+        guard !requests.hasActiveRequests, requests.quotes.isEmpty else {
+            throw AppError.message("После завершения остались незакрытые запросы.")
+        }
+    }
+
     private static func checkSharedSync(_ text: Transcript, in directory: URL) throws {
         let root = directory.appendingPathComponent("shared-sync")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
@@ -548,6 +591,13 @@ enum SelfTest {
         var remote = CloudEntry(id: "server", title: "До отправки", duration: 5000,
                                 created: old.timeIntervalSince1970, recordedAt: nil, needsRecordedAt: nil,
                                 version: 1, audio: false, localId: item.id, documentVersion: 0)
+        // The previous document may be synchronized between quote and start.
+        var awaitingPrice = item
+        awaitingPrice.cloudJobs[owner] = "later"
+        awaitingPrice.apply(.init(entry: remote, document: text), owner: owner)
+        guard awaitingPrice.cloudJobs[owner] == "later" else {
+            throw AppError.message("Синхронизация потеряла задание другой версии записи.")
+        }
         item.apply(.init(entry: remote, document: text), owner: owner)
         guard item.title == "После отправки", item.trashedAt == old, item.sourceAccountID == owner else {
             throw AppError.message("Привязка по localId потеряла правки после сбоя отправки.")

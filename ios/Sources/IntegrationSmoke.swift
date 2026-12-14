@@ -84,6 +84,7 @@ enum IntegrationSmoke {
 
     @MainActor
     static func runAccountDeletion() {
+        checkPendingCloudJobs()
         let local = Transcript(speakers: [:], cues: [.init(start: 0, end: 100, speaker: nil, text: "Локально")])
         let copy = Recording.CabinetCopy(id: "cloud", version: 1, audio: false, text: local)
         var rows = [
@@ -100,6 +101,27 @@ enum IntegrationSmoke {
         precondition(!saved[0].includedInSync(for: "b", automatic: false) && saved[1].cabinet["b"] != nil)
         precondition(saved.allSatisfy { $0.cabinet["a"] == nil && $0.jobs["a"] == nil && !$0.suppressedCabinet.contains("a") })
         try! "PASS".write(to: URL.documentsDirectory.appending(path: "account-smoke.txt"), atomically: true, encoding: .utf8)
+    }
+
+    @MainActor
+    static func checkPendingCloudJobs() {
+        // Пока две записи ожидают подтверждения, синхронизация приносит
+        // предыдущую расшифровку первой. После чтения индекса должны
+        // остаться обе ссылки на новые задания и ссылка второго аккаунта.
+        var rows = [
+            Recording(id: UUID(), title: "Первая", created: .now, duration: 1, audioFile: "one.m4a",
+                      jobs: ["a": "pending-1", "b": "other"]),
+            Recording(id: UUID(), title: "Вторая", created: .now, duration: 1, audioFile: "two.m4a",
+                      jobs: ["a": "pending-2"])
+        ]
+        let expected = rows.map(\.jobs)
+        let old = CloudEntry(id: "old", title: "Первая", duration: 1000, created: 1,
+                             recordedAt: nil, needsRecordedAt: nil, version: 3, audio: false,
+                             localId: rows[0].id, documentVersion: 1)
+        let text = Transcript(speakers: [:], cues: [.init(start: 0, end: 100, speaker: nil, text: "Ранее")])
+        Library.apply(CloudDocument(entry: old, document: text), to: &rows[0], owner: "a")
+        let restored = try! JSONDecoder().decode([Recording].self, from: JSONEncoder().encode(rows))
+        precondition(restored[0].cabinet["a"]?.id == old.id && restored.map(\.jobs) == expected)
     }
 
     @MainActor

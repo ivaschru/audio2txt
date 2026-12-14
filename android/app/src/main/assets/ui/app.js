@@ -96,7 +96,7 @@ function dismiss() {
     const kind = sheet?.kind;
     sheet = null;
     if (dialog.open) dialog.close();
-    if (kind === "price") native("clearPrice");
+    if (kind === "price") native("clearPrice",{id:state.quote.row,token:state.quote.token});
     if (kind === "dictation") native("clearDictation");
     drawAlert();
 }
@@ -181,7 +181,10 @@ function trashLabel(row) {
 function rowButton(row) {
     const item = el("button","item");
     const meta = [clock(row.duration),displayDate.format(new Date(row.created))];
-    if (row.job) meta.push("В облаке");
+    const job = state.cloudJobs?.[row.id];
+    if (job) meta.push(progressLabel(job));
+    else if (row.awaitingPrice) meta.push("Подтвердите стоимость");
+    else if (row.job) meta.push("В облаке");
     if (row.conflicts?.length) meta.push("Разные версии");
     item.append(el("span","item-icon",icon(row.text?"check":"wave")),
         el("span","item-text",el("b",null,row.title),el("small","muted numeric",meta.join(" · "))),
@@ -246,7 +249,7 @@ function home() {
 let pull = null, syncIndicator = null;
 const pullDistance = 72;
 function canPull() {
-    return state.account && !state.selected && !sheet && !state.work && !syncIndicator && main.scrollTop <= 0;
+    return state.account && !state.selected && !sheet && !state.work && !hasCloudJobs() && !syncIndicator && main.scrollTop <= 0;
 }
 function clearPull() {
     pull?.hint.remove();
@@ -394,9 +397,11 @@ function player(row) {
             call("exportAudio",{id:row.id},"Поделиться аудио","secondary fill")));
 }
 
+function hasCloudJobs() { return Object.keys(state.cloudJobs || {}).length > 0; }
 function actionPanel(row) {
     const title = row.text ? "Расшифровать заново" : "Расшифровать";
-    const running = state.work;
+    // Опрос сервера по другой записи не занимает облачную кнопку здесь.
+    const running = state.work || state.cloudJobs?.[row.id];
     if (!row.audio && !row.job && !running) return null;
     const details = el("details","panel");
     details.open = !row.text || redo || !!row.job || running?.row===row.id;
@@ -405,7 +410,7 @@ function actionPanel(row) {
         if (state.giga && (!speakers || state.models)) native("transcribe",{id:row.id,speakers});
         else show("settings");
     });
-    local.disabled = !!running || !row.audio;
+    local.disabled = !!running || hasCloudJobs() || !row.audio;
     const remote = btn(row.job?"Проверить задание":"В облаке","secondary fill",()=>{
         if (state.account) native("cloud",{id:row.id,speakers});
         else show("settings");
@@ -459,12 +464,15 @@ function documentPanel(row) {
     }),cues);
     return panel;
 }
+function progressLabel(work) {
+    return work.label + (work.percent >= 0 ? " · "+work.percent+"%" : "");
+}
 function progressCard(work) {
     const p = el("progress","progress-bar"); p.max=100;
     if (work.percent >= 0) p.value=work.percent;
-    const text = work.label + (work.percent >= 0 ? " · "+work.percent+"%" : "");
+    const text = progressLabel(work);
     return el("div","panel",el("small","muted",text),p,
-        work.cancel ? call("cancelWork",{},"Остановить","quiet small-row") : null);
+        work.cancel ? call("cancelWork",{ticket:work.ticket},"Остановить","quiet small-row") : null);
 }
 function conflictPanel(row) {
     if (!row.conflicts?.length) return null;
@@ -477,10 +485,11 @@ function conflictPanel(row) {
         call("resolve",{id:row.id,keepLocal:false},"Взять из кабинета"));
 }
 function detail(row) {
+    const running = state.cloudJobs?.[row.id] || state.work;
     return el("section","stack",el("h1","detail-title",row.title),
         el("small","muted numeric",displayDate.format(new Date(row.created))+" · "+clock(row.duration)),
         row.audio ? player(row) : row.cloudAudio ? call("downloadAudio",{id:row.id},"Скачать аудио","secondary","download") : null,
-        state.work && state.work.row === row.id ? progressCard(state.work) : null,
+        running?.row === row.id ? progressCard(running) : null,
         conflictPanel(row),actionPanel(row),documentPanel(row));
 }
 function repaint() {
@@ -531,7 +540,7 @@ function group(...nodes) { return el("div","group",...nodes); }
 function drawSheet(force = false) {
     if (!sheet) return;
     const {kind,data} = sheet;
-    if (!force && !(kind === "settings" || kind === "trash" || kind === "export" || kind === "price")) return;
+    if (!force && !(kind === "settings" || kind === "trash" || kind === "export")) return;
     let title, content;
     let done = "Готово";
     const close = command => () => { dismiss(); command(); };
@@ -651,7 +660,7 @@ function drawSheet(force = false) {
             const price = state.quote;
             if (!price) return;
             const confirm = btn("Расшифровать","primary",()=>{
-                sheet=null; dialog.close(); native("pay",{id:price.row,speakers});
+                sheet=null; dialog.close(); native("pay",{id:price.row,token:price.token,speakers});
             });
             content=[el("p",null,"Стоимость "+money.format(price.kopecks/100)+"."),confirm];
             break;
@@ -707,7 +716,10 @@ window.updateNative = value => {
     document.documentElement.classList.toggle("dark",!!value.dark);
     // Session and library transitions drive structural updates. A metering
     // tick must never steal focus from a search field or drag handle.
-    const slim = JSON.stringify({...value,player:undefined,take:value.take && {paused:value.take.paused,dictation:value.take.dictation}});
+    // В открытой записи прогресс соседей не должен пересоздавать поиск
+    // или плеер. Обновляем кнопку локального запуска после последней Job.
+    const cloudJobs = value.selected ? [hasCloudJobs(),value.cloudJobs?.[value.selected.id]] : value.cloudJobs;
+    const slim = JSON.stringify({...value,cloudJobs,player:undefined,take:value.take && {paused:value.take.paused,dictation:value.take.dictation}});
     if (slim!==last) {
         last=slim;
         if (previous.selected?.id !== state.selected?.id) {
@@ -720,7 +732,9 @@ window.updateNative = value => {
                 alternative = !!state.selected?.preferCloud;
         }
         repaint();
-        if (state.quote && !previous.quote) show("price");
+        // Во время подтверждения прогресс другой записи не пересоздаёт
+        // диалог. При изменении цены серверу нужна отдельная команда.
+        if (state.quote && state.quote.token !== previous.quote?.token) show("price");
         else if (state.dictation && !previous.dictation) show("dictation");
         else if ((!state.dictation && sheet?.kind === "dictation") || (!state.quote && sheet?.kind === "price")) {
             sheet=null; dialog.close();
