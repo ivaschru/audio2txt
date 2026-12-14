@@ -780,7 +780,8 @@ private struct RecordingSetupView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var access = RecordingAccess.current
     @State private var askingForMicrophone = false
-    @State private var attemptedSystemRequest = false
+    @State private var returningFromSoundSettings = false
+    @State private var probeID = 0
     @State private var checkingSystemAudio = false
 
     var body: some View {
@@ -813,18 +814,13 @@ private struct RecordingSetupView: View {
                 permissionRow("Звук Mac", icon: "speaker.wave.2", detail: "Звук из других приложений") {
                     if checkingSystemAudio {
                         ProgressView().controlSize(.small).accessibilityLabel("Проверяем доступ к звуку Mac")
-                    } else if model.recordingAccessNeedsRestart {
-                        Text("Нужен перезапуск").audioFont(.callout).foregroundStyle(accent)
                     } else if access.systemAudio {
                         permissionGranted
-                    } else if attemptedSystemRequest {
-                        Button("Открыть настройки") { RecordingAccess.openPrivacySettings("Privacy_ScreenCapture") }
-                            .buttonStyle(ActionButtonStyle(.secondary))
-                            .accessibilityLabel("Открыть настройки записи экрана и звука")
                     } else {
-                        Button("Разрешить", action: requestSystemAudio)
+                        Button(access.issue == nil && access.probeFailure == nil ? "Разрешить" : "Проверить снова",
+                               action: requestSystemAudio)
                             .buttonStyle(ActionButtonStyle(.secondary))
-                            .accessibilityLabel("Разрешить запись звука Mac")
+                            .accessibilityLabel("Проверить доступ к звуку Mac")
                     }
                 }
             }
@@ -832,16 +828,27 @@ private struct RecordingSetupView: View {
             .overlay {
                 RoundedRectangle(cornerRadius: 10).strokeBorder(stroke, lineWidth: 1).allowsHitTesting(false)
             }
-            if model.recordingAccessNeedsRestart {
-                Text("Закройте и снова откройте Audio2TXT, чтобы применить разрешение на запись звука.")
+            if access.issue != nil {
+                Text(access.issue == .restartRequired
+                     ? "macOS показывает, что доступ есть, но не разрешила начать захват. Перезапустите Audio2TXT."
+                     : "macOS не дала Audio2TXT доступ к звуку. Включите приложение в разделе «Запись экрана и системного звука».")
                     .audioFont(.callout).foregroundStyle(secondary)
+                Text("Если переключатель уже включён, удалите Audio2TXT из списка разрешений и через «+» добавьте заново ту копию, которую запускаете. Затем перезапустите приложение.")
+                    .audioFont(.caption).foregroundStyle(secondary)
+                Button("Открыть настройки macOS") {
+                    returningFromSoundSettings = true
+                    RecordingAccess.openPrivacySettings("Privacy_ScreenCapture")
+                }
+                .buttonStyle(ActionButtonStyle(.secondary))
+            } else if let failure = access.probeFailure {
+                Text(failure).audioFont(.callout).foregroundStyle(secondary)
             } else if !access.systemAudio {
                 Text("macOS называет это разрешение «Запись экрана и системного звука». Audio2TXT сохраняет только аудио.")
                     .audioFont(.caption).foregroundStyle(secondary)
             }
             HStack(spacing: 8) {
                 Spacer()
-                if model.recordingAccessNeedsRestart {
+                if access.issue != nil {
                     Button("Позже") { dismiss() }
                         .buttonStyle(ActionButtonStyle(.secondary)).keyboardShortcut(.cancelAction)
                     Button("Перезапустить Audio2TXT", action: restart)
@@ -856,8 +863,35 @@ private struct RecordingSetupView: View {
         .padding(22)
         .frame(width: 500)
         .background(paper).foregroundStyle(ink)
+        .onAppear {
+            if let issue = model.recordingAccessIssue {
+                access.applySystemProbe(.failure(issue))
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            refreshAccess()
+            access.microphone = AVCaptureDevice.authorizationStatus(for: .audio)
+            // The permission prompt itself can reactivate the app. Retry only
+            // after a visit to Settings, never in response to our own prompt.
+            if returningFromSoundSettings {
+                returningFromSoundSettings = false
+                requestSystemAudio()
+            }
+        }
+        .task(id: probeID) {
+            guard probeID > 0 else { return }
+            // Run even if the passive status has not changed. Closing the
+            // sheet cancels the task and discards any late response.
+            let result: Result<Void, Error>
+            do {
+                _ = try await Recorder.captureDisplay()
+                result = .success(())
+            } catch {
+                result = .failure(error)
+            }
+            guard !Task.isCancelled else { return }
+            access.applySystemProbe(result)
+            model.recordingAccessIssue = access.issue
+            checkingSystemAudio = false
         }
     }
 
@@ -884,39 +918,14 @@ private struct RecordingSetupView: View {
         askingForMicrophone = true
         Task {
             _ = await AVCaptureDevice.requestAccess(for: .audio)
-            refreshAccess()
+            access.microphone = AVCaptureDevice.authorizationStatus(for: .audio)
             askingForMicrophone = false
         }
     }
 
     private func requestSystemAudio() {
-        attemptedSystemRequest = true
-        _ = CGRequestScreenCaptureAccess()
-        refreshAccess()
-    }
-
-    private func refreshAccess() {
-        let previous = access
-        let current = RecordingAccess.current
-        access = current
-        if !current.systemAudio { model.recordingAccessNeedsRestart = false }
-        guard current.systemAudio, !previous.systemAudio, attemptedSystemRequest else { return }
-        // The authorization status moves to allowed before every existing
-        // process necessarily sees the grant. Probe the same API as recording
-        // without starting a stream or writing a file.
         checkingSystemAudio = true
-        Task {
-            defer { checkingSystemAudio = false }
-            do {
-                _ = try await Recorder.shareableContent()
-                model.recordingAccessNeedsRestart = false
-            } catch RecordingAccessError.restartRequired {
-                model.recordingAccessNeedsRestart = true
-            } catch {
-                // Other failures belong to the capture action. They do not
-                // establish that an application restart would solve them.
-            }
-        }
+        probeID += 1
     }
 }
 
