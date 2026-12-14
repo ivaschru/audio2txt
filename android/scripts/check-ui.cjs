@@ -116,8 +116,12 @@ async function main() {
         // Обновление доступно до первой записи и при отключённой
         // автосинхронизации, но не гостю и не параллельно текущей задаче.
         const pull = async (delta=100,end="touchEnd")=>{
-            for (const [type,y] of [["touchStart",235],["touchMove",235+delta],[end,null]]) {
-                await touch.send("Input.dispatchTouchEvent",{type,touchPoints:y?[{x:180,y}]:[]});
+            // Начинаем на заголовке текущего экрана. На Linux из-за других
+            // метрик шрифта фиксированная точка в карточке попадала на ползунок.
+            const title = await page.locator("main h1").boundingBox();
+            const x = title.x + title.width/2, start = title.y + title.height/2;
+            for (const [type,y] of [["touchStart",start],["touchMove",start+delta],[end,null]]) {
+                await touch.send("Input.dispatchTouchEvent",{type,touchPoints:y==null?[]:[{x,y}]});
                 if (type==="touchMove" && (delta===30 || end==="touchCancel")) {
                     const verb = delta===30 ? "Потяните" : "Отпустите";
                     assert.equal(await page.locator(".refresh-hint").textContent(),
