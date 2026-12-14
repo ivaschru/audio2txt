@@ -130,11 +130,12 @@ async function main() {
             let shortHeight, shortRotation;
             // Жест с отменой пересекает порог. Проверяем, что сначала открыт
             // лишь небольшой зазор, а стрелка поворачивается при продолжении.
-            for (const distance of end==="touchCancel" ? [30,delta] : [delta]) {
+            for (const distance of end==="touchCancel" ? [30,65,delta] : [delta]) {
                 await swipe("touchMove",distance);
                 if (distance!==30 && end!=="touchCancel") continue;
-                const verb = distance===30 ? "Потяните" : "Отпустите";
+                const verb = distance<72 ? "Потяните" : "Отпустите";
                 assert.equal(await hint.textContent(),verb+", чтобы синхронизировать тексты с личным кабинетом");
+                assert.equal(await hint.getByText(verb, {exact:false}).isVisible(),distance!==30);
                 assert.deepEqual(await page.locator("header").boundingBox(),header);
                 const height = (await hint.boundingBox()).height;
                 assert(height>0);
@@ -147,7 +148,7 @@ async function main() {
                     shortHeight=height;
                     shortRotation=rotation;
                 } else {
-                    assert(height>shortHeight*2);
+                    assert(height>shortHeight);
                     assert.notEqual(rotation,shortRotation);
                 }
             }

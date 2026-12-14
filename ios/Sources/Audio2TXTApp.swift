@@ -966,22 +966,27 @@ private struct LibraryScroll<Content: View>: View {
             .overlay(alignment: .top) {
                 if distance > 0, !busy, !refreshing, accountID != nil {
                     let progress = min(1, distance / threshold)
-                    VStack(spacing: 6) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.title3.weight(.semibold))
-                            .foregroundStyle(Palette.accent)
-                            .rotationEffect(.degrees(reduceMotion ? 0 : (progress - 1) * 270))
-                            .accessibilityHidden(true)
-                        Text(SyncPull.hint(ready: distance >= threshold))
-                            .font(.footnote)
-                            .foregroundStyle(Palette.secondary)
-                            .multilineTextAlignment(.center)
+                    let arrow = Image(systemName: "arrow.clockwise")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(Palette.accent)
+                        .rotationEffect(.degrees(reduceMotion ? 0 : (progress - 1) * 270))
+                        .accessibilityHidden(true)
+                    // При коротком движении показываем только стрелку.
+                    // SwiftUI измеряет подпись целиком с учётом размера шрифта.
+                    ViewThatFits(in: .vertical) {
+                        VStack(spacing: 6) {
+                            arrow
+                            Text(SyncPull.hint(ready: distance >= threshold))
+                                .font(.footnote)
+                                .foregroundStyle(Palette.secondary)
+                                .multilineTextAlignment(.center)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        arrow.scaleEffect(min(1, progress * 2.5))
                     }
                     .padding(.horizontal, 18)
-                    .fixedSize(horizontal: false, vertical: true)
                     .opacity(min(1, progress * 2))
                     .frame(height: distance)
-                    .clipped()
                     .allowsHitTesting(false)
                 }
             }

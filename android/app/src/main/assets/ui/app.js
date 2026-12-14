@@ -189,8 +189,13 @@ main.addEventListener("touchmove",event=>{
     // Раскрываем только зазор в начале списка. Высоту берём по фактическим
     // строкам подсказки, чтобы крупный системный шрифт тоже поместился.
     const fraction = Math.min(1,distance/pullDistance);
-    pull.hint.style.height = (pull.content.offsetHeight*fraction)+"px";
-    pull.arrow.style.transform = "rotate("+(fraction*270-270)+"deg)";
+    // Оставляем последнюю часть движения для смены полной подписи.
+    // Пока строки не помещаются, видна только поворачивающаяся стрелка.
+    const reveal = Math.min(1, fraction / 0.8);
+    const height = pull.content.offsetHeight * reveal;
+    pull.hint.style.height = height+"px";
+    pull.label.style.visibility = reveal === 1 ? "visible" : "hidden";
+    pull.arrow.style.transform = "rotate("+(fraction*270-270)+"deg) scale("+Math.min(1,fraction*2)+")";
 },{passive:false});
 main.addEventListener("touchend",()=>{
     const ready = pull?.ready && canPull();
