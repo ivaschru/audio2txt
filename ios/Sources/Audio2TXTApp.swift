@@ -384,7 +384,7 @@ struct Home: View {
     #if DEBUG
     private var isEngineTest: Bool {
         let arguments = ProcessInfo.processInfo.arguments
-        return arguments.contains("--audio2txt-vad-smoke") || arguments.contains("--audio2txt-overlap-smoke")
+        return arguments.contains("--audio2txt-playback-smoke") || arguments.contains("--audio2txt-vad-smoke") || arguments.contains("--audio2txt-overlap-smoke")
     }
     #endif
 
@@ -394,6 +394,7 @@ struct Home: View {
         if arguments.contains("--audio2txt-overlap-smoke") { await OverlapSmoke.run() }
         if arguments.contains("--audio2txt-vad-smoke") { await DictationSmoke.run() }
         #if targetEnvironment(simulator)
+        if arguments.contains("--audio2txt-playback-smoke") { await IntegrationSmoke.runPlayback(library: library) }
         if arguments.contains("--audio2txt-account-smoke") { IntegrationSmoke.runAccountDeletion() }
         if arguments.contains("--audio2txt-smoke") { await IntegrationSmoke.run(library: library) }
         if arguments.contains("--audio2txt-recording-smoke") { await IntegrationSmoke.runRecordingActivity(library: library) }
@@ -624,10 +625,9 @@ private struct RecordingDetail: View {
             }.buttonStyle(.plain).accessibilityLabel(library.playing == item.id ? "Пауза" : "Воспроизвести")
             VStack(alignment: .leading, spacing: 2) {
                 Slider(value: Binding(get: { library.playbackID == item.id ? library.playbackClock : 0 },
-                    set: { value in
-                        if library.playbackID == item.id { library.seek(value) }
-                        else { library.play(item, from: value) }
-                    }), in: 0...max(1, item.duration))
+                    set: { library.seek(item, to: $0) }),
+                    in: 0...max(1, item.duration),
+                    onEditingChanged: { library.scrub(item, editing: $0) })
                     .accessibilityLabel("Позиция в записи")
                 HStack {
                     Text(clock(library.playbackID == item.id ? library.playbackClock : 0))

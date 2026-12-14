@@ -168,6 +168,23 @@ function drawBottom(row) {
         bottom.replaceChildren(el("div","row",start,btn("Импорт или диктовка","square",()=>show("add"),"plus",true)));
     } else bottom.replaceChildren();
 }
+let drag = null;
+function finishDrag(position = null) {
+    if (!drag) return;
+    const {id,refresh} = drag;
+    drag = null;
+    native("seek",{id,position});
+    // Во время жеста прогресс фоновой обработки мог обновить карточку.
+    // Держим выбранную позицию до ответа MediaPlayer при перерисовке.
+    if (refresh) {
+        repaint();
+        if (position != null) {
+            $("seek").value = position;
+            $("elapsed").textContent = clock(position);
+        }
+    }
+}
+window.addEventListener("blur",()=>finishDrag());
 function drawMeters() {
     if (state.take) {
         const node = bottom.querySelector(".timer");
@@ -181,12 +198,12 @@ function drawMeters() {
     if (state.selected) {
         const p = state.player?.id === state.selected.id ? state.player : null;
         const slider = $("seek");
-        if (slider && document.activeElement !== slider && !slider.matches(":active")) {
+        if (slider && !drag) {
             slider.max = p?.duration || state.selected.duration || 1;
             slider.value = p?.position || 0;
         }
         const at = $("elapsed");
-        if (at) at.textContent = clock(p?.position || 0);
+        if (at && !drag) at.textContent = clock(p?.position || 0);
         const playing = $("play");
         if (playing) {
             playing.setAttribute("aria-label",p?.playing ? "Пауза" : "Воспроизвести");
@@ -202,12 +219,27 @@ function player(row) {
     const seek = el("input");
     seek.type = "range"; seek.id = "seek"; seek.min = 0; seek.max = row.duration || 1; seek.value = 0;
     seek.setAttribute("aria-label","Позиция в записи");
-    seek.addEventListener("input",()=>{const t=$("elapsed"); if(t) t.textContent=clock(Number(seek.value));});
-    seek.addEventListener("change",()=>{
-        native("seek",{id:row.id,position:Number(seek.value)});
-        seek.blur();
-    });
     const elapsed=el("small","numeric","00:00"); elapsed.id="elapsed";
+    // Android получает только начало жеста и итоговую позицию. Пока
+    // двигается ползунок, даже пришедший с опозданием тик не меняет превью.
+    seek.addEventListener("pointerdown",event=>{
+        if (!event.isPrimary || event.button !== 0) return;
+        drag = {id:row.id,pointer:event.pointerId};
+        native("beginSeek",{id:row.id});
+    });
+    seek.addEventListener("input",()=>{
+        const position = Number(seek.value);
+        elapsed.textContent = clock(position);
+        // Клавиатура и службы доступности меняют положение без pointerdown.
+        // Указатель обрабатываем на отпускании, даже если значение не менялось.
+        if (!drag) native("seek",{id:row.id,position});
+    });
+    function finish(event) {
+        if (event.pointerId !== drag?.pointer) return;
+        finishDrag(event.type === "pointerup" ? Number(seek.value) : null);
+    }
+    seek.addEventListener("pointerup",finish);
+    seek.addEventListener("pointercancel",finish);
     return el("div","panel player",el("div","row",play,seek),
         el("div","row spread",elapsed,el("small","numeric",clock(row.duration))),
         el("div","row",
@@ -315,6 +347,16 @@ function detail(row) {
 }
 function repaint() {
     const row = state.selected;
+    // Не заменяем шкалу во время жеста даже при обновлении прогресса
+    // расшифровки. При выходе из записи отменяем незаконченный жест.
+    if (drag) {
+        if (row?.id === drag.id && row.audio) {
+            drag.refresh = true;
+            return;
+        }
+        drag.refresh = false;
+        finishDrag();
+    }
     drawHead(row);
     main.replaceChildren(row ? detail(row) : home());
     if (state.work && !state.work.row && sheet?.kind !== "settings") main.prepend(progressCard(state.work));

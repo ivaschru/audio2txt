@@ -130,7 +130,10 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
     private let models = ModelStore()
     @ObservationIgnored private var recorder: AVAudioRecorder?
     @ObservationIgnored private var player: AVAudioPlayer?
-    @ObservationIgnored private var loadedAudio: UUID?
+    // При первой перемотке плеер загружается без запуска. SwiftUI должен
+    // увидеть смену записи, даже если на обеих позиция равна нулю.
+    private(set) var playbackID: UUID?
+    @ObservationIgnored private var resumeAfterScrub: Bool?
     @ObservationIgnored private var captureTask: Task<Void, Never>?
     @ObservationIgnored private var playerTask: Task<Void, Never>?
     @ObservationIgnored private var syncTask: Task<Void, Never>?
@@ -293,7 +296,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
     func removeFromPhone(_ item: Recording) -> Bool {
         do {
             try change(item.id) { $0.deletedAt = .now }
-            if loadedAudio == item.id { closePlayer() }
+            if playbackID == item.id { closePlayer() }
             return true
         } catch {
             self.error = error.localizedDescription
@@ -324,7 +327,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
                   item.jobs.isEmpty, playing != item.id,
                   let expires = Calendar.current.date(byAdding: .day, value: days, to: saved), expires <= now else { continue }
             report {
-                if loadedAudio == item.id { closePlayer() }
+                if playbackID == item.id { closePlayer() }
                 // Persist the text and the deletion marker before touching the
                 // audio. If iOS interrupts cleanup, the next foreground visit retries it.
                 try change(item.id) {
@@ -580,47 +583,98 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         }
     }
 
-    func play(_ item: Recording, from seconds: Double? = nil) {
-        guard capture == nil else { return }
+    // Выбор позиции до первого Play подготавливает тот же плеер, но
+    // не должен запускать звук. Во время записи сохраняем приоритет микрофона.
+    private func preparePlayer(_ item: Recording) -> AVAudioPlayer? {
+        guard capture == nil else { return nil }
+        if playbackID == item.id { return player }
+        closePlayer()
+        guard let url = audioURL(item) else { return nil }
         do {
-            if loadedAudio != item.id {
-                closePlayer()
-                guard let url = audioURL(item) else { return }
-                try AVAudioSession.sharedInstance().setCategory(.playback)
-                player = try AVAudioPlayer(contentsOf: url)
-                player?.prepareToPlay()
-                player?.delegate = self
-                loadedAudio = item.id
-            }
-            guard let player else { return }
-            if let seconds { player.currentTime = min(player.duration, max(0, seconds)) }
-            else if player.isPlaying {
-                player.pause()
-                playing = nil
-                return
-            }
-            guard player.play() else { throw AppError.message("Не удалось воспроизвести запись.") }
-            playing = item.id
-            playerTask?.cancel()
-            playerTask = Task { [weak self] in
-                while !Task.isCancelled, let self, self.playing == item.id {
-                    self.playbackClock = self.player?.currentTime ?? 0
-                    try? await Task.sleep(for: .milliseconds(150))
-                }
-            }
-        } catch { self.error = error.localizedDescription }
+            try AVAudioSession.sharedInstance().setCategory(.playback)
+            let audio = try AVAudioPlayer(contentsOf: url)
+            audio.prepareToPlay()
+            audio.delegate = self
+            player = audio
+            playbackID = item.id
+            return audio
+        } catch {
+            self.error = error.localizedDescription
+            return nil
+        }
     }
 
-    var playbackID: UUID? { loadedAudio }
-    func seek(_ seconds: Double) {
-        player?.currentTime = seconds
-        playbackClock = seconds
+    private func pausePlayback(_ audio: AVAudioPlayer) {
+        playerTask?.cancel()
+        audio.pause()
+        playbackClock = audio.currentTime
+        playing = nil
     }
+
+    private func startPlayback(_ audio: AVAudioPlayer, id: UUID) {
+        guard audio.play() else {
+            error = "Не удалось воспроизвести запись."
+            return
+        }
+        playing = id
+        playerTask?.cancel()
+        playerTask = Task { [weak self] in
+            while !Task.isCancelled, let self, self.playing == id {
+                self.playbackClock = audio.currentTime
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+        }
+    }
+
+    func play(_ item: Recording, from seconds: Double? = nil) {
+        guard let audio = preparePlayer(item) else { return }
+        // Явная команда плеера или переход по таймкоду заменяет жест.
+        resumeAfterScrub = nil
+        if let seconds { audio.currentTime = min(audio.duration, max(0, seconds)) }
+        else if audio.isPlaying {
+            pausePlayback(audio)
+            return
+        }
+        startPlayback(audio, id: item.id)
+    }
+
+    func scrub(_ item: Recording, editing: Bool) {
+        if editing {
+            guard let audio = preparePlayer(item) else { return }
+            // nil означает отсутствие жеста, false – перемотку на паузе.
+            // Состояние запоминаем до остановки таймера и звука.
+            resumeAfterScrub = audio.isPlaying
+            if audio.isPlaying { pausePlayback(audio) }
+        } else {
+            // Закрытие плеера (например, при удалении) отменяет старый жест.
+            guard playbackID == item.id, let player, let resume = resumeAfterScrub else { return }
+            resumeAfterScrub = nil
+            player.currentTime = playbackClock
+            if resume { startPlayback(player, id: item.id) }
+        }
+    }
+
+    func seek(_ item: Recording, to seconds: Double) {
+        guard let audio = preparePlayer(item) else { return }
+        playbackClock = min(audio.duration, max(0, seconds))
+        // Во время перетаскивания меняется только счётчик. Для единичного
+        // шага без жеста (например, VoiceOver) позиция применяется сразу.
+        if resumeAfterScrub == nil { audio.currentTime = playbackClock }
+    }
+
+    #if DEBUG && targetEnvironment(simulator)
+    // Проверяем фактический декодер отдельно от времени предпросмотра.
+    var playbackProbe: (time: Double, playing: Bool) {
+        (player?.currentTime ?? 0, player?.isPlaying ?? false)
+    }
+    #endif
+
     func closePlayer() {
+        resumeAfterScrub = nil
         playerTask?.cancel()
         player?.stop()
         player = nil
-        loadedAudio = nil
+        playbackID = nil
         playing = nil
         playbackClock = 0
     }
@@ -877,7 +931,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
                 $0.suppressedCabinet.insert(account.accountId)
                 if alsoPhone { $0.deletedAt = .now }
             }
-            if alsoPhone, loadedAudio == item.id { closePlayer() }
+            if alsoPhone, playbackID == item.id { closePlayer() }
             return true
         } catch {
             self.error = error.localizedDescription

@@ -75,7 +75,8 @@
                         <DockPanel x:Name="Player" Margin="0,8,0,4">
                             <Button x:Name="PlayButton" Click="PlayClick">Воспроизвести</Button>
                             <TextBlock x:Name="PlayTime" DockPanel.Dock="Right" MinWidth="109" FontSize="{DynamicResource SmallSize}" TextAlignment="Right" VerticalAlignment="Center"/>
-                            <Slider x:Name="Seek" Margin="4,3" Minimum="0" ValueChanged="SeekChanged"
+                            <Slider x:Name="Seek" Margin="4,3" Minimum="0" Maximum="0" IsMoveToPointEnabled="True"
+                                    ValueChanged="SeekChanged" Thumb.DragStarted="SeekStarted" Thumb.DragCompleted="SeekCompleted"
                                     AutomationProperties.Name="Позиция воспроизведения"/>
                         </DockPanel>
                         <Border x:Name="ProcessingCard" BorderBrush="{DynamicResource Edge}" BorderThickness="1" CornerRadius="12" Margin="0,7,0,12" Padding="10">

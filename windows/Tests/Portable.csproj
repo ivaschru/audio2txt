@@ -7,7 +7,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../GlobalUsings.cs;../Library.cs;../ReadingParagraph.cs;../EngineOrigin.cs;../ModelStore.cs;../DictationChunker.cs;../NativeInference.cs;../AudioMixer.cs;../TranscriptExport.cs;../SelfTest.cs"/>
+    <Compile Include="../GlobalUsings.cs;../Library.cs;../ReadingParagraph.cs;../PlaybackSeek.cs;../EngineOrigin.cs;../ModelStore.cs;../DictationChunker.cs;../NativeInference.cs;../AudioMixer.cs;../TranscriptExport.cs;../SelfTest.cs"/>
   </ItemGroup>
   <ItemGroup>
     <!-- Sherpa bundles the matching ONNX Runtime. Use the managed bindings

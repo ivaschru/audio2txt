@@ -59,6 +59,45 @@ async function main() {
         const full={...row,document:{speakers:{"a":"Анна"},cues:[{start:2300,end:3200,speaker:"a",text:"Привет <img>"}]}};
         const untranscribed={...row,text:false,hasLocal:false};
         await render({...empty,rows:[untranscribed],selected:untranscribed});
+        // Шкала получает реальные события жеста. Во время движения
+        // проверяем поздний тик MediaPlayer, чтобы не потерять превью.
+        const slider=page.getByRole("slider",{name:"Позиция в записи"});
+        const box=await slider.boundingBox();
+        const touch=await page.context().newCDPSession(page);
+        const point=(type,part)=>touch.send("Input.dispatchTouchEvent",{type,touchPoints:
+            part==null ? [] : [{x:box.x+box.width*part,y:box.y+box.height/2}]});
+        const playback={id:row.id,position:2000,duration:row.duration,playing:true};
+        const tick=p=>page.evaluate(player=>window.updateMeters({player}),p);
+        const drain=()=>page.evaluate(()=>commands.splice(0));
+        await tick(playback);
+        await drain();
+        await point("touchStart",0.1);
+        await point("touchMove",0.45);
+        await point("touchMove",0.75);
+        const preview=Number(await slider.inputValue());
+        assert(preview>14000);
+        await render({...empty,rows:[untranscribed],selected:untranscribed,player:playback,
+            work:{row:row.id,label:"Расшифровка",percent:31}});
+        await tick({...playback,playing:false});
+        assert.equal(Number(await slider.inputValue()),preview);
+        assert.equal(await page.locator("#elapsed").textContent(),"00:"+Math.floor(preview/1000));
+        assert.deepEqual(await drain(),[{action:"beginSeek",id:row.id}]);
+        await point("touchEnd");
+        assert.deepEqual(await drain(),[{action:"seek",id:row.id,position:preview}]);
+        assert.equal(Number(await slider.inputValue()),preview);
+        await point("touchStart",0.85);
+        await point("touchCancel");
+        assert.deepEqual(await drain(),[{action:"beginSeek",id:row.id},{action:"seek",id:row.id,position:null}]);
+        await tick(null);
+        await slider.press("End");
+        assert.deepEqual(await drain(),[{action:"seek",id:row.id,position:row.duration}]);
+        await tick(playback);
+        assert.equal(Number(await slider.inputValue()),2000);
+        await page.mouse.move(box.x+box.width*0.1,box.y+box.height/2);
+        await page.mouse.down();
+        await page.mouse.move(box.x+box.width+10,box.y+box.height/2);
+        await page.mouse.up();
+        assert.deepEqual(await drain(),[{action:"beginSeek",id:row.id},{action:"seek",id:row.id,position:row.duration}]);
         for (const [label, expected] of [
             ["Сохранить аудио",{action:"exportAudio",id:row.id,save:true}],
             ["Поделиться аудио",{action:"exportAudio",id:row.id}],

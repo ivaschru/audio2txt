@@ -490,7 +490,9 @@ struct LibraryView: View {
                 .accessibilityLabel(model.playing ? "Пауза" : "Воспроизвести")
                 Text(clockLabel(model.position)).audioFont(.caption, monospacedDigits: true)
                 Slider(value: Binding(get: { min(model.position, item.duration) },
-                                      set: { model.seek(item, time: $0) }), in: 0...max(0.01, item.duration))
+                                      set: { model.setPlaybackPosition(item, time: $0) }),
+                       in: 0...max(0.01, item.duration),
+                       onEditingChanged: { model.editPlaybackPosition(item, editing: $0) })
                     .accessibilityLabel("Позиция воспроизведения")
                 Text(clockLabel(item.duration)).audioFont(.caption, monospacedDigits: true).foregroundStyle(secondary)
             }
