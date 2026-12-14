@@ -92,6 +92,7 @@ public partial class MainWindow
         if (assigning != null) { AssignKey(e); return; }
         if (e.Key == Key.Escape && Tour.IsVisible) CloseStart(sender, e);
         else if (e.Key == Key.Escape && SettingsView.IsVisible) BackToLibrary();
+        else if (e.Key == Key.Escape && trashButton != null) CloseSwipe();
         else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.W) Hide();
         else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.Q) _ = Exit();
         else if (Tour.IsVisible) return;

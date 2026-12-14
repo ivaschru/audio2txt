@@ -87,6 +87,7 @@ function search(value, label, handler) {
     return el("label","field",icon("search"),input);
 }
 function show(kind, data = {}) {
+    closeRow();
     sheet = {kind,data};
     drawSheet(true);
     if (!dialog.open) dialog.showModal();
@@ -129,6 +130,51 @@ function matching(row, term) { return row.title.toLocaleLowerCase("ru").includes
 // Для карточек создаём DOM и обработчики только по мере прокрутки.
 const rowBatch = 32;
 let rowObserver = null;
+// Один открытый ряд на весь список. Перемещаем карточку вместе с кнопкой
+// под общей маской, не меняя ширину текста и высоту строки во время жеста.
+let openRow = null, swipe = null;
+function settleRow(row, open) {
+    row.classList.remove("sliding");
+    row.classList.toggle("revealed",open);
+    row.style.removeProperty("--offset");
+    const trash = row.querySelector(".swipe-trash");
+    trash.disabled = !open;
+    trash.setAttribute("aria-hidden",String(!open));
+    openRow = open ? row : null;
+}
+function closeRow() {
+    swipe = null;
+    if (openRow) settleRow(openRow,false);
+}
+function moveRow(event) {
+    if (!swipe) return false;
+    const touch = event.touches[0];
+    const dx = swipe.x-touch.clientX, dy = swipe.y-touch.clientY;
+    if (!swipe.dragging) {
+        // Выбираем ось один раз. Вертикальный жест остаётся прокруткой
+        // или обновлением, даже если палец затем уходит немного вбок.
+        if (Math.abs(dx) <= Math.abs(dy)) {
+            closeRow();
+            return false;
+        }
+        swipe.dragging = true;
+        swipe.row.classList.add("sliding");
+        clearPull();
+    }
+    // Не даём WebView превратить окончание свайпа в нажатие на запись.
+    if (event.cancelable) event.preventDefault();
+    swipe.offset = Math.max(0, Math.min(swipe.width, (openRow ? swipe.width : 0) + dx));
+    swipe.row.style.setProperty("--offset", -swipe.offset+"px");
+    return true;
+}
+function finishSwipe(cancelled) {
+    if (swipe?.dragging) {
+        // Даже полный свайп только раскрывает действие. При системной
+        // отмене возвращаемся к состоянию ряда до начала движения.
+        settleRow(swipe.row, cancelled ? openRow === swipe.row : swipe.offset >= swipe.width/2);
+    }
+    swipe = null;
+}
 function rowButton(row) {
     const item = el("button","item");
     const meta = [clock(row.duration),displayDate.format(new Date(row.created))];
@@ -136,13 +182,22 @@ function rowButton(row) {
     item.append(el("span","item-icon",icon(row.text?"check":"wave")),
         el("span","item-text",el("b",null,row.title),el("small","muted numeric",meta.join(" · "))),
         el("span","tail",row.cloud ? icon("cloud") : null,icon("right")));
-    item.addEventListener("click",()=>go(row.id));
+    const trash = btn("Удалить с Android","swipe-trash",()=>{
+        closeRow();
+        // Тот же обратимый перенос в локальную корзину, что в меню записи.
+        native("trash",{id:row.id});
+    },"trash",true);
+    trash.disabled = true;
+    trash.setAttribute("aria-hidden","true");
+    const wrapper = el("div","swipe-row",el("div","swipe-strip",item,trash));
+    item.addEventListener("click",()=>openRow === wrapper ? closeRow() : go(row.id));
     // Long-press/context menu mirrors the iPhone's list actions.
-    item.addEventListener("contextmenu",e=>{ e.preventDefault(); show("item",{row}); });
-    return item;
+    item.addEventListener("contextmenu",e=>{ e.preventDefault(); closeRow(); show("item",{row}); });
+    return wrapper;
 }
 
 function drawRows(list, initial = rowBatch) {
+    closeRow();
     rowObserver?.disconnect();
     rowObserver = null;
     const rows = state.rows.filter(r=>!r.deleted && matching(r,query)).sort((a,b)=>b.created-a.created);
@@ -195,8 +250,12 @@ function clearPull() {
 }
 main.addEventListener("touchstart",event=>{
     clearPull();
-    if (!canPull() || event.touches.length !== 1 || event.target.closest("input")) return;
+    if (event.touches.length !== 1) return finishSwipe(true);
     const touch = event.touches[0];
+    const row = event.target.closest(".swipe-row");
+    if (row !== openRow) closeRow();
+    if (row) swipe = {row, x:touch.clientX, y:touch.clientY, width:row.querySelector(".swipe-trash").offsetWidth};
+    if (!canPull() || event.target.closest("input")) return;
     const arrow = icon("refresh");
     const label = el("span",null,"Отпустите, чтобы синхронизировать тексты с личным кабинетом");
     const content = el("div","refresh-content",arrow,label);
@@ -204,7 +263,7 @@ main.addEventListener("touchstart",event=>{
     pull = {x:touch.clientX,y:touch.clientY,hint,content,arrow,label,ready:false};
 },{passive:true});
 main.addEventListener("touchmove",event=>{
-    if (!pull) return;
+    if (moveRow(event) || !pull) return;
     if (!canPull() || event.touches.length !== 1) return clearPull();
     const touch = event.touches[0];
     const distance = touch.clientY-pull.y;
@@ -224,6 +283,7 @@ main.addEventListener("touchmove",event=>{
     pull.arrow.style.transform = "rotate("+(fraction*270-270)+"deg) scale("+Math.min(1,fraction*2)+")";
 },{passive:false});
 main.addEventListener("touchend",()=>{
+    finishSwipe(false);
     const ready = pull?.ready && canPull();
     clearPull();
     if (!ready) return;
@@ -235,7 +295,7 @@ main.addEventListener("touchend",()=>{
     main.prepend(syncIndicator);
     native("sync");
 });
-main.addEventListener("touchcancel",clearPull);
+main.addEventListener("touchcancel",()=>{ finishSwipe(true); clearPull(); });
 function drawBottom(row) {
     const c = state.take;
     if (c) {
@@ -411,6 +471,7 @@ function detail(row) {
 }
 function repaint() {
     clearPull();
+    closeRow();
     const row = state.selected;
     // Не заменяем шкалу во время жеста даже при обновлении прогресса
     // расшифровки. При выходе из записи отменяем незаконченный жест.
@@ -623,6 +684,7 @@ window.updateMeters = metrics => {
 };
 window.nativeBack = () => {
     if (sheet) { dismiss(); return true; }
+    if (openRow) { closeRow(); return true; }
     if (state.selected) { go(null); return true; }
     return false;
 };

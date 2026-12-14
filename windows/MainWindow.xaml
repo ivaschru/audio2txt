@@ -42,17 +42,35 @@
                 </DockPanel>
                 <ListBox x:Name="Recordings" ScrollViewer.HorizontalScrollBarVisibility="Disabled" Margin="4,4,4,0" SelectionChanged="Selected"
                          VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling"
+                         ScrollViewer.PanningMode="VerticalOnly" ScrollViewer.ScrollChanged="ListScrolled"
+                         PreviewTouchMove="SwipeMoved" PreviewTouchUp="SwipeEnded" LostTouchCapture="SwipeLost"
                          MouseRightButtonUp="RecordingMenu" AutomationProperties.Name="Список записей">
                     <ListBox.ItemTemplate>
                         <DataTemplate>
-                            <StackPanel Margin="1,3">
-                                <DockPanel>
-                                    <TextBlock DockPanel.Dock="Right" Text="{Binding CloudMark}" Foreground="{DynamicResource Accent}"/>
-                                    <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
-                                </DockPanel>
-                                <TextBlock Text="{Binding Subtitle}" Foreground="{DynamicResource Secondary}" FontSize="{DynamicResource SmallSize}" TextTrimming="CharacterEllipsis"/>
-                                <TextBlock Text="{Binding State}" Foreground="{DynamicResource Secondary}" FontSize="{DynamicResource SmallSize}" TextTrimming="CharacterEllipsis"/>
-                            </StackPanel>
+                            <!-- Кнопка находится за краем строки. Двигаем всю
+                                 полосу без пересчёта размеров списка при каждом касании. -->
+                            <Grid ClipToBounds="True" Background="Transparent" PreviewTouchDown="SwipeStarted"
+                                  DataContextChanged="SwipeRecycled" Unloaded="SwipeUnloaded">
+                                <Grid Margin="0,0,-56,0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="56"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Margin="1,3">
+                                        <DockPanel>
+                                            <TextBlock DockPanel.Dock="Right" Text="{Binding CloudMark}" Foreground="{DynamicResource Accent}"/>
+                                            <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                                        </DockPanel>
+                                        <TextBlock Text="{Binding Subtitle}" Foreground="{DynamicResource Secondary}" FontSize="{DynamicResource SmallSize}" TextTrimming="CharacterEllipsis"/>
+                                        <TextBlock Text="{Binding State}" Foreground="{DynamicResource Secondary}" FontSize="{DynamicResource SmallSize}" TextTrimming="CharacterEllipsis"/>
+                                    </StackPanel>
+                                    <Button Grid.Column="1" Margin="4,0,0,0" Padding="0"
+                                            Visibility="Hidden" IsEnabled="False" Click="SwipeTrashClick"
+                                            FontFamily="Segoe MDL2 Assets" FontSize="20" Content="&#xE74D;"
+                                            Background="#AD2925" BorderBrush="#AD2925" Foreground="White"
+                                            ToolTip="Удалить с ПК" AutomationProperties.Name="Переместить в недавно удалённые на ПК"/>
+                                </Grid>
+                            </Grid>
                         </DataTemplate>
                     </ListBox.ItemTemplate>
                 </ListBox>

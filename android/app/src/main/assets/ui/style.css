@@ -103,6 +103,25 @@ i { font-style:normal; }
 .field button { min-width:30px; min-height:36px; display:grid; place-items:center; }
 .field .icon { width:18px; height:18px; }
 .list { display:grid; gap:9px; }
+/* Целиком прячем действие справа и сдвигаем полосу на его ширину.
+   Вертикальную прокрутку по-прежнему обрабатывает сам WebView. */
+.swipe-row { --swipe-width:72px; overflow:hidden; min-width:0; border-radius:15px; touch-action:pan-y; }
+.swipe-row.revealed { --offset:calc(-1 * var(--swipe-width)); }
+.swipe-strip { position:relative; transform:translateX(var(--offset,0px)); transition:transform .18s ease-out; }
+.swipe-row.sliding .swipe-strip { transition:none; }
+.swipe-trash {
+    position:absolute; left:100%; top:0; height:100%; width:var(--swipe-width);
+    padding-left:8px; color:white; display:flex;
+}
+.swipe-trash .icon {
+    display:grid; place-items:center; background:#bd292f; border-radius:15px; width:100%; height:100%;
+}
+.swipe-trash svg { width:24px; height:24px; }
+/* При закрытии кнопка уезжает вместе с карточкой. Нажатия и доступ
+   с клавиатуры отключены уже с начала анимации. */
+.swipe-trash:disabled { pointer-events:none; opacity:1; }
+.swipe-row button:focus-visible { outline-offset:-3px; }
+@media (prefers-reduced-motion:reduce) { .swipe-strip { transition:none; } }
 .item {
     display:flex; align-items:center; gap:11px; background:var(--paper); border:1px solid var(--stroke);
     min-height:71px; padding:10px 12px; border-radius:15px; text-align:left; width:100%;

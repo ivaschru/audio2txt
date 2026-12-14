@@ -80,6 +80,7 @@ var temporary = Directory.CreateTempSubdirectory("Audio2TXT-tests-");
 try
 {
     SelfTest.Run(null);
+    Console.WriteLine("OK touch tap, vertical scroll, partial and full left swipe, reversal and right swipe");
     await LibrarySyncCheck.Run(Path.Combine(temporary.FullName, "sync"));
     Console.WriteLine("OK visible library sync, recording date, legacy API, payloads, paragraph and subtitle boundaries");
     Console.WriteLine("OK playback scrub, paused seek, cancellation, keyboard and source reset");
@@ -254,6 +255,16 @@ try
     local.ServerId = "third";
     lib.SwitchAccount("one");
     Require(local.ServerId == "second", "return to first account");
+    // То же локальное действие, что у кнопки корзины после свайпа.
+    // Проверяем привязку к кабинету до и после восстановления с диска.
+    lib.SetRemoved(local, true);
+    var reopened = new Library(store);
+    reopened.SwitchAccount("one");
+    var deleted = reopened.Items.Single(row => row.Id == local.Id);
+    Require(deleted.Removed && deleted.ServerId == "second" && !deleted.CloudDeleted &&
+        deleted.Cabinet != null && deleted.Local != null && !old.Removed, "local trash keeps cloud copy");
+    lib.SetRemoved(local, false);
+    Require(local.ServerId == "second" && !local.Removed, "restore keeps cloud link");
     local.Detach();
     Require(local.CloudDeleted && local.Cabinet != null, "keep downloaded text");
     lib.Preferences.Retention = 7;

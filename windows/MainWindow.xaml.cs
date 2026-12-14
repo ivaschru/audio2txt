@@ -68,7 +68,9 @@ public partial class MainWindow : Window
         SpeakersBox.IsChecked = library.Preferences.Speakers;
         SpeakersBox.Click += (_, _) => { library.Preferences.Speakers = SpeakersBox.IsChecked == true; library.SaveSettings(); };
         StartBar.Visibility = library.Preferences.HideStart ? Visibility.Collapsed : Visibility.Visible;
-        Deactivated += (_, _) => FinishAssignment();
+        Deactivated += (_, _) => { FinishAssignment(); CloseSwipe(); };
+        PreviewTouchDown += CloseOutsideSwipe;
+        PreviewMouseDown += CloseOutsideSwipe;
         Activated += (_, _) => { if (library.Preferences.Theme == "Системная") App.Theme(library.Preferences); };
         SizeChanged += (_, _) => { if (Tour.IsVisible) DrawHint(); };
         engine.Changed += progress =>
