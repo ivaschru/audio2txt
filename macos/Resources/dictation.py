@@ -2,6 +2,7 @@
 import base64
 import json
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -10,6 +11,7 @@ import sherpa_onnx
 # Isolated Python ignores the script directory as an import path. Resolve
 # helpers from the same signed bundle directory as the dictation worker.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from dictation_dictionary import Spelling, hint_lines
 from dictation_stitch import RATE, DictationStitcher
 
 MINIMUM = RATE // 4
@@ -17,14 +19,28 @@ VAD_WINDOW = 512
 VAD_TARGET_RMS = 0.032  # About -30 dBFS, for detection only.
 
 
-def recognizer(root):
+def recognizer(root, hotwords=""):
     # Keep the same GigaAM-v4 weights and Sherpa settings as local file ASR.
     # No diarization model, subprocess or network access is needed here.
     return sherpa_onnx.OfflineRecognizer.from_transducer(
         encoder=str(root / "encoder.int8.onnx"), decoder=str(root / "decoder.onnx"),
         joiner=str(root / "joiner.onnx"), tokens=str(root / "tokens.txt"),
         sample_rate=RATE, feature_dim=64, num_threads=1, model_type="nemo_transducer",
+        **({"decoding_method": "modified_beam_search", "modeling_unit": "bpe",
+            "bpe_vocab": str(Path(__file__).with_name("bpe.vocab")),
+            "hotwords_file": hotwords, "hotwords_score": 1.5} if hotwords else {}),
     )
+
+
+def configured_recognizer(root, hints):
+    if not hints:
+        return recognizer(root)
+    # Sherpa reads the context graph at construction time. On Windows the
+    # writer must close its handle before native code opens the same file.
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "hints.txt"
+        path.write_text("\n".join(hints) + "\n", encoding="utf-8")
+        return recognizer(root, str(path))
 
 
 def speech_detector(path):
@@ -70,7 +86,9 @@ def reply(**fields):
 
 
 def run(root):
-    model = recognizer(root)
+    model = None
+    hints = ()
+    spelling = Spelling("")
     detector = speech_detector(Path(__file__).with_name("silero_vad.onnx"))
     stitcher = DictationStitcher()
     reply(ready=True)
@@ -78,6 +96,20 @@ def run(root):
         # Each finalized utterance gets its own stream. Dropping every stream
         # keeps the worker's retained memory independent of past dictations.
         request = json.loads(line)
+        if "start" in request:
+            settings = request["start"]
+            requested = hint_lines(settings.get("hints", ""))
+            if model is None or requested != hints:
+                # Release the old ONNX sessions before opening new ones.
+                model = None
+                model = configured_recognizer(root, requested)
+                hints = requested
+            stitcher = DictationStitcher()
+            spelling = Spelling(settings.get("spelling", ""))
+            reply(ready=True)
+            continue
+        if model is None:
+            model = recognizer(root)
         samples = np.frombuffer(base64.b64decode(request['pcm']), dtype="<f4")
         frames = len(samples)
         leading, trailing = request['leadingOverlap'], request['trailingOverlap']
@@ -97,7 +129,8 @@ def run(root):
             result = stream.result
         # A noise-only final chunk can still commit words carried forward
         # from a previous decode, so it must also reach the stitcher.
-        reply(text=stitcher.append(result, frames, leading, trailing))
+        stable = stitcher.append(result, frames, leading, trailing)
+        reply(text=spelling.append(stable, final=trailing == 0))
 
 
 if __name__ == "__main__":

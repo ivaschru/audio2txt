@@ -1,9 +1,10 @@
-"""Exercise the shared timestamp splice without downloading an ASR model."""
+"""Exercise the shared timestamp splice and spelling without model downloads."""
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'Resources'))
+from dictation_dictionary import Spelling, hint_lines
 from dictation_stitch import DictationStitcher, join_words, words_text
 
 
@@ -33,4 +34,12 @@ result = SimpleNamespace(text='до середины конца.', tokens=['до
                          timestamps=[18.2, 19.6, 20.6])
 assert stitcher.append(result, 344000, 0, 48000) == 'до'
 assert stitcher.append(None, 48000, 48000, 0) == 'середины конца.'
-print('Dictation timestamp splice smoke passed.')
+assert hint_lines('  Трелио\nтрелио\nГигаАМ :  ') == ('трелио', 'гигаам')
+spelling = Spelling('пул = пулл\nпул реквест = pull request\npull request = каскад')
+assert spelling.append('Проверь «пул', final=False) == 'Проверь «'
+assert spelling.append('РЕКВЕСТ».', final=True) == 'pull request».'
+assert Spelling('кот = $1').append('Кот, котик и кот.', final=True) == '$1, котик и $1.'
+spelling = Spelling('пул реквест = pull request')
+assert spelling.append('Это пул', final=False) == 'Это '
+assert spelling.append('', final=True) == 'пул'
+print('Dictation timestamp and spelling smoke passed.')
