@@ -500,6 +500,65 @@ private struct TranscriptReadingView: View {
     }
 }
 
+// В режиме со скрытой системной панелью UIKit блокирует интерактивный
+// возврат. Оставляем его штатный переход и оба распознавателя, меняя
+// только условие начала жеста на время показа конкретной записи.
+private struct RecordingBackSwipe: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> Controller { Controller() }
+    func updateUIViewController(_ controller: Controller, context: Context) {}
+
+    final class Controller: UIViewController, UIGestureRecognizerDelegate {
+        private var saved: [(gesture: UIGestureRecognizer, delegate: UIGestureRecognizerDelegate?, enabled: Bool)] = []
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            // При отменённом свайпе этот метод вызывается повторно.
+            // Не заменяем сохранённые делегаты ссылкой на самих себя.
+            guard saved.isEmpty, let nav = navigationController else { return }
+            var gestures = [nav.interactivePopGestureRecognizer]
+            if #available(iOS 26, *) { gestures.append(nav.interactiveContentPopGestureRecognizer) }
+            for case let gesture? in gestures {
+                saved.append((gesture, gesture.delegate, gesture.isEnabled))
+                gesture.delegate = self
+                gesture.isEnabled = true
+            }
+        }
+
+        func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
+            guard let nav = navigationController, nav.viewControllers.count > 1,
+                  nav.transitionCoordinator == nil else { return false }
+            // Жест от края имеет собственное направление. Для жеста по всей
+            // карточке не перехватываем вертикальную прокрутку текста.
+            guard gesture !== nav.interactivePopGestureRecognizer,
+                  let pan = gesture as? UIPanGestureRecognizer else { return true }
+            let speed = pan.velocity(in: nav.view)
+            let rtl = nav.view.effectiveUserInterfaceLayoutDirection == .rightToLeft
+            return (rtl ? -speed.x : speed.x) > abs(speed.y)
+        }
+
+        func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            // Перемотка вправо должна оставаться у ползунка плеера.
+            var target = touch.view
+            while let current = target {
+                if current is UISlider { return false }
+                target = current.superview
+            }
+            return true
+        }
+
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
+            // Во время жеста пользователь ещё может вернуться в карточку.
+            // Восстанавливаем настройки списка только после завершения перехода.
+            for entry in saved where entry.gesture.delegate === self {
+                entry.gesture.delegate = entry.delegate
+                entry.gesture.isEnabled = entry.enabled
+            }
+            saved.removeAll()
+        }
+    }
+}
+
 private struct RecordingDetail: View {
     @Bindable var library: Library
     let item: Recording
@@ -566,6 +625,7 @@ private struct RecordingDetail: View {
         // пользователь остановил свайп на полпути и вернул запись на экран.
         .toolbar(.hidden, for: .navigationBar)
         .safeAreaInset(edge: .top, spacing: 0) { recordingHeader }
+        .background { RecordingBackSwipe().allowsHitTesting(false) }
         .alert("Удалить запись?", isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } })) {
             Button("Удалить", role: .destructive) {
                 let both = removal == "both"; removal = nil
