@@ -136,6 +136,7 @@ struct LibraryView: View {
     @State private var tab = TextTab.local
     @State private var removal: PendingRemoval?
     @State private var showRecentlyRemoved = false
+    @State private var showSignOutConfirmation = false
     private struct RenameDraft {
         let id: UUID
         var title: String
@@ -206,6 +207,12 @@ struct LibraryView: View {
             }
             Button("Отмена", role: .cancel) {}
         } message: { pending in Text(pending.message) }
+        .alert("Выйти из аккаунта?", isPresented: $showSignOutConfirmation) {
+            Button("Отмена", role: .cancel) {}
+            Button("Выйти из аккаунта") { Task { await model.signOut() } }
+        } message: {
+            Text("Все локально сохранённые аудио и расшифровки останутся на Mac.")
+        }
         .sheet(isPresented: $showRecentlyRemoved) { RecentlyRemovedView(model: model) }
         .onboardingTour(onboarding)
         .environment(\.audioTextScale, model.textScale)
@@ -290,7 +297,7 @@ struct LibraryView: View {
     private func accountMenu(_ account: CloudAccount) -> some View {
         ActionMenu(.secondary, title: account.email) {
             Button("Перейти в кабинет") { model.openCabinet() }
-            Button("Выйти из аккаунта") { Task { await model.signOut() } }
+            Button("Выйти из аккаунта") { showSignOutConfirmation = true }
                 .disabled(model.syncBusy || model.authBusy)
         } label: {
             Label {
