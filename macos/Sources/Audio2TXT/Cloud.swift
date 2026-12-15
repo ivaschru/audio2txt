@@ -167,12 +167,6 @@ final class Cloud {
                                        data: JSONEncoder().encode(Link(jobId: job, preview: preview)), account: account)
     }
 
-    func remove(_ id: String, account: CloudAccount) async throws {
-        struct Receipt: Decodable { let ok: Bool }
-        let receipt: Receipt = try await send("/api/v1/macos/library/\(id)", method: "DELETE", account: account)
-        guard receipt.ok else { throw AppError.message("Кабинет не подтвердил удаление.") }
-    }
-
     func download(_ id: String, account: CloudAccount) async throws -> URL {
         let request = makeRequest("/api/v1/macos/library/\(id)/audio", account: account)
         let (temporary, response) = try await session.download(for: request)

@@ -715,21 +715,15 @@ public partial class MainWindow : Window
     {
         var actions = new List<(string, Action)> { ("Переименовать", () => RenameClick(this, new RoutedEventArgs())) };
         if (library.Audio(item) is { } path) actions.Add(("Показать аудио в Проводнике", () => Explore(path, select: true)));
-        bool shared = account != null && library.Preferences.AutoSyncAccounts.Contains(account.AccountId);
         if (account != null && item.ServerId is { } id && CanUse(item))
         {
             actions.Add(("Открыть в кабинете", () => Cloud.Open(cloud.Editor(id))));
             if (account is not null && !busy.Contains(item.Id))
             {
                 if (item.CloudAudio && library.Audio(item) is null) actions.Add(("Скачать аудио", () => _ = Download(item)));
-                if (!shared)
-                {
-                    actions.Add(("Удалить из кабинета…", () => _ = RemoveCloud(item, false)));
-                    actions.Add(("Удалить с ПК и из кабинета…", () => _ = RemoveCloud(item, true)));
-                }
             }
         }
-        if (!busy.Contains(item.Id)) actions.Add((shared ? "Переместить в корзину" : "Удалить с ПК", () => RemoveLocal(item)));
+        if (!busy.Contains(item.Id)) actions.Add(("В корзину", () => RemoveLocal(item)));
         return actions.ToArray();
     }
 
@@ -763,20 +757,6 @@ public partial class MainWindow : Window
         Refresh();
     }
 
-    private async Task RemoveCloud(Recording item, bool alsoLocal)
-    {
-        if (account is not { } current || item.ServerId is not { } id || !CanUse(item)) return;
-        if (MessageBox.Show(this, $"Удалить «{item.Title}» из кабинета вместе с облачным аудио?",
-            "Удаление записи", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
-        await Work(item, async () =>
-        {
-            await cloud.RemoveAsync(id, current);
-            item.Detach();
-            library.Save();
-            if (alsoLocal) RemoveLocal(item); else Status("Запись удалена из кабинета.");
-        });
-    }
-
     private void RemovedClick(object sender, RoutedEventArgs e)
     {
         var dialog = Dialog("Недавно удалённые", out var panel);
@@ -787,6 +767,12 @@ public partial class MainWindow : Window
         panel.Children.Add(list);
         var restore = new Button { Content = "Восстановить" };
         var purge = new Button { Content = "Удалить навсегда с ПК" };
+        // Для общей корзины оставляем серверу очистку по истечении срока.
+        // Локальный файл может понадобиться после восстановления на телефоне.
+        void UpdatePurge() => purge.Visibility = list.SelectedItem is Recording { SharedTrash: false }
+            ? Visibility.Visible : Visibility.Collapsed;
+        list.SelectionChanged += (_, _) => UpdatePurge();
+        UpdatePurge();
         panel.Children.Add(new WrapPanel { Children = { restore, purge }, Margin = new Thickness(0, 10, 0, 0) });
         restore.Click += (_, _) =>
         {

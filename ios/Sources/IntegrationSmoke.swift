@@ -85,8 +85,27 @@ enum IntegrationSmoke {
     @MainActor
     static func runAccountDeletion() {
         checkPendingCloudJobs()
+        let known = ModelActivity.downloading("Файл", bytes: 256, expected: 1024)
+        let unknown = ModelActivity.downloading("Файл", bytes: 256, expected: -1)
+        precondition(known.percent == 25 && known.received == nil)
+        precondition(unknown.percent == nil && unknown.received != nil)
         let local = Transcript(speakers: [:], cues: [.init(start: 0, end: 100, speaker: nil, text: "Локально")])
         let copy = Recording.CabinetCopy(id: "cloud", version: 1, audio: false, text: local)
+        // Ручной обмен после перезапуска должен получить последнее действие,
+        // в том числе если предыдущий ответ сервера ещё в пути.
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        var linked = Recording(id: UUID(), title: "sync", created: date, duration: 1, cabinet: ["a":copy])
+        linked.setTrashDate(date, account: "a")
+        let encoded = try! JSONEncoder().encode(linked)
+        linked = try! JSONDecoder().decode(Recording.self, from: encoded)
+        precondition(linked.deletedAt == date && linked.sharedTrashOwner == "a")
+        precondition(linked.pendingEdits?["a"]?.trash == .move(date))
+        linked.setTrashDate(nil, account: "a")
+        linked.acknowledge(.init(trash: .move(date)), owner: "a")
+        precondition(linked.deletedAt == nil && linked.pendingEdits?["a"]?.trash == .restore)
+        var guest = Recording(id: UUID(), title: "guest", created: date, duration: 1, localText: local)
+        guest.setTrashDate(date, account: "a")
+        precondition(guest.deletedAt == date && guest.sharedTrashOwner == nil && guest.pendingEdits == nil)
         var rows = [
             Recording(id: UUID(), title: "trash", created: .now, duration: 1, deletedAt: .now, cabinet: ["a":copy]),
             Recording(id: UUID(), title: "local", created: .now, duration: 1, localText: local,

@@ -232,14 +232,14 @@ class AudioApp : Application() {
         active(id)
         requireIdle(id)
         if (nowPlaying == id) stopPlayer()
-        val owner = account?.id.takeIf { autoEnabled() }
-        change { library.change(id) { it.copy(deleted=System.currentTimeMillis()).mark(owner,"trashedAt") } }
+        val owner = account?.id
+        change { library.change(id) { it.withTrashDate(owner, System.currentTimeMillis()) } }
         if (selected == id) open(null)
     }
     fun restore(id: String) {
         row(id)
-        val owner = account?.id.takeIf { autoEnabled() }
-        change { library.change(id) { it.copy(deleted=null).mark(owner,"trashedAt") } }
+        val owner = account?.id
+        change { library.change(id) { it.withTrashDate(owner, null) } }
     }
     fun resolve(id: String, keepLocal: Boolean) {
         row(id)
@@ -533,14 +533,6 @@ class AudioApp : Application() {
         val row = active(id)
         if (row.file != null || row.cloud(user.id)?.audio != true) return
         work(Work("Загрузка аудио",id)) { withContext(Dispatchers.IO) { sync.download(user,row) } }
-    }
-    fun deleteCloud(id: String,both: Boolean) {
-        val user = user()
-        val row = active(id)
-        work(Work("Удаление из кабинета",id)) {
-            withContext(Dispatchers.IO) { sync.remove(user,row,both) }
-            if (both) { if (nowPlaying == id) stopPlayer(); open(null) }
-        }
     }
     fun cloud(id: String, speakers: Boolean, token: String? = null) {
         val user = user()

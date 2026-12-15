@@ -209,6 +209,37 @@ typealias SyncedRecording = Item
 #endif
 
 extension SyncedRecording {
+    // Кнопка и свайп записывают одно действие вместе с локальным состоянием.
+    // Синхронизация может начаться вручную намного позже или уже выполняться.
+    // Сохраняем владельца до подтверждения, чтобы восстановление не потерялось
+    // при смене режима, перезапуске или запоздалом ответе на перенос.
+    mutating func setTrashDate(_ date: Date?, account: String?) {
+        #if os(iOS)
+        deletedAt = date
+        #else
+        if let date { moveToTrash(at: date) }
+        else { trashedAt = nil; trashExpiresAt = nil }
+        #endif
+
+        guard let account else { return }
+        if let date {
+            // Включаем также записи своего профиля, ожидающие первого PUT.
+            // Гостевой файл и отключённая копия остаются на устройстве.
+            #if os(iOS)
+            guard !suppressedCabinet.contains(account),
+                  cabinet[account] != nil || (localText != nil && automaticSyncAccountID == account) else { return }
+            #else
+            guard links[account] != nil || includedInSync(for: account, automatic: true) else { return }
+            #endif
+            sharedTrashOwner = account
+            enqueue(account) { $0.trash = .move(date) }
+        } else if sharedTrashOwner == account {
+            // У старой локальной корзины владельца нет. Не посылаем от её
+            // имени восстановление записи, удалённой на другом устройстве.
+            enqueue(account) { $0.trash = .restore }
+        }
+    }
+
     mutating func beginUpload(owner: String) {
         unconfirmedUploadOwner = owner
         #if os(iOS)

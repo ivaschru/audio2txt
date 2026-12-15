@@ -259,7 +259,7 @@ try
     var old = lib.Items.Single();
     Require(old.Expires > DateTimeOffset.Now.AddDays(6) && old.Cabinet?.DurationMs == 2500, "grace and migration");
     lib.SetRemoved(old, false);
-    Require(old.Expires == null && !old.VisibleFor("two"), "restore and scope");
+    Require(old.Expires == null && old.Pending == null && !old.VisibleFor("two"), "local legacy restore and scope");
     var local = await lib.ImportAsync(audioFile);
     local.Local = doc;
     local.ServerId = "second";
@@ -276,9 +276,11 @@ try
     reopened.SwitchAccount("one");
     var deleted = reopened.Items.Single(row => row.Id == local.Id);
     Require(deleted.Removed && deleted.ServerId == "second" && !deleted.CloudDeleted &&
-        deleted.Cabinet != null && deleted.Local != null && !old.Removed, "local trash keeps cloud copy");
+        deleted.Cabinet != null && deleted.Local != null && !old.Removed && deleted.Pending?.TrashedAt != null,
+        "manual trash survives restart and keeps cloud link");
     lib.SetRemoved(local, false);
-    Require(local.ServerId == "second" && !local.Removed, "restore keeps cloud link");
+    Require(local.ServerId == "second" && !local.Removed && local.Pending is { TrashChanged: true, TrashedAt: null },
+        "manual restore before first sync keeps cloud link");
     local.Detach();
     Require(local.CloudDeleted && local.Cabinet != null, "keep downloaded text");
     lib.Preferences.Retention = 7;

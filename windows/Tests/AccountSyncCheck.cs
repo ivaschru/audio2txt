@@ -132,7 +132,9 @@ internal sealed class AccountSyncCheck : IRecordCloud, IPreferenceCloud, IDictio
         Task<int> Send(Library lib) => lib.PushChangesAsync(remote, user, () => true, []);
         foreach (var lib in new[] { a, b })
         {
-            lib.Preferences.AutoSyncAccounts.Add(user.AccountId);
+            // Оба клиента обмениваются изменениями по кнопке. Только
+            // отдельная проверка первой отправки ниже включает таймер.
+            Check(!lib.Preferences.AutoSyncAccounts.Contains(user.AccountId), "manual sync by default");
             lib.SaveSettings();
             await Read(lib);
         }
@@ -146,6 +148,7 @@ internal sealed class AccountSyncCheck : IRecordCloud, IPreferenceCloud, IDictio
         await Read(b);
         var row = a.Items.Single();
         a.SetRemoved(row, true);
+        Check(row.Pending?.TrashChanged == true && remote.entry.TrashedAt == null, "manual delete waits for sync");
         Check(await Send(a) == 0 && remote.entry.TrashedAt != null, "soft delete");
         await Read(b);
         Check(b.Items.Single().Removed && b.Items.Single().Expires == row.Expires, "trash propagated");
