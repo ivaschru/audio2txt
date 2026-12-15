@@ -85,10 +85,13 @@ enum IntegrationSmoke {
     @MainActor
     static func runAccountDeletion() {
         checkPendingCloudJobs()
-        let known = ModelActivity.downloading("Файл", bytes: 256, expected: 1024)
-        let unknown = ModelActivity.downloading("Файл", bytes: 256, expected: -1)
-        precondition(known.percent == 25 && known.received == nil)
-        precondition(unknown.percent == nil && unknown.received != nil)
+        // Проверяем в том числе наличие манифеста в собранном приложении.
+        let sizes = try! ModelStore.modelSizes()
+        precondition(sizes.values.allSatisfy { $0 > 0 })
+        let progress = ModelActivity(receivedBytes: 235_000_000, totalBytes: 500_000_000)
+        precondition(progress.title == "Загрузка моделей · 47% · 235 из 500 МБ")
+        precondition(ModelActivity(receivedBytes: 623, totalBytes: 623).percent == 99)
+        precondition(ModelActivity(receivedBytes: 623, totalBytes: 623, verified: true).percent == 100)
         let local = Transcript(speakers: [:], cues: [.init(start: 0, end: 100, speaker: nil, text: "Локально")])
         let copy = Recording.CabinetCopy(id: "cloud", version: 1, audio: false, text: local)
         // Ручной обмен после перезапуска должен получить последнее действие,

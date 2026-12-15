@@ -194,7 +194,7 @@ final class Library: ObservableObject {
     var canStartCloud: Bool { !exchangingLibrary && !authBusy }
     @Published private(set) var authBusy = false
     @Published private(set) var installingModels = false
-    @Published private(set) var modelSetupProgress: ModelSetupProgress?
+    @Published private(set) var modelSetupProgress: ModelActivity?
     @Published var notice: String? {
         didSet {
             undoRemoval = nil
@@ -1630,16 +1630,8 @@ final class Library: ObservableObject {
     }
 }
 
-struct ModelSetupProgress: Decodable, Sendable {
-    let completed: Int
-    let total: Int
-    let fileName: String?
-    let receivedBytes: Int64?
-
-    static let linePrefix = "audio2txt-models "
-}
-
 enum Offline {
+    private static let modelProgressPrefix = "audio2txt-models "
     static let portableEngine: URL? = Bundle.main.resourceURL.flatMap { root in
         let engine = root.appending(path: "portable-engine", directoryHint: .isDirectory)
         return FileManager.default.fileExists(atPath: engine.appending(path: "index.html").path) ? engine : nil
@@ -1659,7 +1651,7 @@ enum Offline {
         }
     }
 
-    static func setup(models: URL, onProgress: @escaping @MainActor @Sendable (ModelSetupProgress) -> Void) async throws {
+    static func setup(models: URL, onProgress: @escaping @MainActor @Sendable (ModelActivity) -> Void) async throws {
         guard let setup = Bundle.main.url(forResource: "setup-models", withExtension: "sh"),
               let uv = Bundle.main.url(forAuxiliaryExecutable: "uv"),
               let script = Bundle.main.url(forResource: "offline", withExtension: "py") else {
@@ -1685,7 +1677,7 @@ enum Offline {
     }
 
     private static func launch(_ executable: String, _ arguments: [String],
-                               onProgress: (@MainActor @Sendable (ModelSetupProgress) -> Void)? = nil) async throws {
+                               onProgress: (@MainActor @Sendable (ModelActivity) -> Void)? = nil) async throws {
         try await Task.detached(priority: .userInitiated) {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: executable)
@@ -1708,9 +1700,9 @@ enum Offline {
                 while let newline = pending.firstIndex(of: 0x0A) {
                     let line = String(decoding: pending[..<newline], as: UTF8.self)
                     pending.removeSubrange(...newline)
-                    if let onProgress, line.hasPrefix(ModelSetupProgress.linePrefix),
-                       let progress = try? decoder.decode(ModelSetupProgress.self,
-                           from: Data(line.dropFirst(ModelSetupProgress.linePrefix.count).utf8)) {
+                    if let onProgress, line.hasPrefix(modelProgressPrefix),
+                       let progress = try? decoder.decode(ModelActivity.self,
+                           from: Data(line.dropFirst(modelProgressPrefix.count).utf8)) {
                         await onProgress(progress)
                     } else if !line.isEmpty {
                         diagnostic = line

@@ -51,30 +51,47 @@ def check(path, expected):
         return hashlib.file_digest(stream, "sha256").hexdigest() == expected
 
 
-def report_model_progress(completed, total, name=None, received=None):
-    # The Mac UI consumes these records while the installer is still running.
-    # Diagnostics on stderr and usual uv output stay plain text.
+def report_model_progress(received, total, verified=False, detail=None):
+    # Swift читает каждую строку сразу. Вывод uv и ошибки curl остаются
+    # диагностикой, поэтому у сообщений прогресса свой префикс.
     print("audio2txt-models " + json.dumps({
-        "completed": completed, "total": total, "fileName": name, "receivedBytes": received,
+        "receivedBytes": received, "totalBytes": total, "verified": verified, "detail": detail,
     }), flush=True)
 
 
-def download(url, destination, expected, *, fallback=None, on_bytes=None):
-    if check(destination, expected):
-        return
+def download_models(files):
+    # Размеры закреплены за контрольными суммами. Заголовок Content-Length
+    # не нужен даже при перенаправлении на зеркало. Готовые файлы проверяем
+    # до расчёта общего объёма, иначе полоса меняла бы масштаб на ходу.
+    sizes = json.loads(Path(__file__).with_name("model-sizes.json").read_text())
+    missing = [(url, path, digest, mirror) for url, path, digest, mirror in files
+               if not check(path, digest)]
+    total = sum(sizes[digest] for _, _, digest, _ in missing)
+    done = 0
+    for url, path, digest, mirror in missing:
+        end = done + sizes[digest]
+
+        def progress(received, detail=None):
+            # Обе попытки пишут один и тот же файл с начала. Засчитываем
+            # его ровно один раз и только после проверки в download.
+            report_model_progress(min(done + received, end), total, detail=detail)
+
+        download(url, path, digest, fallback=mirror, on_bytes=progress)
+        done = end
+        report_model_progress(done, total, verified=done == total)
+
+
+def download(url, destination, expected, *, fallback, on_bytes):
     with tempfile.TemporaryDirectory(prefix=".download-", dir=destination.parent) as directory:
         temporary = Path(directory) / destination.name
 
-        def fetch(source, retries):
+        def fetch(source, retries, detail=None):
             # A stalled connection also needs to yield to the alternate host.
             command = ["/usr/bin/curl", "--fail", "--silent", "--show-error", "--location",
                        "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "15",
                        "--speed-limit", "1024", "--speed-time", "20",
                        "--retry", str(retries), source, "-o", temporary]
-            # Measure bytes written by curl. Content-Length may be unavailable
-            # after redirects, so the overall bar counts verified files.
-            if on_bytes is not None:
-                on_bytes(0)
+            on_bytes(0, detail)
             with subprocess.Popen(command) as transfer:
                 previous = 0
                 while True:
@@ -86,13 +103,14 @@ def download(url, destination, expected, *, fallback=None, on_bytes=None):
                         received = temporary.stat().st_size
                     except FileNotFoundError:
                         received = 0
-                    if on_bytes is not None and received != previous:
-                        on_bytes(received)
+                    if received != previous:
+                        on_bytes(received, detail)
                     previous = received
                     if status is not None:
                         break
                 if status != 0:
                     raise subprocess.CalledProcessError(status, command)
+            on_bytes(received, "Проверка файла")
             return check(temporary, expected)
 
         if fallback:
@@ -103,7 +121,7 @@ def download(url, destination, expected, *, fallback=None, on_bytes=None):
                 verified = False
             if not verified:
                 print(f"{destination.name}: пробую загрузить с audio2txt.ru.", file=sys.stderr, flush=True)
-                verified = fetch(fallback, 2)
+                verified = fetch(fallback, 2, "Повторная загрузка")
         else:
             verified = fetch(url, 2)
 
@@ -132,49 +150,39 @@ def setup(root, bundled_uv=None):
         subprocess.run([uv, "pip", "install", "--python", python, *packages], check=True)
     nemo = root / "nemo"
     needs_nemo = not portable and not (nemo / "lib/libnemo_speech_asr_c.dylib").is_file()
-    total = len(MODEL_FILES) + (len(PORTABLE_DIAR_FILES) + 1 if portable else 1 + needs_nemo)
-    completed = 0
-
-    def fetch_model(url, destination, digest, *, fallback=None, label=None):
-        nonlocal completed
-        name = label or destination.name
-        report_model_progress(completed, total, name)
-        download(url, destination, digest, fallback=fallback,
-                 on_bytes=lambda received: report_model_progress(completed, total, name, received))
-        completed += 1
-        report_model_progress(completed, total)
-
-    for name, digest in MODEL_FILES.items():
-        fetch_model(f"{ASR}/{name}", root / name, digest, fallback=f"{MODEL_MIRROR}/{name}")
+    files = [(f"{ASR}/{name}", root / name, digest, f"{MODEL_MIRROR}/{name}")
+             for name, digest in MODEL_FILES.items()]
     if portable:
-        # Keep model files outside the signed bundle. Both sources must
-        # supply the exact same bytes as the published browser revision.
         diar = root / PORTABLE_DIAR_MODEL
         diar.mkdir(exist_ok=True)
         for source, digest in PORTABLE_DIAR_FILES.items():
             name = Path(source).name
-            fetch_model(f"{PORTABLE_DIAR}/{source}", diar / name, digest,
-                        fallback=f"https://audio2txt.ru/audio/local-assets/model/{PORTABLE_DIAR_MODEL}/{name}")
-        (root / "ready").touch()
-        # Existing installations reuse the verified ASR and diarization
-        # files. The new marker is committed only after the separator exists.
+            files.append((f"{PORTABLE_DIAR}/{source}", diar / name, digest,
+                          f"https://audio2txt.ru/audio/local-assets/model/{PORTABLE_DIAR_MODEL}/{name}"))
         separation = root / PORTABLE_OVERLAP_MODEL
         separation.mkdir(exist_ok=True)
-        fetch_model(PORTABLE_OVERLAP_URL, separation / "convtasnet_16k.onnx", PORTABLE_OVERLAP_SHA,
-                    fallback=f"https://audio2txt.ru/audio/local-assets/model/{PORTABLE_OVERLAP_MODEL}/convtasnet_16k.onnx")
+        files.append((PORTABLE_OVERLAP_URL, separation / "convtasnet_16k.onnx", PORTABLE_OVERLAP_SHA,
+                      f"https://audio2txt.ru/audio/local-assets/model/{PORTABLE_OVERLAP_MODEL}/convtasnet_16k.onnx"))
+        download_models(files)
+        (root / "ready").touch()
         (root / "ready-portable-overlap-v2").touch()
         return
-    arch, digest = ARCHIVES[platform.machine()]
+
+    # В сборке без WebKit-движка в общий объём входят также архив NeMo
+    # для архитектуры этого Mac и модель GGUF вместо переносимого набора.
     archive = root / "nemo.tar.gz.tmp"
     if needs_nemo:
+        arch, digest = ARCHIVES[platform.machine()]
         name = f"nemo-speech-0.3.0-macos-{arch}-cpu.tar.gz"
-        fetch_model(f"https://github.com/NVIDIA/NeMo-Speech.cpp/releases/download/v0.3.0/{name}",
-                    archive, digest, label=name)
+        files.append((f"https://github.com/NVIDIA/NeMo-Speech.cpp/releases/download/v0.3.0/{name}",
+                      archive, digest, None))
+    files.append((f"{DIAR}/{DIAR_FILE}", root / DIAR_FILE, DIAR_SHA, f"{MODEL_MIRROR}/{DIAR_FILE}"))
+    download_models(files)
+    if needs_nemo:
         nemo.mkdir(exist_ok=True)
         subprocess.run(["/usr/bin/tar", "-xzf", archive, "-C", nemo, "--strip-components", "1",
                         "--no-same-owner"], check=True)
         archive.unlink()
-    fetch_model(f"{DIAR}/{DIAR_FILE}", root / DIAR_FILE, DIAR_SHA, fallback=f"{MODEL_MIRROR}/{DIAR_FILE}")
     (root / "ready").touch()
     (root / "ready-v2").touch()
 

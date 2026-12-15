@@ -99,6 +99,12 @@ try
     Console.WriteLine("OK visible library sync, recording date, legacy API, payloads, paragraph and subtitle boundaries");
     Console.WriteLine("OK playback scrub, paused seek, cancellation, keyboard and source reset");
     Console.WriteLine("OK 120 cues TXT, CSV, JSON, SRT, VTT, DOCX");
+    var download = EngineProgress.Download(235_000_000, 500_000_000);
+    Require(download.Percent == 47 && download.Display == "Загрузка моделей · 47% · 235 из 500 МБ",
+        "download percentage and volume use the same bytes");
+    Require(EngineProgress.Download(623, 623).Display == "Загрузка моделей · 99% · 623 из 623 Б",
+        "wait for validation of final file");
+    Require(new EngineProgress("Речь", 12).Display == "Речь  12%", "recognition progress");
     var dir = temporary.FullName;
     var engine = Directory.CreateDirectory(Path.Combine(dir, "portable-engine")).FullName;
     var audioFile = Path.Combine(dir, "private.wav");

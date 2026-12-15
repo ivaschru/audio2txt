@@ -563,30 +563,6 @@ private struct RecordingBackSwipe: UIViewControllerRepresentable {
     }
 }
 
-private struct ModelProgressView: View {
-    let state: ModelActivity
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                if state.percent == nil { ProgressView().controlSize(.small) }
-                Text(state.title)
-                Spacer(minLength: 4)
-                if let percent = state.percent {
-                    Text("\(percent)%").monospacedDigit()
-                } else if let received = state.received {
-                    Text(received).monospacedDigit()
-                }
-            }
-            if let percent = state.percent {
-                ProgressView(value: Double(percent), total: 100).accessibilityHidden(true)
-            }
-        }
-        .font(.subheadline)
-        .accessibilityElement(children: .combine)
-    }
-}
-
 private struct RecordingDetail: View {
     @Bindable var library: Library
     let item: Recording

@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - ios/**
+      - macos/Resources/model-sizes.json
+      - macos/Sources/Audio2TXT/ModelProgress.swift
       - macos/Sources/Audio2TXT/Transcript.swift
       - macos/Sources/Audio2TXT/LibrarySync.swift
       - macos/Sources/Audio2TXT/TranscriptionDictionary.swift
@@ -18,6 +20,8 @@ on:
     branches: [main]
     paths:
       - ios/**
+      - macos/Resources/model-sizes.json
+      - macos/Sources/Audio2TXT/ModelProgress.swift
       - macos/Sources/Audio2TXT/Transcript.swift
       - macos/Sources/Audio2TXT/LibrarySync.swift
       - macos/Sources/Audio2TXT/TranscriptionDictionary.swift

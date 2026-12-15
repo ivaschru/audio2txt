@@ -57,7 +57,7 @@ install -m 644 Resources/Info.plist "$bundle/Contents/Info.plist"
 # A staged release can reuse the verified engine files from the last
 # installer while the shared recognition changes still await parity checks.
 runtime="${AUDIO2TXT_RUNTIME_RESOURCES:-$PWD/Resources}"
-install -m 644 "$runtime"/{offline.py,setup-models.sh} "$bundle/Contents/Resources/"
+install -m 644 "$runtime"/{offline.py,setup-models.sh} Resources/model-sizes.json "$bundle/Contents/Resources/"
 # Match the worker to the native dictation protocol even when packaging uses
 # a staged file-recognition engine. Share the source of the timing rules.
 dictation="$bundle/Contents/Resources/Dictation"

@@ -25,6 +25,18 @@ fun File.sha256(): String {
 
 typealias Progress = (String, Int) -> Unit
 
+// Процент считаем по исходным байтам, а не по округлённым мегабайтам.
+// Если осталась маленькая конфигурация, показываем её в КБ или байтах.
+internal fun modelDownloadProgress(bytes: Long, total: Long): Work {
+    val (unit, suffix) = when {
+        total >= 1_000_000 -> 1_000_000L to "МБ"
+        total >= 1_000 -> 1_000L to "КБ"
+        else -> 1L to "Б"
+    }
+    val percent = (100 * bytes / total).toInt().coerceAtMost(99)
+    return Work("Загрузка моделей · ${bytes / unit} из ${total / unit} $suffix", percent = percent)
+}
+
 /** Files are published into a private, versioned directory by atomic rename
  * only after the actual digest matches. The runtime cannot request a generic
  * path. A changed model release gets a different directory and checksum. */
@@ -60,7 +72,14 @@ class Models(private val root: File) {
         val missing = (if (speakers) all else recognition).filterNot(::present)
         val total = missing.sumOf { it.size }
         var done = 0L
-        var last = -1
+        var last: Work? = null
+        fun update(received: Long) {
+            val current = modelDownloadProgress(received.coerceAtMost(total), total)
+            if (current != last) {
+                report(current.label, current.percent)
+                last = current
+            }
+        }
         val context = currentCoroutineContext()
         for (weight in missing) {
             context.ensureActive()
@@ -68,6 +87,8 @@ class Models(private val root: File) {
             dest.parentFile!!.mkdirs()
             val temp = File(dest.parentFile,dest.name+".part")
             val offset = temp.length()
+            // При докачке сохранённая часть входит в тот же объём один раз.
+            update(done + offset)
             if (offset < weight.size) {
                 val request = Request.Builder().url("https://audio2txt.ru/audio/local-assets/model/" + weight.path)
                     .header("Accept-Encoding","identity").apply {
@@ -88,12 +109,7 @@ class Models(private val root: File) {
                             val n = stream.read(buffer)
                             if (n == -1) break
                             out.write(buffer,0,n)
-                            val count = done + out.filePointer
-                            val percent = (100*count/total).toInt().coerceAtMost(99)
-                            if (last != percent) {
-                                report("Загрузка моделей · " + count/1000000 + " из " + total/1000000 + " МБ",percent)
-                                last = percent
-                            }
+                            update(done + out.filePointer)
                         }
                         out.fd.sync()
                     }
