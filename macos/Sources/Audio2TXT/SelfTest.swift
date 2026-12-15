@@ -23,8 +23,21 @@ enum SelfTest {
         }
     }
 
+    private static func checkLibraryDisplay() throws {
+        let builtIn = NSRect(x: 0, y: 87, width: 1710, height: 986)
+        let onVirtualDisplay = NSRect(x: 1710, y: 228, width: 820, height: 849)
+        let onBuiltIn = libraryWindowFrame(onVirtualDisplay, in: builtIn, center: true)
+        let clipped = NSRect(x: -20, y: 57, width: 820, height: 849)
+        guard onBuiltIn == NSRect(x: 445, y: 155.5, width: 820, height: 849),
+              libraryWindowFrame(onBuiltIn, in: builtIn, center: false) == onBuiltIn,
+              libraryWindowFrame(clipped, in: builtIn, center: false).origin == builtIn.origin else {
+            throw AppError.message("Окно библиотеки осталось за пределами выбранного экрана.")
+        }
+    }
+
     static func run() throws {
         try checkUpdateSources()
+        try checkLibraryDisplay()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("audio2txt-test-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -604,44 +617,45 @@ enum SelfTest {
 
     private static func checkCloudRequests() throws {
         var requests = CloudTranscriptions()
-        let a = CloudTranscriptions.Quote(id: UUID(), job: "first", price: 7,
-            dictionary: .init(hints: "A", spelling: ""))
-        let b = CloudTranscriptions.Quote(id: UUID(), job: "second", price: 95,
-            dictionary: .init(hints: "B", spelling: ""))
-        // Delay A until B has a price. Double clicks, stale views, switching
-        // rows and postponing B must never transfer consent to another job.
-        guard requests.begin(a.id, job: nil, confirmed: nil),
-              !requests.begin(a.id, job: nil, confirmed: nil),
-              requests.begin(b.id, job: nil, confirmed: nil) else {
-            throw AppError.message("Облачная загрузка заблокирована или продублирована.")
+        let a = UUID()
+        let b = UUID()
+        let owner = "owner"
+        let dictionary = TranscriptionDictionary(hints: "A", spelling: "")
+        let start = CloudStartIntent(job: "first", dictionary: dictionary)
+        let priced = CloudTranscriptions.Status(job: "first", phase: .ready)
+        guard requests.begin(a), !requests.begin(a), requests.begin(b) else {
+            throw AppError.message("Одна облачная операция заблокировала другую или запустилась повторно.")
         }
-        requests.offer(b)
-        requests.finish(b.id)
-        guard requests.hasActiveRequests else { throw AppError.message("Потерян активный запрос.") }
-        requests.offer(a)
-        requests.finish(a.id)
-        guard !requests.hasActiveRequests, requests.quotes == [a.id: a, b.id: b],
-              !requests.begin(a.id, job: a.job, confirmed: b),
-              !requests.begin(a.id, job: "changed", confirmed: a),
-              requests.begin(a.id, job: a.job, confirmed: a),
-              !requests.begin(a.id, job: a.job, confirmed: a) else {
-            throw AppError.message("Неверное подтверждение цены.")
+        requests.finish(b)
+        requests.setStatus(priced, for: a)
+        guard requests.isActive(a), !requests.isActive(b),
+              requests.statuses[a] == priced, requests.statuses[b] == nil else {
+            throw AppError.message("Облачное состояние записей смешалось.")
         }
-        requests.dismiss(b)
-        guard !requests.begin(b.id, job: b.job, confirmed: b),
-              requests.begin(b.id, job: b.job, confirmed: nil) else {
-            throw AppError.message("Не удалось повторно запросить цену.")
+
+        // Старые файлы библиотеки содержат ID задания, но не разрешение на
+        // запуск. Снимок словаря нового задания читается после перезапуска.
+        var item = Item(title: "Запись", duration: 1)
+        item.cloudJobs[owner] = "old-job"
+        guard item.cloudStart(for: owner) == nil else {
+            throw AppError.message("Старое задание получило разрешение на платный запуск.")
         }
-        requests.offer(b)
-        requests.finish(b.id)
-        guard requests.begin(b.id, job: b.job, confirmed: b) else {
-            throw AppError.message("Вторая запись не стартовала во время обработки первой.")
+        item.authorizeCloudStart(start, for: owner)
+        item = try JSONDecoder().decode(Item.self, from: JSONEncoder().encode(item))
+        guard item.cloudStart(for: owner) == start, item.cloudStart(for: "different-owner") == nil else {
+            throw AppError.message("После перезапуска потерялся снимок запуска или граница аккаунта.")
         }
-        requests.finish(a.id)
-        requests.finish(b.id)
-        guard !requests.hasActiveRequests, requests.quotes.isEmpty else {
-            throw AppError.message("После завершения остались незакрытые запросы.")
+        item.cloudStarts?[owner] = nil
+        guard item.cloudStart(for: owner) == nil, item.cloudJobs[owner] == start.job else {
+            throw AppError.message("Проверка после попытки запуска потеряла ID или разрешила второй платный запрос.")
         }
+        item.authorizeCloudStart(start, for: owner)
+        item.clearCloudJob(for: owner)
+        guard item.cloudStart(for: owner) == nil, item.cloudStarts?[owner] == nil else {
+            throw AppError.message("Завершённое задание оставило разрешение на запуск.")
+        }
+        requests.finish(a)
+        guard !requests.hasActiveRequests else { throw AppError.message("Облачная операция заблокировала синхронизацию.") }
     }
 
     private static func checkSharedSync(_ text: Transcript, in directory: URL) throws {

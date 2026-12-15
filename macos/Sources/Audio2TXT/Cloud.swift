@@ -252,6 +252,7 @@ final class Cloud {
             let fields = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
             let message = switch http.statusCode {
             case 401: "Сеанс Audio2TXT истёк. Войдите снова."
+            case 402: fields?["error"] as? String ?? "Недостаточно средств на балансе Audio2TXT."
             case 404: "Запрошенная запись или функция пока недоступна на Audio2TXT."
             default: fields?["error"] as? String ?? "Audio2TXT вернул ошибку \(http.statusCode)."
             }

@@ -29,6 +29,7 @@ struct Item: Codable, Identifiable {
     var cabinetRecordedAt: Double?
     var links: [String: Remote] = [:]
     var cloudJobs: [String: String] = [:]
+    var cloudStarts: [String: CloudStartIntent]?
     // Optional fields keep old library.json files readable. A trashed item's
     // server ID stays in the index so pulling the account cannot recreate it.
     var trashedAt: Date?
@@ -59,7 +60,7 @@ struct Item: Codable, Identifiable {
     // another. Legacy unbound files can still be sent by a manual sync.
     func includedInSync(for owner: String, automatic: Bool) -> Bool {
         guard accountScope == nil, localText != nil, links[owner] == nil,
-              removedCabinetOwners?.contains(owner) != true else { return false }
+              cloudJobs[owner] == nil, removedCabinetOwners?.contains(owner) != true else { return false }
         if let sourceAccountID { return sourceAccountID == owner }
         return !automatic && links.isEmpty && cloudJobs.isEmpty && removedCabinetOwners?.isEmpty != false
     }
@@ -112,8 +113,24 @@ struct Item: Codable, Identifiable {
         // price confirmation. Only the matching result retires that job.
         if cloudJobs[owner] == entry.id {
             transcriptionSavedAt = Date()
-            cloudJobs.removeValue(forKey: owner)
+            clearCloudJob(for: owner)
         }
+    }
+
+    func cloudStart(for owner: String) -> CloudStartIntent? {
+        guard let intent = cloudStarts?[owner], intent.job == cloudJobs[owner] else { return nil }
+        return intent
+    }
+
+    mutating func authorizeCloudStart(_ intent: CloudStartIntent, for owner: String) {
+        cloudJobs[owner] = intent.job
+        if cloudStarts == nil { cloudStarts = [:] }
+        cloudStarts?[owner] = intent
+    }
+
+    mutating func clearCloudJob(for owner: String) {
+        cloudJobs.removeValue(forKey: owner)
+        cloudStarts?[owner] = nil
     }
 
     mutating func moveToTrash(at date: Date) {
@@ -210,6 +227,8 @@ final class Library: ObservableObject {
     private var playerTimer: Timer?
     private var libraryVisible = false
     private var automaticSyncTask: Task<Void, Never>?
+    private var cloudWatchTask: Task<Void, Never>?
+    private var cloudPollTask: Task<Void, Never>?
     private var retentionTask: Task<Void, Never>?
     var onRecording: ((Bool) -> Void)?
     var onMeeting: ((String) -> Void)?
@@ -305,6 +324,7 @@ final class Library: ObservableObject {
     }
 
     func startBackgroundMaintenance() {
+        watchCloudJobs()
         applyTrashRetention()
         applyAudioRetention(audioRetention)
         retentionTask = Task { [weak self] in
@@ -942,7 +962,7 @@ final class Library: ObservableObject {
                 // disk-backed audio from this job only, even with the UI closed.
                 data = try await MacTranscriber.transcribe(file, models: models,
                     resources: engine, speakers: speakers, hotwords: dictionary.hotwords) { [weak self] stage, percent in
-                    let message = "\(stage) · \(percent)%"
+                    let message = "\(percent)% · \(stage)"
                     if self?.working[item.id] != message { self?.working[item.id] = message }
                 }
             } else {
@@ -1002,6 +1022,7 @@ final class Library: ObservableObject {
             cloud.selectDictionary(dictionary, account: account, legacy: .empty)
             selectPreferences(account?.accountId)
             restartAutomaticSync()
+            watchCloudJobs()
             if activeItem == nil { selected = visibleItems.first?.id }
             notice = "Вход выполнен."
             return true
@@ -1017,6 +1038,9 @@ final class Library: ObservableObject {
         defer { authBusy = false }
         do {
             try cloud.forget()
+            cloudWatchTask?.cancel()
+            cloudWatchTask = nil
+            cloudPollTask?.cancel()
             cloudRequests = CloudTranscriptions()
             cloudErrors.removeAll()
             account = nil
@@ -1052,7 +1076,13 @@ final class Library: ObservableObject {
     func synchronize(automatic: Bool = false) async {
         guard let user = account, !syncBusy else { return }
         exchangingLibrary = true
-        defer { exchangingLibrary = false }
+        defer {
+            exchangingLibrary = false
+            watchCloudJobs()
+        }
+        // Give an in-flight poll its turn to apply a completed job before
+        // reading a delta. During this exchange the watcher cannot start one.
+        await cloudPollTask?.value
         do {
             // Profile and library are independent. An old server without
             // preference routes should still be able to transfer transcripts.
@@ -1069,6 +1099,9 @@ final class Library: ObservableObject {
         } catch {
             if !automatic, !Task.isCancelled { failure = error.localizedDescription }
         }
+        if !automatic && !Task.isCancelled {
+            await refreshCloudJobs(user, background: false)
+        }
     }
 
     private func upload(_ list: [Item], to current: CloudAccount, showFeedback: Bool) async -> Bool {
@@ -1078,7 +1111,8 @@ final class Library: ObservableObject {
             // A previous upload can suspend the batch long enough for the user
             // to move a later entry to the trash. Resolve it again before sending.
             guard let item = visibleItems.first(where: { $0.id == queued.id }),
-                  let text = item.localText, item.links[current.accountId] == nil else { continue }
+                  let text = item.localText, item.links[current.accountId] == nil,
+                  item.cloudJobs[current.accountId] == nil else { continue }
             working[item.id] = "Загружаем текст"
             do {
                 try update(item.id) { $0.beginUpload(owner: current.accountId) }
@@ -1151,6 +1185,7 @@ final class Library: ObservableObject {
         // Обновляем текущие записи по UUID, сохраняя локальные правки,
         // сделанные во время сети. Одна сортировка и запись на весь пакет.
         if !metadata.isEmpty || !documents.isEmpty || !removed.isEmpty {
+            var completedJobs = [UUID]()
             try transaction { records in
                 var indices = [UUID: Int]()
                 for i in records.indices {
@@ -1164,11 +1199,16 @@ final class Library: ObservableObject {
                 }
                 for (id, result) in documents {
                     if let id, let i = indices[id] {
+                        if records[i].cloudJobs[owner] == result.entry.id { completedJobs.append(id) }
                         records[i].apply(result, owner: owner)
                     } else if id == nil {
                         records.append(Self.imported(result, owner: owner))
                     }
                 }
+            }
+            for id in completedJobs {
+                cloudRequests.setStatus(nil, for: id)
+                cloudErrors[id] = nil
             }
         }
     }
@@ -1204,80 +1244,179 @@ final class Library: ObservableObject {
         return item.cloudJobs[owner] != nil
     }
 
-    func quote(for item: Item) -> CloudTranscriptions.Quote? {
-        guard let owner = account?.accountId, let quote = cloudRequests.quotes[item.id],
-              item.cloudJobs[owner] == quote.job else { return nil }
-        return quote
+    private func cloudPhase(for item: Item, owner: String) -> CloudTranscriptions.Phase? {
+        guard let status = cloudRequests.statuses[item.id], item.cloudJobs[owner] == status.job else { return nil }
+        return status.phase
     }
 
-    func postpone(_ quote: CloudTranscriptions.Quote) {
-        // Only dismiss the price. The persisted job allows a later status
-        // refresh without uploading the audio a second time.
-        cloudRequests.dismiss(quote)
+    func needsCloudStart(_ item: Item) -> Bool {
+        guard let owner = account?.accountId else { return false }
+        return !cloudRequests.isActive(item.id) && cloudPhase(for: item, owner: owner) == .ready
+            && item.cloudStart(for: owner) == nil
     }
 
-    func cloudTranscribe(_ selection: Item, confirmed: CloudTranscriptions.Quote? = nil) async {
+    func cloudProgress(for item: Item) -> String? {
+        guard let owner = account?.accountId, item.cloudJobs[owner] != nil, !needsCloudStart(item) else { return nil }
+        if cloudRequests.isActive(item.id) { return "Запускаем расшифровку…" }
+        if case let .processing(message) = cloudPhase(for: item, owner: owner) { return message }
+        return "Проверяем облачную расшифровку…"
+    }
+
+    func cloudTranscribe(_ selection: Item) async {
         guard let current = account, canStartCloud,
               let item = visibleItems.first(where: { $0.id == selection.id }),
-              let file = audio(item), working[item.id] == nil,
-              cloudRequests.begin(item.id, job: item.cloudJobs[current.accountId], confirmed: confirmed) else { return }
+              working[item.id] == nil, !cloudRequests.isActive(item.id) else { return }
+        let owner = current.accountId
+        // A delayed click can arrive after the poll replaced the job with
+        // its result. Compare both so a cleared job cannot look like a new one.
+        guard selection.cloudJobs[owner] == item.cloudJobs[owner],
+              selection.links[owner]?.id == item.links[owner]?.id else { return }
+        let dictionary = dictionary.value
+        if let job = item.cloudJobs[owner] {
+            // A job priced by an older build or after a rejected start has
+            // already uploaded audio. This click authorizes only its start.
+            guard needsCloudStart(item) else { return }
+            cloudErrors[item.id] = nil
+            do { try update(item.id) { $0.authorizeCloudStart(.init(job: job, dictionary: dictionary), for: owner) } }
+            catch { cloudErrors[item.id] = error.localizedDescription }
+            watchCloudJobs(wake: true)
+            return
+        }
+
+        guard let file = audio(item), cloudRequests.begin(item.id) else { return }
         let speakers = distinguishSpeakers
         cloudErrors[item.id] = nil
-        working[item.id] = confirmed == nil ? "Проверяем статус" : "Запускаем расшифровку"
+        working[item.id] = "Готовим звук"
         defer {
             working[item.id] = nil
             cloudRequests.finish(item.id)
+            watchCloudJobs(wake: true)
         }
         do {
-            let job: String
-            if let prior = item.cloudJobs[current.accountId] {
-                job = prior
-                if let confirmed {
-                    try await cloud.start(job, account: current, dictionary: confirmed.dictionary)
-                }
-            } else {
-                working[item.id] = "Готовим звук"
-                job = try await AudioImport.withUploadAudio(from: file) { audio in
-                    working[item.id] = "Отправляем звук"
-                    return try await cloud.upload(audio, title: item.title, recordedAt: item.recordedAt,
-                                                  distinguishSpeakers: speakers, account: current) { [weak self] fraction in
-                        self?.working[item.id] = "Отправляем звук · \(Int(fraction * 100))%"
-                    }
-                }
-                try update(item.id) { $0.cloudJobs[current.accountId] = job }
-            }
-            // Persist the job before polling. Reopening or another click resumes
-            // status instead of sending the file again or creating a second charge.
-            for _ in 0..<90 {
-                let status = try await cloud.job(job, account: current)
-                switch status.state {
-                case "done":
-                    let result = try await cloud.document(job, account: current)
-                    try update(item.id) { $0.apply(result, owner: current.accountId) }
-                    notice = "«\(item.title)» — облачная расшифровка готова."
-                    return
-                case "priced":
-                    guard let price = status.priceKopecks else {
-                        throw AppError.message("Не удалось получить стоимость. Обновите статус записи.")
-                    }
-                    cloudRequests.offer(.init(id: item.id, job: job, price: price, dictionary: dictionary.value))
-                    return
-                case "failed", "cancelled":
-                    try update(item.id) { $0.cloudJobs.removeValue(forKey: current.accountId) }
-                    throw AppError.message(status.message)
-                default:
-                    working[item.id] = status.message
-                    try await Task.sleep(for: .seconds(4))
+            let job = try await AudioImport.withUploadAudio(from: file) { audio in
+                working[item.id] = "Отправляем звук"
+                return try await cloud.upload(audio, title: item.title, recordedAt: item.recordedAt,
+                                              distinguishSpeakers: speakers, account: current) { [weak self] fraction in
+                    self?.working[item.id] = "\(Int(fraction * 100))% · Отправляем звук"
                 }
             }
-            notice = "«\(item.title)» ещё обрабатывается. Обновите статус из библиотеки."
+            try update(item.id) { $0.authorizeCloudStart(.init(job: job, dictionary: dictionary), for: owner) }
+        } catch { cloudErrors[item.id] = error.localizedDescription }
+    }
+
+    private func jobsToRefresh(owner: String, background: Bool) -> [(UUID, String)] {
+        visibleItems.compactMap { item in
+            guard let job = item.cloudJobs[owner], !cloudRequests.isActive(item.id) else { return nil }
+            // Once it needs a click, a priced job has no work to do in the
+            // background. A manual sync still checks if it changed elsewhere.
+            if background && cloudPhase(for: item, owner: owner) == .ready && item.cloudStart(for: owner) == nil {
+                return nil
+            }
+            return (item.id, job)
+        }
+    }
+
+    private func watchCloudJobs(wake: Bool = false) {
+        guard let current = account, !jobsToRefresh(owner: current.accountId, background: true).isEmpty,
+              wake || cloudWatchTask == nil else { return }
+        // A newly authorized start must not inherit another job's retry delay.
+        // Keep any in-flight GET batch; the new watcher can join it.
+        cloudWatchTask?.cancel()
+        cloudWatchTask = Task { [weak self] in
+            defer { if !Task.isCancelled { self?.cloudWatchTask = nil } }
+            while !Task.isCancelled {
+                guard let self, self.account?.accessToken == current.accessToken,
+                      !self.jobsToRefresh(owner: current.accountId, background: true).isEmpty else { return }
+                if !self.exchangingLibrary { await self.refreshCloudJobs(current, background: true) }
+                let pending = self.jobsToRefresh(owner: current.accountId, background: true)
+                guard !pending.isEmpty else { return }
+                let retrying = pending.allSatisfy { self.cloudErrors[$0.0] != nil }
+                do { try await Task.sleep(for: .seconds(retrying ? 30 : 4)) } catch { return }
+            }
+        }
+    }
+
+    private func refreshCloudJobs(_ current: CloudAccount, background: Bool) async {
+        guard account?.accessToken == current.accessToken, !Task.isCancelled else { return }
+        if let cloudPollTask { await cloudPollTask.value; return }
+        let pending = jobsToRefresh(owner: current.accountId, background: background)
+        guard !pending.isEmpty else { return }
+        let task = Task { [self] in
+            defer { cloudPollTask = nil }
+            await withTaskGroup(of: Void.self) { group in
+                for (id, job) in pending {
+                    group.addTask { await self.refreshCloudJob(id, job: job, account: current, mayStart: background) }
+                }
+            }
+        }
+        cloudPollTask = task
+        await task.value
+    }
+
+    private func refreshCloudJob(_ id: UUID, job: String, account current: CloudAccount, mayStart: Bool) async {
+        let owner = current.accountId
+        // A GET may finish after sign-out, removal, or a sync that already
+        // obtained this document. Never apply it to a different job/session.
+        func currentItem() -> Item? {
+            guard !Task.isCancelled, account?.accessToken == current.accessToken else { return nil }
+            return visibleItems.first { $0.id == id && $0.cloudJobs[owner] == job }
+        }
+        guard currentItem() != nil else { return }
+        do {
+            let status = try await cloud.job(job, account: current)
+            guard let item = currentItem() else { return }
+            switch status.state {
+            case "done":
+                let result = try await cloud.document(job, account: current)
+                guard currentItem() != nil else { return }
+                try update(id) { $0.apply(result, owner: owner) }
+                cloudRequests.setStatus(nil, for: id)
+                cloudErrors[id] = nil
+                notice = "«\(item.title)» — облачная расшифровка готова."
+            case "priced":
+                let state = CloudTranscriptions.Status(job: job, phase: .ready)
+                if cloudRequests.statuses[id] != state { cloudRequests.setStatus(state, for: id) }
+                if item.cloudStart(for: owner) != nil { cloudErrors[id] = nil }
+                if mayStart && !exchangingLibrary, let intent = item.cloudStart(for: owner) {
+                    try await startCloudJob(id, with: intent, account: current)
+                }
+            case "failed", "cancelled":
+                try update(id) { $0.clearCloudJob(for: owner) }
+                cloudRequests.setStatus(nil, for: id)
+                cloudErrors[id] = status.message
+            default:
+                let message = status.message.isEmpty ? "Расшифровываем в облаке…" : status.message
+                let state = CloudTranscriptions.Status(job: job, phase: .processing(message))
+                if cloudRequests.statuses[id] != state { cloudRequests.setStatus(state, for: id) }
+                cloudErrors[id] = nil
+            }
         } catch {
-            if let error = error as? HTTPFailure, error.status == 404, item.cloudJobs[current.accountId] != nil {
-                report { try update(item.id) { $0.cloudJobs.removeValue(forKey: current.accountId) } }
+            guard currentItem() != nil else { return }
+            if (error as? HTTPFailure)?.status == 404 {
+                report { try update(id) { $0.clearCloudJob(for: owner) } }
+                cloudRequests.setStatus(nil, for: id)
             }
-            // The global failure handler brings the library to the front.
-            // A background response must not interrupt another confirmation.
-            cloudErrors[item.id] = error.localizedDescription
+            cloudErrors[id] = error.localizedDescription
+        }
+    }
+
+    private func startCloudJob(_ id: UUID, with intent: CloudStartIntent, account: CloudAccount) async throws {
+        guard cloudRequests.begin(id) else { return }
+        defer { cloudRequests.finish(id) }
+        // Consume the exact intent before sending the only paid request. If
+        // the response is lost, the next poll reads the job instead of
+        // replaying a charge. An explicit balance rejection keeps the job.
+        try update(id) { $0.cloudStarts?[account.accountId] = nil }
+        do {
+            try await cloud.start(intent.job, account: account, dictionary: intent.dictionary)
+            cloudRequests.setStatus(.init(job: intent.job, phase: .processing("Расшифровываем в облаке…")), for: id)
+            cloudErrors[id] = nil
+        } catch {
+            if (error as? HTTPFailure)?.status != 402 {
+                // A missing response is resolved by reading the same job.
+                cloudRequests.setStatus(nil, for: id)
+            }
+            cloudErrors[id] = error.localizedDescription
         }
     }
 

@@ -153,7 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showMain()
+        showMain(on: screenAtPointer)
         return true
     }
 
@@ -189,7 +189,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             updateRecordingClock()
             add(menu, "Показать статус записи", #selector(showCapture), icon: "waveform")
         }
-        add(menu, "Открыть окно программы", #selector(showLibrary), icon: "macwindow")
+        add(menu, "Открыть окно программы", #selector(openLibraryFromMenu), icon: "macwindow")
         add(menu, "Открыть папку записей", #selector(openRecordingsFolder), icon: "folder")
         menu.addItem(.separator())
         let preferences = add(menu, "Настройки…", #selector(showSettings), icon: nil)
@@ -336,7 +336,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc private func quitApp() { NSApp.terminate(nil) }
     @objc private func openRecordingsFolder() { model.openRecordingsFolder() }
 
-    private func showMain() {
+    private var screenAtPointer: NSScreen? {
+        let mouse = NSEvent.mouseLocation
+        return NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main
+    }
+
+    private func showMain(on requestedScreen: NSScreen? = nil) {
         if main == nil {
             let frame = NSRect(x: 0, y: 0, width: 1100, height: 690)
             let window = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .resizable, .miniaturizable],
@@ -366,6 +371,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         // Launch stays LSUIElement so background recording and dictation
         // panels never create a Dock tile. The same window is reused on reopen.
         ApplicationMenu.setLibraryOpen(true)
+        if let screen = requestedScreen ?? main.screen ?? screenAtPointer, !main.styleMask.contains(.fullScreen) {
+            // A virtual or secondary display can still own the saved frame.
+            // Move before activating so the menu opens on the clicked screen.
+            if main.isMiniaturized { main.deminiaturize(nil) }
+            let frame = libraryWindowFrame(main.frame, in: screen.visibleFrame, center: main.screen != screen)
+            if frame != main.frame { main.setFrame(frame, display: false) }
+        }
         bringForward(main)
         // Настройки встроены в то же окно, поэтому при переходе между
         // страницами AppKit может не сообщить об изменении видимости.
@@ -388,9 +400,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         showMain()
     }
 
-    @objc private func showLibrary() {
+    private func showLibrary() {
         mainNavigation.showsSettings = false
         showMain()
+    }
+
+    @objc private func openLibraryFromMenu() {
+        mainNavigation.showsSettings = false
+        showMain(on: screenAtPointer)
     }
 
     private func restartForRecordingAccess() {
@@ -560,6 +577,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 ?? NSScreen.main else { return }
         panel.setFrameTopLeftPoint(floatingPanelCorner(visible: screen.visibleFrame, size: panel.frame.size))
     }
+}
+
+func libraryWindowFrame(_ frame: NSRect, in visible: NSRect, center: Bool) -> NSRect {
+    let width = min(frame.width, visible.width)
+    let height = min(frame.height, visible.height)
+    let x = center ? visible.midX - width / 2 : frame.minX
+    let y = center ? visible.midY - height / 2 : frame.minY
+    return NSRect(x: min(max(x, visible.minX), visible.maxX - width),
+                  y: min(max(y, visible.minY), visible.maxY - height),
+                  width: width, height: height)
 }
 
 func floatingPanelCorner(visible: NSRect, size: NSSize) -> NSPoint {
