@@ -561,35 +561,11 @@ private struct RecordingDetail: View {
             .frame(maxWidth: .infinity)
         }
         .background(Palette.paper)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Menu {
-                    Button("Переименовать", systemImage: "pencil", action: rename)
-                    if let copy = library.cabinetCopy(item) {
-                        Button("Открыть в кабинете", systemImage: "arrow.up.right.square") { openURL(library.editorURL(copy.id)) }
-                        if copy.audio && item.audioFile == nil {
-                            Button("Скачать аудио", systemImage: "arrow.down.circle") { Task { await library.downloadAudio(item) } }
-                        }
-                        if !library.automaticSyncEnabled {
-                            Button("Удалить из кабинета…", systemImage: "icloud.slash", role: .destructive) { removal = "cabinet" }
-                            Button("Удалить с iPhone и из кабинета…", systemImage: "trash", role: .destructive) { removal = "both" }
-                        }
-                    }
-                    if let id = library.account?.accountId, item.localText != nil, library.cabinetCopy(item) == nil {
-                        Button("Отправить текст в кабинет", systemImage: "icloud.and.arrow.up") {
-                            Task { await library.sendText(item, for: id) }
-                        }
-                    }
-                    Button(library.usesSharedTrash(item) ? "В общую корзину" : "Удалить с iPhone", systemImage: "trash", role: .destructive) {
-                        // Pop only after the index has committed the move to Trash.
-                        if library.removeFromPhone(item) { dismiss() }
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle").frame(minWidth: 44, minHeight: 44).accessibilityLabel("Действия с записью")
-                }
-            }
-        }
+        // Панель UINavigationBar анимируется отдельно при возврате к списку.
+        // Обе кнопки принадлежат карточке и едут вместе с ней, даже если
+        // пользователь остановил свайп на полпути и вернул запись на экран.
+        .toolbar(.hidden, for: .navigationBar)
+        .safeAreaInset(edge: .top, spacing: 0) { recordingHeader }
         .alert("Удалить запись?", isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } })) {
             Button("Удалить", role: .destructive) {
                 let both = removal == "both"; removal = nil
@@ -628,6 +604,61 @@ private struct RecordingDetail: View {
             }
         }
         #endif
+    }
+
+    private var recordingHeader: some View {
+        HStack(spacing: 0) {
+            Button { dismiss() } label: {
+                headerIcon("chevron.backward")
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Назад")
+            .accessibilityIdentifier("recording.back")
+            Spacer()
+            Menu {
+                Button("Переименовать", systemImage: "pencil", action: rename)
+                if let copy = library.cabinetCopy(item) {
+                    Button("Открыть в кабинете", systemImage: "arrow.up.right.square") { openURL(library.editorURL(copy.id)) }
+                    if copy.audio && item.audioFile == nil {
+                        Button("Скачать аудио", systemImage: "arrow.down.circle") { Task { await library.downloadAudio(item) } }
+                    }
+                    if !library.automaticSyncEnabled {
+                        Button("Удалить из кабинета…", systemImage: "icloud.slash", role: .destructive) { removal = "cabinet" }
+                        Button("Удалить с iPhone и из кабинета…", systemImage: "trash", role: .destructive) { removal = "both" }
+                    }
+                }
+                if let id = library.account?.accountId, item.localText != nil, library.cabinetCopy(item) == nil {
+                    Button("Отправить текст в кабинет", systemImage: "icloud.and.arrow.up") {
+                        Task { await library.sendText(item, for: id) }
+                    }
+                }
+                Button(library.usesSharedTrash(item) ? "В общую корзину" : "Удалить с iPhone", systemImage: "trash", role: .destructive) {
+                    // Pop only after the index has committed the move to Trash.
+                    if library.removeFromPhone(item) { dismiss() }
+                }
+            } label: {
+                headerIcon("ellipsis.circle")
+            }
+            .accessibilityLabel("Действия с записью")
+            .accessibilityIdentifier("recording.actions")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(Palette.paper)
+    }
+
+    @ViewBuilder
+    private func headerIcon(_ name: String) -> some View {
+        let icon = Image(systemName: name)
+            .font(.system(size: 20, weight: .semibold))
+            .foregroundStyle(Color.primary)
+            .frame(width: 44, height: 44)
+            .contentShape(Circle())
+        if #available(iOS 26, *) {
+            icon.glassEffect(.regular.interactive(), in: Circle())
+        } else {
+            icon.background(Palette.card, in: Circle())
+        }
     }
 
     private var audio: some View {
