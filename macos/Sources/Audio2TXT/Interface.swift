@@ -319,9 +319,19 @@ struct LibraryView: View {
                     Button("Добавить из файла", systemImage: "doc.badge.plus") {
                         Task { await model.importAudio() }
                     }
-                    Button("Начать запись на Mac", systemImage: "record.circle") {
-                        Task { await model.startRecording() }
-                    }.disabled(model.isRecording || model.captureBusy)
+                    // isRecording remains true while the stopped tracks are
+                    // being saved. Show that phase before the live recording.
+                    if model.recordingStoppedAt != nil {
+                        Label("Сохраняем запись…", systemImage: "waveform")
+                    } else if model.isRecording {
+                        Label("Идёт запись", systemImage: "record.circle.fill")
+                    } else if model.captureBusy {
+                        Label("Начинаем запись…", systemImage: "record.circle")
+                    } else {
+                        Button("Начать запись на Mac", systemImage: "record.circle") {
+                            Task { await model.startRecording() }
+                        }
+                    }
                 } label: {
                     Image(systemName: "plus")
                 }
