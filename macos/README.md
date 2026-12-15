@@ -74,7 +74,7 @@ AUDIO2TXT_PORTABLE_ENGINE="$PWD/dist/portable-engine" ./build.sh
 
 Приложение использует подписанную ленту из постоянного выпуска [macos-updates](https://github.com/ivaschru/audio2txt/releases/tag/macos-updates). У Apple Silicon и Intel отдельные ленты. При сетевом сбое Sparkle повторяет проверку через audio2txt.ru. Подпись ленты и установщика обязательна на обоих источниках.
 
-Публичные версии Mac используют теги вида `macos-v1.1.0`. Старый адрес `/audio/assets/macos/appcast.xml` обслуживает обновление уже установленных копий на версию с новым каналом. Порядок выпуска описан в [RELEASING.md](RELEASING.md).
+Публичные версии Mac используют теги вида `macos-v1.1.0`. С версии 1.5.2 публикуются два установщика для Apple Silicon и Intel. Старые ленты `appcast.xml` остаются на переходной версии 1.5.1 (35). Порядок выпуска описан в [RELEASING.md](RELEASING.md).
 
 ## Расшифровка
 

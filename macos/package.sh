@@ -31,25 +31,24 @@ output="$PWD/dist/installers"
 mkdir -p "$output"
 temporary=$(mktemp -d "$PWD/dist/.installers.XXXXXXXX")
 trap 'rm -rf -- "$temporary"' EXIT
-for architecture in arm64 x86_64 universal; do
-    bundle="$app"
-    if [[ "$architecture" != universal ]]; then
-        bundle="$temporary/$architecture/Audio2TXT.app"
-        mkdir -p "$(dirname "$bundle")"
-        ditto "$app" "$bundle"
-        # Strip unused slices from the application and its executable helpers.
-        # Any changed nested binary must be signed again before sealing the app.
-        while IFS= read -r -d '' binary; do
-            if ! file -b "$binary" | grep -q '^Mach-O'; then continue; fi
-            if [[ "$(lipo -archs "$binary")" != "$architecture" ]]; then
-                lipo -thin "$architecture" "$binary" -output "$temporary/thin"
-                chmod 755 "$temporary/thin"
-                mv "$temporary/thin" "$binary"
-            fi
-        done < <(find "$bundle/Contents" -type f -perm -111 -print0)
-        ./sign-bundle.sh "$bundle"
-        arch "-$architecture" "$bundle/Contents/MacOS/Audio2TXT" --self-test
-    fi
+# 1.5.1 is the last universal installer. Its signed appcast.xml remains
+# available to older clients until they can select a native update feed.
+for architecture in arm64 x86_64; do
+    bundle="$temporary/$architecture/Audio2TXT.app"
+    mkdir -p "$(dirname "$bundle")"
+    ditto "$app" "$bundle"
+    # Strip unused slices from the application and its executable helpers.
+    # Any changed nested binary must be signed again before sealing the app.
+    while IFS= read -r -d '' binary; do
+        if ! file -b "$binary" | grep -q '^Mach-O'; then continue; fi
+        if [[ "$(lipo -archs "$binary")" != "$architecture" ]]; then
+            lipo -thin "$architecture" "$binary" -output "$temporary/thin"
+            chmod 755 "$temporary/thin"
+            mv "$temporary/thin" "$binary"
+        fi
+    done < <(find "$bundle/Contents" -type f -perm -111 -print0)
+    ./sign-bundle.sh "$bundle"
+    arch "-$architecture" "$bundle/Contents/MacOS/Audio2TXT" --self-test
     name="Audio2TXT-$version-$build-macOS-$architecture.dmg"
     AUDIO2TXT_BUNDLE="$bundle" AUDIO2TXT_DMG_OUTPUT="$temporary/$name" ./make-dmg.sh
     mv "$temporary/$name" "$output/$name"

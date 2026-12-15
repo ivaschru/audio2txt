@@ -36,7 +36,7 @@ connect=(ssh -i "$private/mirror-key" -o IdentitiesOnly=yes -o BatchMode=yes
 
 # Compare the live state before writing to either service. The mirror also
 # checks these snapshots under its lock during the final rename.
-for feed in appcast.xml appcast-arm64.xml appcast-x86_64.xml; do
+for feed in appcast-arm64.xml appcast-x86_64.xml; do
     curl -fsSL --retry 2 --max-time 25 "$github/macos-updates/$feed?before=$tag" -o "$private/feed"
     cmp "previous/github-$feed" "$private/feed"
     curl -fsSL --retry 2 --max-time 25 "$mirror/$feed?before=$tag" -o "$private/feed"
@@ -45,7 +45,10 @@ done
 stage=$("${connect[@]}" "umask 077; mktemp -d '$mirror_dir/.release.XXXXXXXX'")
 # Avoid treating an unexpected shell banner as a path or remote command.
 [[ "$stage" =~ ^/opt/ravelin-audio/macos-updates/\.release\.[a-zA-Z0-9]+$ ]]
-tar -cf - Audio2TXT-*.dmg release.sha256 mirror previous/mirror-*.xml | "${connect[@]}" "tar -xf - -C '$stage'"
+# Ship only the files for the two active feeds. Reusing an old artifact
+# directory must not republish a legacy universal installer or its feed.
+installers=(Audio2TXT-*-macOS-arm64.dmg Audio2TXT-*-macOS-x86_64.dmg)
+tar -cf - "${installers[@]}" release.sha256 mirror/appcast-{arm64,x86_64}.xml previous/mirror-appcast-{arm64,x86_64}.xml | "${connect[@]}" "tar -xf - -C '$stage'"
 "${connect[@]}" "bash -s -- '$mirror_dir' '$stage'" <<'MIRROR_ASSETS'
 set -euo pipefail
 base=$1
@@ -55,7 +58,7 @@ cd "$stage"
 grep '\.dmg$' release.sha256 | sha256sum -c -
 exec 9>"$base/.publish.lock"
 flock -x 9
-for feed in appcast.xml appcast-arm64.xml appcast-x86_64.xml; do
+for feed in appcast-arm64.xml appcast-x86_64.xml; do
     cmp "previous/mirror-$feed" "$base/$feed"
 done
 for file in Audio2TXT-*.dmg; do
@@ -69,7 +72,7 @@ MIRROR_ASSETS
 # GitHub publishes the prepared draft only after checking its stored assets.
 printf '%s\n' "${RELEASE_NOTES:-Audio2TXT ${tag#macos-v} для macOS.}" > "$private/notes.md"
 gh release create "$tag" -R "$repo" --target "$commit" --draft --title "Audio2TXT ${tag#macos-v} для macOS" \
-    --notes-file "$private/notes.md" Audio2TXT-*.dmg ffmpeg-portable-source.tar.gz
+    --notes-file "$private/notes.md" "${installers[@]}" ffmpeg-portable-source.tar.gz
 gh release view "$tag" -R "$repo" --json assets > "$private/github-assets.json"
 while read -r digest file; do
     [[ "$(jq -r --arg file "$file" '.assets[]|select(.name==$file)|.digest' "$private/github-assets.json")" == "sha256:$digest" ]]
@@ -86,12 +89,12 @@ while read -r digest file; do
 done < release.sha256
 # Recheck GitHub after upload, because another release could have finished
 # while these installers were transferring.
-for feed in appcast.xml appcast-arm64.xml appcast-x86_64.xml; do
+for feed in appcast-arm64.xml appcast-x86_64.xml; do
     curl -fsSL --retry 2 --max-time 25 "$github/macos-updates/$feed?activate=$tag" -o "$private/feed"
     cmp "previous/github-$feed" "$private/feed"
 done
-gh release upload macos-updates -R "$repo" --clobber github/*.xml
-for feed in appcast.xml appcast-arm64.xml appcast-x86_64.xml; do
+gh release upload macos-updates -R "$repo" --clobber github/appcast-arm64.xml github/appcast-x86_64.xml
+for feed in appcast-arm64.xml appcast-x86_64.xml; do
     curl -fsSL --retry 2 --max-time 25 "$github/macos-updates/$feed?verify=$tag" -o "$private/feed"
     cmp "github/$feed" "$private/feed"
 done
@@ -102,15 +105,15 @@ base=$1
 stage=$2
 exec 9>"$base/.publish.lock"
 flock -x 9
-for feed in appcast-arm64.xml appcast-x86_64.xml appcast.xml; do
+for feed in appcast-arm64.xml appcast-x86_64.xml; do
     cmp "$stage/previous/mirror-$feed" "$base/$feed"
 done
-for feed in appcast-arm64.xml appcast-x86_64.xml appcast.xml; do
+for feed in appcast-arm64.xml appcast-x86_64.xml; do
     install -m 0644 "$stage/mirror/$feed" "$base/.$feed.pending"
     mv "$base/.$feed.pending" "$base/$feed"
 done
 MIRROR_FEEDS
-for feed in appcast.xml appcast-arm64.xml appcast-x86_64.xml; do
+for feed in appcast-arm64.xml appcast-x86_64.xml; do
     curl -fsSL --retry 2 --max-time 25 "$mirror/$feed?verify=$tag" -o "$private/feed"
     cmp "mirror/$feed" "$private/feed"
 done

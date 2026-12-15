@@ -36,7 +36,13 @@ jobs:
       - name: Make Intel self-tests runnable
         run: arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
       - name: Build and verify all installers
-        run: ./macos/package.sh
+        run: |
+          ./macos/package.sh
+          # A fresh runner must produce exactly the two downloadable builds.
+          # An accidental third DMG would also add a notary submission.
+          cd macos/dist/installers
+          images=(Audio2TXT-*.dmg)
+          [[ ${#images[@]} == 2 && ${images[0]} == *-macOS-arm64.dmg && ${images[1]} == *-macOS-x86_64.dmg ]]
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: macos-ad-hoc-installers
