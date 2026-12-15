@@ -41,6 +41,19 @@ with tempfile.TemporaryDirectory() as directory:
     (root / "model-sizes.json").write_text(json.dumps(sizes))
     (root / "cached").write_bytes(contents["cached"])
 
+    # SIGINT прерывает Python в ожидании curl. В этом случае нельзя
+    # запускать зеркало или оставлять временный файл для следующей попытки.
+    with patch.object(offline.subprocess, "Popen") as popen:
+        popen.return_value.__enter__.return_value.wait.side_effect = KeyboardInterrupt
+        try:
+            offline.download("first", files[1][1], files[1][2], fallback="mirror",
+                             on_bytes=lambda *args: None)
+            raise AssertionError("Ожидалась отмена загрузки")
+        except KeyboardInterrupt:
+            assert popen.call_count == 1
+            assert not list(root.glob(".download-*")) and not files[1][1].exists()
+            assert files[0][1].read_bytes() == contents["cached"]
+
     def transfer(url, path, digest, *, fallback, on_bytes):
         if url == "second":
             on_bytes(4)

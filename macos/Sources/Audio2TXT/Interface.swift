@@ -380,7 +380,8 @@ struct LibraryView: View {
             Divider()
             Group {
                 if model.installingModels {
-                    ModelProgressView(state: model.modelSetupProgress ?? ModelActivity())
+                    ModelProgressView(state: model.modelSetupProgress ?? ModelActivity(),
+                                      cancel: model.cancelModelDownload)
                 } else {
                     Button {
                         Task { await model.setupModels() }
@@ -589,7 +590,8 @@ struct LibraryView: View {
             .buttonStyle(ActionButtonStyle(.secondary))
             // При первом запуске с кнопки «На Mac» боковая панель может быть скрыта.
             if model.installingModels && item.audioFile != nil {
-                ModelProgressView(state: model.modelSetupProgress ?? ModelActivity())
+                ModelProgressView(state: model.modelSetupProgress ?? ModelActivity(),
+                                  cancel: model.cancelModelDownload)
             }
             if let message = model.working[item.id] {
                 HStack {
@@ -1240,7 +1242,8 @@ struct SettingsView: View {
             if dictation.preferences.enabled {
                 if !dictation.modelsAvailable {
                     if model.installingModels {
-                        ModelProgressView(state: model.modelSetupProgress ?? ModelActivity())
+                        ModelProgressView(state: model.modelSetupProgress ?? ModelActivity(),
+                                          cancel: model.cancelModelDownload)
                     } else {
                         Button("Скачать локальную модель") { Task { await model.setupModels() } }
                             .buttonStyle(ActionButtonStyle(.secondary))

@@ -32,6 +32,7 @@ struct ModelActivity: Equatable, Decodable, Sendable {
 
 struct ModelProgressView: View {
     let state: ModelActivity
+    let cancel: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -48,5 +49,11 @@ struct ModelProgressView: View {
         .font(.subheadline)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
+        // Отдельная кнопка остаётся доступна VoiceOver независимо от
+        // обновления процентов. После проверки всех файлов останавливать нечего.
+        if !state.verified {
+            Button("Отменить загрузку", action: cancel)
+                .buttonStyle(.bordered)
+        }
     }
 }

@@ -144,6 +144,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
     private(set) var syncState: String?
     private var textSync: TextSyncPreferences?
     private(set) var modelActivity: ModelActivity?
+    @ObservationIgnored private var modelDownload: Task<Void, Error>?
     private(set) var modelsReady = false
     private(set) var speakerModelReady = false
     // Активный запрос отмечен в running. Когда он завершился, его цена
@@ -828,9 +829,22 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         speakerModelReady = models.hasSpeakers
     }
 
+    func cancelModelDownload() {
+        modelDownload?.cancel()
+    }
+
     @discardableResult
     func downloadModels(includeSpeakers: Bool = true) async -> Bool {
-        guard modelActivity == nil else { return false }
+        let installed = await installModels { [models] updates in
+            try await models.download(includeSpeakers: includeSpeakers, updates: updates)
+        }
+        return installed && modelsReady && (!includeSpeakers || speakerModelReady)
+    }
+
+    // Оба экрана управляют одной попыткой. Возвращаем её исход отдельно от
+    // состояния диска, чтобы отмена у последнего файла не запустила расшифровку.
+    func installModels(_ install: @escaping @Sendable (AsyncStream<ModelActivity>.Continuation) async throws -> Void) async -> Bool {
+        guard modelDownload == nil else { return false }
         modelActivity = ModelActivity()
         // В карточке и настройках одно состояние. Медленный интерфейс
         // пропускает промежуточные байты, но не накапливает очередь задач.
@@ -838,16 +852,28 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         let display = Task {
             for await state in events where state != modelActivity { modelActivity = state }
         }
-        do {
-            try await models.download(includeSpeakers: includeSpeakers, updates: updates)
-        } catch { self.error = error.localizedDescription }
+        let download = Task { try await install(updates) }
+        modelDownload = download
+        let result = await withTaskCancellationHandler {
+            await download.result
+        } onCancel: {
+            download.cancel()
+        }
         // Дожидаемся последнего события до сброса прогресса. Иначе после
         // ошибки запоздалое обновление может навсегда выключить кнопку.
         updates.finish()
         await display.value
         refreshModels()
         modelActivity = nil
-        return modelsReady && (!includeSpeakers || speakerModelReady)
+        modelDownload = nil
+        // URLSession может вернуть URLError.cancelled вместо CancellationError.
+        // Скрываем только ошибку заведомо отменённой попытки.
+        guard !download.isCancelled else { return false }
+        if case .failure(let failure) = result {
+            error = failure.localizedDescription
+            return false
+        }
+        return true
     }
 
     func transcribe(_ item: Recording, speakers: Bool, isDictation: Bool = false) async {

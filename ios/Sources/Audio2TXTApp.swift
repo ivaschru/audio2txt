@@ -429,7 +429,7 @@ struct Home: View {
         if arguments.contains("--audio2txt-vad-smoke") { await DictationSmoke.run() }
         #if targetEnvironment(simulator)
         if arguments.contains("--audio2txt-playback-smoke") { await IntegrationSmoke.runPlayback(library: library) }
-        if arguments.contains("--audio2txt-account-smoke") { IntegrationSmoke.runAccountDeletion() }
+        if arguments.contains("--audio2txt-account-smoke") { await IntegrationSmoke.runAccountDeletion(library: library) }
         if arguments.contains("--audio2txt-smoke") { await IntegrationSmoke.run(library: library) }
         if arguments.contains("--audio2txt-recording-smoke") { await IntegrationSmoke.runRecordingActivity(library: library) }
         #endif
@@ -819,7 +819,7 @@ private struct RecordingDetail: View {
                 VStack(spacing: 9) { localButton; cloudButton }
             }
             if let state = library.modelActivity {
-                ModelProgressView(state: state)
+                ModelProgressView(state: state, cancel: library.cancelModelDownload)
             }
         }.padding(15)
             .background(Palette.card, in: RoundedRectangle(cornerRadius: 18))
@@ -977,7 +977,7 @@ private struct Settings: View {
                     NavigationLink("Словарь") { DictionarySettings(dictionary: library.dictionary) }
                 }
                 Section("Распознавание на iPhone") {
-                    if let state = library.modelActivity { ModelProgressView(state: state) }
+                    if let state = library.modelActivity { ModelProgressView(state: state, cancel: library.cancelModelDownload) }
                     else if library.modelsReady && library.speakerModelReady { Label("Модели готовы", systemImage: "checkmark.circle") }
                     else { Button("Скачать локальные модели") { Task { await library.downloadModels() } } }
                     if library.modelsReady && !library.speakerModelReady {

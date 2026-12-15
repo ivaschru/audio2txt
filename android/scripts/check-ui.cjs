@@ -41,14 +41,25 @@ async function main() {
         await last("import");
         await button("Настройки").click();
         assert.equal(await page.getByText("Модели готовы").count(),1);
-        const downloading = {...empty,models:false,work:{label:"Загрузка моделей · 235 из 500 МБ",percent:47}};
+        const downloading = {...empty,models:false,work:{label:"Загрузка моделей · 235 из 500 МБ",percent:47,
+            modelDownload:true,cancel:true,cancelLabel:"Отменить загрузку",ticket:"attempt1"}};
         await render(downloading);
         const progressTitle = "Загрузка моделей · 47% · 235 из 500 МБ";
         assert.equal(await page.getByText(progressTitle,{exact:true}).filter({visible:true}).count(),1);
         assert.equal(await page.locator("progress.progress-bar").getAttribute("value"),"47");
+        assert.equal(await button("Скачать локальные модели").count(),0);
+        await button("Отменить загрузку").click();
+        assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"cancelWork",ticket:"attempt1"});
+        await render({...empty,models:false});
+        await button("Скачать локальные модели").click();
+        await last("models");
+        await render({...downloading,work:{...downloading.work,ticket:"attempt2"}});
         await button("Готово").click();
         assert.equal(await page.getByText(progressTitle,{exact:true}).filter({visible:true}).count(),1);
+        await button("Отменить загрузку").click();
+        assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"cancelWork",ticket:"attempt2"});
         await render(empty);
+        assert.equal(await button("Отменить загрузку").count(),0);
         assert.equal(await page.getByText(progressTitle,{exact:true}).filter({visible:true}).count(),0);
         await button("Настройки").click();
         await button("Словарь").click();

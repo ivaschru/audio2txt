@@ -292,7 +292,7 @@ class ProcessingService : Service() {
                     // должно обновлять повторную попытку той же записи.
                     app.scope.launch {
                         if (ticket.id in tasks) {
-                            ticket.work = Work(label,ticket.work.row,percent)
+                            ticket.work = ticket.work.copy(label=label,percent=percent)
                             app.update()
                             if (tasks.size == 1) refreshNotification()
                         }
@@ -341,7 +341,7 @@ class ProcessingService : Service() {
         if (count > 1) return builder.setContentText("Заданий в облаке: $count").setProgress(100,0,true).build()
         return builder.setContentText(state.label)
             .setProgress(100,state.percent.coerceIn(0,100),state.percent < 0)
-            .addAction(Notification.Action.Builder(null,"Остановить",
+            .addAction(Notification.Action.Builder(null,state.cancelLabel,
                 action(ticket.id.hashCode(),"cancel",ticket.id)).build()).build()
     }
 
