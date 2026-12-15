@@ -304,7 +304,7 @@ private struct OnboardingExample: View {
                     .fixedSize(horizontal: false, vertical: true)
             case .export:
                 option("Копировать в буфер обмена", icon: "doc.on.doc")
-                option("Копировать путь к TXT-файлу", icon: "doc.text")
+                option("Копировать TXT-файл", icon: "doc.text")
                 option("Сохранить в файл", icon: "square.and.arrow.down")
             case .dictation:
                 HStack(spacing: 8) {

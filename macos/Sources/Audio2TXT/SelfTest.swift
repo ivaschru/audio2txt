@@ -81,7 +81,7 @@ enum SelfTest {
         try checkPlaybackSlider(in: directory)
         try checkReadingParagraphs()
         try checkExport(input)
-        try checkCopyTranscriptPath(input, in: directory)
+        try checkCopyTranscriptFile(input, in: directory)
         try checkRemoval(input, in: directory)
         try checkRecordingDates(input, in: directory)
         try checkRetention(input, in: directory)
@@ -822,7 +822,7 @@ enum SelfTest {
         }
     }
 
-    private static func checkCopyTranscriptPath(_ input: Transcript, in directory: URL) throws {
+    private static func checkCopyTranscriptFile(_ input: Transcript, in directory: URL) throws {
         let library = directory.appendingPathComponent("Export Library", isDirectory: true)
         let model = Library(libraryRoot: library, restoreAccount: false)
         let id = UUID()
@@ -830,31 +830,36 @@ enum SelfTest {
         let target = recording.appendingPathComponent("Расшифровка.txt")
         let clipboard = NSPasteboard.withUniqueName()
         defer { clipboard.releaseGlobally() }
+        func pastedFiles() -> [URL]? {
+            clipboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        }
 
         // Text-only cabinet entries start without a recording directory.
         let first = TranscriptExport(input, title: "Встреча", includeSpeakers: true, includeTimes: true)
-        model.copyTranscriptPath(first, for: id, clipboard: clipboard)
-        guard clipboard.string(forType: .string) == target.path,
-              try String(contentsOf: target, encoding: .utf8) == first.plainText else {
-            throw AppError.message("Путь к новому TXT или настройки экспорта неверны.")
+        model.copyTranscriptFile(first, for: id, clipboard: clipboard)
+        guard clipboard.types?.contains(.fileURL) == true, pastedFiles() == [target],
+              clipboard.string(forType: .string) == nil,
+              let file = pastedFiles()?.first,
+              try String(contentsOf: file, encoding: .utf8) == first.plainText else {
+            throw AppError.message("Буфер обмена должен содержать TXT-файл с выбранными настройками экспорта.")
         }
 
         // A later click updates the same file with the currently shown text
-        // and options. Switching title must not strand the copied path.
+        // and options, including after the recording has been renamed.
         let updated = TranscriptExport(input, title: "Новое название", includeSpeakers: false, includeTimes: false)
-        model.copyTranscriptPath(updated, for: id, clipboard: clipboard)
-        guard clipboard.string(forType: .string) == target.path,
+        model.copyTranscriptFile(updated, for: id, clipboard: clipboard)
+        guard pastedFiles() == [target],
               try String(contentsOf: target, encoding: .utf8) == updated.plainText,
               try FileManager.default.contentsOfDirectory(atPath: recording.path) == [target.lastPathComponent] else {
             throw AppError.message("Повторное копирование должно обновить тот же TXT.")
         }
 
         // Block just the destination directory. A failed save must not put
-        // a path to nonexistent text into the user's clipboard.
+        // a reference to a nonexistent file into the user's clipboard.
         let invalid = UUID()
         try Data().write(to: library.appendingPathComponent(invalid.uuidString))
-        model.copyTranscriptPath(first, for: invalid, clipboard: clipboard)
-        guard clipboard.string(forType: .string) == target.path, model.failure != nil else {
+        model.copyTranscriptFile(first, for: invalid, clipboard: clipboard)
+        guard pastedFiles() == [target], model.failure != nil else {
             throw AppError.message("Неудачная запись TXT заменила содержимое буфера обмена.")
         }
     }

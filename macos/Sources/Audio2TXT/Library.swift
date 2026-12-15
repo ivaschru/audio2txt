@@ -681,24 +681,24 @@ final class Library: ObservableObject {
         }
     }
 
-    func copyTranscriptPath(_ transcript: TranscriptExport, for id: UUID,
+    func copyTranscriptFile(_ transcript: TranscriptExport, for id: UUID,
                             clipboard: NSPasteboard = .general) {
         do {
-            // Cabinet-only entries may not have a directory yet. Keep one
-            // stable TXT per recording, even after a rename or a change of
-            // export settings, so previously copied paths still work.
+            // A cabinet-only entry may not have a folder yet. Keep the
+            // export beside its recording so it survives app exit and is
+            // removed with the recording's local files.
             let directory = folder(id)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let target = directory.appendingPathComponent("Расшифровка.txt")
             try transcript.data(for: .txt).write(to: target, options: .atomic)
 
-            // Publish the absolute path only after the new TXT is on disk.
-            // If writing fails, keep the user's old clipboard contents.
+            // Publish the file URL after writing the TXT. Apps that accept
+            // pasted files can then attach it without treating it as text.
             clipboard.clearContents()
-            if clipboard.setString(target.path, forType: .string) {
-                notice = "Путь к TXT-файлу скопирован"
+            if clipboard.writeObjects([target as NSURL]) {
+                notice = "TXT-файл скопирован"
             } else {
-                failure = "Не удалось скопировать путь к TXT-файлу."
+                failure = "Не удалось скопировать TXT-файл."
             }
         } catch { failure = "Не удалось сохранить TXT-файл. \(error.localizedDescription)" }
     }

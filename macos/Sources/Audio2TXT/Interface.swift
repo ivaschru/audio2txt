@@ -681,7 +681,7 @@ private struct TranscriptPanel: View {
             }
             Divider()
             Button("Копировать в буфер обмена") { model.copyTranscript(snapshot()) }
-            Button("Копировать путь к TXT-файлу") { model.copyTranscriptPath(snapshot(), for: item.id) }
+            Button("Копировать TXT-файл") { model.copyTranscriptFile(snapshot(), for: item.id) }
         } label: {
             Label("Экспорт", systemImage: "square.and.arrow.up")
         }
