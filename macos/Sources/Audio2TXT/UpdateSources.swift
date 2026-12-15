@@ -1,6 +1,21 @@
 import Foundation
 import Sparkle
 
+enum UpdateMode {
+    case manual, notify, automatic
+
+    init(checks: Bool, installs: Bool) {
+        if !checks { self = .manual }
+        else { self = installs ? .automatic : .notify }
+    }
+}
+
+extension SPUUpdater {
+    @MainActor var updateMode: UpdateMode {
+        UpdateMode(checks: automaticallyChecksForUpdates, installs: automaticallyDownloadsUpdates)
+    }
+}
+
 enum UpdateSources {
     static let primary = "https://github.com/ivaschru/audio2txt/releases/download/macos-updates"
     static let mirror = "https://audio2txt.ru/audio/assets/macos"

@@ -8,6 +8,12 @@ import SwiftUI
 @MainActor
 enum SelfTest {
     private static func checkUpdateSources() throws {
+        guard UpdateMode(checks: false, installs: false) == .manual,
+              UpdateMode(checks: false, installs: true) == .manual,
+              UpdateMode(checks: true, installs: false) == .notify,
+              UpdateMode(checks: true, installs: true) == .automatic else {
+            throw AppError.message("Неверное сочетание настроек обновлений.")
+        }
         let noNetwork = NSError(domain: SUSparkleErrorDomain, code: Int(SUError.downloadError.rawValue),
                                 userInfo: [NSUnderlyingErrorKey: URLError(.cannotConnectToHost)])
         let badCertificate = NSError(domain: SUSparkleErrorDomain, code: Int(SUError.downloadError.rawValue),

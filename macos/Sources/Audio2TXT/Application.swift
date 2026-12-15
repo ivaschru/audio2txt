@@ -29,12 +29,14 @@ struct Application {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, SPUUpdaterDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, SPUUpdaterDelegate,
+                         @preconcurrency SPUStandardUserDriverDelegate {
     private let model = Library()
     private lazy var dictation = Dictation(models: model.models, dictionary: model.dictionary)
     private let onboarding = Onboarding()
     private let mainNavigation = MainWindowNavigation()
     private var canQuit: Bool { model.canQuit && !dictation.inProgress }
+    private var canRestartForUpdate: Bool { canQuit && model.canRestartForUpdate }
     private var status: NSStatusItem!
     private var main: NSWindow?
     private var capture: NSPanel?
@@ -55,22 +57,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var updateReadiness: AnyCancellable?
     private var appearanceChanges: AnyCancellable?
     private var scaleChanges: AnyCancellable?
+    private var showScheduledUpdate = false
+    private var automaticInstall: (() -> Void)?
     private var deferredInstall: (() -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = ApplicationMenu.make(settingsTarget: self, settingsAction: #selector(showSettings))
-        updates = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self, userDriverDelegate: nil)
+        updates = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self, userDriverDelegate: self)
         // Request the launch check before Sparkle's first scheduler cycle.
         // Sparkle schedules subsequent checks and owns the user's preference.
         if updates.updater.automaticallyChecksForUpdates {
             updates.updater.checkForUpdatesInBackground()
         }
-        // Sparkle may finish downloading while a capture is being saved.
-        // Resume its installation callback only after both capture flags clear.
-        updateReadiness = model.$recordingSince.combineLatest(model.$captureBusy).sink { [weak self] since, busy in
-            if since == nil && !busy {
-                Task { @MainActor in self?.resumeDeferredInstall() }
-            }
+        // A downloaded update can arrive while a recording or another local
+        // operation is in progress. Recheck after the published state is set.
+        updateReadiness = model.updateActivityChanges.sink { [weak self] in
+            Task { @MainActor in self?.advanceUpdate() }
         }
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         status.button?.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
@@ -92,7 +94,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             Task { @MainActor in
                 guard let self else { return }
                 self.refreshDictationPanel()
-                self.resumeDeferredInstall()
+                self.advanceUpdate()
             }
         }
         updateIcon()
@@ -131,6 +133,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func applicationWillResignActive(_ notification: Notification) {
         model.setLibraryVisible(false)
+        // Foreground edits may be unsaved. Give AppKit time to hand off focus
+        // before deciding whether a silent restart can proceed.
+        Task { @MainActor [weak self] in self?.advanceUpdate() }
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
@@ -209,8 +214,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let check = add(menu, "Проверить обновления…", #selector(checkForUpdates), icon: nil)
         check.isEnabled = canQuit && updates.updater.canCheckForUpdates
         let auto = add(menu, "Устанавливать обновления автоматически", #selector(toggleAutomaticUpdates), icon: nil)
-        auto.isEnabled = updates.updater.allowsAutomaticUpdates
-        auto.state = updates.updater.automaticallyDownloadsUpdates ? .on : .off
+        auto.isEnabled = updates.updater.automaticallyChecksForUpdates && updates.updater.allowsAutomaticUpdates
+        auto.state = updates.updater.updateMode == .automatic ? .on : .off
         menu.addItem(.separator())
         let quit = add(menu, "Закрыть Audio2TXT", #selector(quitApp), icon: nil)
         quit.isEnabled = model.canQuit
@@ -292,6 +297,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
+        automaticInstall = nil
+        deferredInstall = nil
         let finishedOnMirror = usingUpdateMirror
         usingUpdateMirror = false
         guard !finishedOnMirror, UpdateSources.mirrorCanHelp(with: error) else { return }
@@ -312,17 +319,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
+    func updater(_ updater: SPUUpdater, willInstallUpdateOnQuit item: SUAppcastItem,
+                 immediateInstallationBlock installHandler: @escaping () -> Void) -> Bool {
+        guard updater.updateMode == .automatic else { return false }
+        // Sparkle normally waits for the app to quit. Menu bar apps often
+        // stay open for days, so request Sparkle's own silent relaunch once
+        // the user has left the app and any local work has finished.
+        automaticInstall = installHandler
+        Task { @MainActor [weak self] in self?.advanceUpdate() }
+        return true
+    }
+
     func updater(_ updater: SPUUpdater, shouldPostponeRelaunchForUpdate item: SUAppcastItem,
                  untilInvokingBlock installHandler: @escaping () -> Void) -> Bool {
-        guard !canQuit else { return false }
+        // A recording may have started since the installer became ready.
+        // Check again when Sparkle is actually about to terminate the app.
+        guard !canRestartForUpdate else { return false }
         deferredInstall = installHandler
         return true
     }
 
-    private func resumeDeferredInstall() {
-        guard canQuit, let install = deferredInstall else { return }
-        deferredInstall = nil
-        install()
+    var supportsGentleScheduledUpdateReminders: Bool { true }
+
+    func standardUserDriverShouldHandleShowingScheduledUpdate(_ update: SUAppcastItem,
+                                                               andInImmediateFocus immediateFocus: Bool) -> Bool {
+        // In the checks-only mode we bring the standard window forward
+        // ourselves. Sparkle retains control of prompts such as authorization.
+        updates.updater.updateMode != .notify
+    }
+
+    func standardUserDriverWillHandleShowingUpdate(_ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem,
+                                                  state: SPUUserUpdateState) {
+        guard !handleShowingUpdate else { return }
+        showScheduledUpdate = true
+        advanceUpdate()
+    }
+
+    func standardUserDriverDidReceiveUserAttention(forUpdate update: SUAppcastItem) {
+        showScheduledUpdate = false
+    }
+
+    func standardUserDriverWillFinishUpdateSession() {
+        showScheduledUpdate = false
+    }
+
+    private func advanceUpdate() {
+        if showScheduledUpdate, canQuit {
+            showScheduledUpdate = false
+            // With a scheduled alert waiting, this API focuses that alert
+            // instead of starting another network request.
+            updates.updater.checkForUpdates()
+        }
+        guard canRestartForUpdate else { return }
+        if let install = deferredInstall {
+            deferredInstall = nil
+            install()
+        } else if !NSApp.isActive, updates.updater.updateMode == .automatic, let install = automaticInstall {
+            automaticInstall = nil
+            install()
+        }
     }
 
     @objc private func toggleCapture() {
