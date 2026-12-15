@@ -1030,8 +1030,8 @@ final class Library: ObservableObject {
             modelSetupProgress = nil
             installingModels = false
         }
-        let download = Task { [models] in
-            try await Offline.setup(models: models) { [weak self] progress in
+        let download = Task { [weak self, models] in
+            try await Offline.setup(models: models) { progress in
                 self?.modelSetupProgress = progress
             }
         }

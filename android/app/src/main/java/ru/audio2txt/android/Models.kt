@@ -8,6 +8,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -78,7 +79,13 @@ class Models(private val root: File,
     private suspend fun Call.readModel(consume: (Response) -> Unit) = coroutineScope {
         val call = this@readModel
         val watcher = launch(start = CoroutineStart.UNDISPATCHED) {
-            try { awaitCancellation() } finally { call.cancel() }
+            try {
+                awaitCancellation()
+            } finally {
+                // При штатном завершении снимаем только подписку. Завершённый
+                // HTTP-запрос не должен получить событие отмены от OkHttp.
+                if (!this@coroutineScope.isActive) call.cancel()
+            }
         }
         try {
             call.execute().use(consume)

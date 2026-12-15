@@ -591,7 +591,7 @@ struct LibraryView: View {
             // При первом запуске с кнопки «На Mac» боковая панель может быть скрыта.
             if model.installingModels && item.audioFile != nil {
                 ModelProgressView(state: model.modelSetupProgress ?? ModelActivity(),
-                                      cancel: model.cancelModelDownload)
+                                  cancel: model.cancelModelDownload)
             }
             if let message = model.working[item.id] {
                 HStack {
@@ -1243,7 +1243,7 @@ struct SettingsView: View {
                 if !dictation.modelsAvailable {
                     if model.installingModels {
                         ModelProgressView(state: model.modelSetupProgress ?? ModelActivity(),
-                                      cancel: model.cancelModelDownload)
+                                          cancel: model.cancelModelDownload)
                     } else {
                         Button("Скачать локальную модель") { Task { await model.setupModels() } }
                             .buttonStyle(ActionButtonStyle(.secondary))
