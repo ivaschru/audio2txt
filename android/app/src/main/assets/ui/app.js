@@ -175,9 +175,6 @@ function finishSwipe(cancelled) {
     }
     swipe = null;
 }
-function trashLabel(row) {
-    return state.auto && (row.cloud || row.hasLocal) ? "Переместить в общую корзину" : "Удалить с Android";
-}
 function rowButton(row) {
     const item = el("button","item");
     const meta = [clock(row.duration),displayDate.format(new Date(row.created))];
@@ -189,7 +186,7 @@ function rowButton(row) {
     item.append(el("span","item-icon",icon(row.text?"check":"wave")),
         el("span","item-text",el("b",null,row.title),el("small","muted numeric",meta.join(" · "))),
         el("span","tail",row.cloud ? icon("cloud") : null,icon("right")));
-    const trash = btn(trashLabel(row),"swipe-trash",()=>{
+    const trash = btn("В корзину","swipe-trash",()=>{
         closeRow();
         // Тот же обратимый перенос, что в меню записи.
         native("trash",{id:row.id});
@@ -560,7 +557,7 @@ function drawSheet(force = false) {
                     link("Синхронизировать",()=>native("sync"),"refresh"),
                     el("small","muted","Потяните список записей вниз, чтобы синхронизировать данные с личным кабинетом."),
                     check("Автосинхронизация",state.auto,value=>setting("auto",value)),
-                    el("small","muted","Синхронизируются тексты, названия, правки, словарь и общие настройки. Аудио остаётся на устройстве. При включённой автосинхронизации корзина общая."),
+                    el("small","muted","Синхронизируются тексты, названия, правки, словарь и общие настройки. Аудио остаётся на устройстве. Корзина общая и при ручной синхронизации."),
                     link("Выйти",()=>native("logout"),null,true)
                 ] : [link("Войти в Audio2TXT",()=>native("login"),"cloud")]),
                 group(link("Словарь",()=>show("dictionary"),"text")),
@@ -608,13 +605,9 @@ function drawSheet(force = false) {
             if (row.cloud) {
                 actions.push(link("Открыть в кабинете",cmd("editor"),"cloud"));
                 if (row.cloudAudio && !row.audio) actions.push(link("Скачать аудио",cmd("downloadAudio"),"download"));
-                if (!state.auto) {
-                    actions.push(link("Удалить из кабинета…",()=>show("delete",{row,both:false}),"trash",true));
-                    actions.push(link("Удалить с Android и из кабинета…",()=>show("delete",{row,both:true}),"trash",true));
-                }
             }
             if (state.account) actions.push(link("Синхронизировать",cmd("sync"),"refresh"));
-            actions.push(link(trashLabel(row),cmd("trash"),"trash",true));
+            actions.push(link("В корзину",cmd("trash"),"trash",true));
             content=[group(...actions)];
             break;
         }
@@ -647,13 +640,6 @@ function drawSheet(force = false) {
             done="Отмена";
             content=[el("p",null,data.row.title),btn("Удалить","secondary danger",
                 close(()=>{native("erase",{id:data.row.id}); show("trash");}),"trash")];
-            break;
-        case "delete":
-            title=data.both ? "Удалить в обоих местах?" : "Удалить из кабинета?";
-            done="Отмена";
-            content=[el("p",null,data.both ? "Запись исчезнет из кабинета. Локальная копия попадёт в корзину на Android."
-                : "Облачная запись будет удалена из кабинета."),
-                btn("Удалить","secondary danger",close(()=>native("deleteCloud",{id:data.row.id,both:data.both})),"trash")];
             break;
         case "price": {
             title="Расшифровка в облаке";

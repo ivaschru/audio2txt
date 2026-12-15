@@ -46,7 +46,7 @@ class AccountSyncTest {
             assertEquals("GET",server.takeRequest().method)
             val id = db.items.single().id
             val deleted = 1700000000123L
-            db.change(id) { it.copy(title="Новое",deleted=deleted).mark(user.id,"title").mark(user.id,"trashedAt") }
+            db.change(id) { it.copy(title="Новое").mark(user.id,"title").withTrashDate(user.id,deleted) }
             db.maintenance(7,emptySet(),deleted+Library.DAY*8)
             val restored = Library(temp.root).apply { load() }
             val sync = Sync(restored,server.api(),rawAudio)
@@ -64,7 +64,7 @@ class AccountSyncTest {
             assertFalse(restored.require(id).hasPendingTrash)
             // Перенос в корзину и переименование не меняют разбиение.
             assertEquals(1,restored.require(id).readingText(user.id)!!.cues.size)
-            restored.change(id) { it.copy(deleted=null).mark(user.id,"trashedAt") }
+            restored.change(id) { it.withTrashDate(user.id,null) }
             server.reply(entry(2,"Новое"))
             server.reply(page("3"))
             sync.synchronize(user) { _,_ -> }
@@ -113,7 +113,9 @@ class AccountSyncTest {
     @Test fun onlyNewSharedTrashIsSentWithFirstText() = runBlocking {
         val db = Library(temp.root).apply { load() }
         val old = Recording("Старая",deleted=1700000000100,local=doc)
-        val recent = Recording("Новая",deleted=1700000000200,local=doc).mark("a","trashedAt")
+        val recent = Recording("Новая",local=doc,localOwner="a").withTrashDate("a",1700000000200)
+        assertNull(recent.withTrashDate("a",null).trashAccount)
+        assertNull(Recording("Гость",local=doc).withTrashDate("a",1700000000200).trashAccount)
         db.add(old)
         db.add(recent)
         MockWebServer().use { server ->

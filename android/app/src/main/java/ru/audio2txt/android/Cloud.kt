@@ -158,9 +158,6 @@ class Api(private val origin: String = ORIGIN) {
         .put("trashedAt", row.deleted?.takeIf { row.trashAccount == user.id }?.div(1000.0))).getString("id")
     fun setRecordedAt(user: Account, id: String, seconds: Double) =
         call("$library/$id/recorded-at", user, "PATCH", obj("recordedAt" to seconds))
-    fun remove(user: Account, id: String) {
-        if (!call("$library/$id",user,"DELETE").getBoolean("ok")) throw IOException("Кабинет не подтвердил удаление.")
-    }
     fun job(user: Account,id: String) = call("/api/v1/jobs/$id",user)
     fun patch(user: Account, id: String, data: JSONObject) = call("$library/$id", user, "PATCH", data)
 
@@ -293,7 +290,7 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
                                   acknowledged: Recording? = null): Recording {
         // Если PUT успел создать запись, а ответ потерялся, у нас ещё нет
         // CabinetCopy. Привязываем изменения к отправленному снимку. Для
-        // локального удаления с выключенной синхронизацией не создаём PATCH.
+        // старой локальной корзины без команды переноса не создаём PATCH.
         val sent = initial?.takeIf { localOwner == account && (
             entry.stringOrNull("localId")?.equals(id,ignoreCase=true) == true || acknowledged?.initial != null) }
         val old = cloud(account)?.takeIf { it.id == remote.id } ?: sent?.let { base ->
@@ -569,18 +566,6 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
         val name = "cabinet-" + UUID.randomUUID() + ".mp3"
         api.download(user,remote.id,File(db.folder(row.id),name))
         db.change(row.id) { it.copy(file=name) }
-    }
-
-    fun remove(user: Account,row: Recording,both: Boolean) {
-        val copy = checkNotNull(row.cloud(user.id))
-        api.remove(user,copy.id)
-        // No local change until DELETE is acknowledged. Avoid recreating a
-        // deleted remote document on the next automatic text sync.
-        db.change(row.id) {
-            it.copy(cabinet=it.cabinet - user.id, suppressed=it.suppressed + user.id,
-                local=it.local ?: copy.text, localEdited=if (it.local == null) copy.documentVersion > 0 else it.localEdited,
-                deleted=if (both) System.currentTimeMillis() else it.deleted)
-        }
     }
 
     internal suspend fun transcribe(user: Account, row: Recording, speakers: Boolean, approved: Price?,

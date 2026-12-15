@@ -220,7 +220,7 @@ async function main() {
             await send("touchMove",1);
             await send(end);
         };
-        const reveal = button("Удалить с Android");
+        const reveal = button("В корзину");
         const listState = {...signed,rows:[{...row,cloud:true},{...row,id:"2",title:"Вторая",created:1}]};
         await render(listState);
         await drain();
@@ -239,8 +239,8 @@ async function main() {
         await swipeRow(0,100);
         assert.equal(await reveal.count(),0);
         assert.deepEqual(await drain(),[]);
-        // Только отдельное нажатие перемещает запись в корзину телефона,
-        // в том числе у записи с копией в личном кабинете.
+        // Вручную и по таймеру отправляется одно и то же действие.
+        // Сам свайп только открывает кнопку.
         await swipeRow(0,-110);
         await reveal.tap();
         assert.deepEqual(await drain(),[{action:"trash",id:row.id}]);
@@ -248,20 +248,20 @@ async function main() {
         await swipeRow(0,5,100);
         assert.deepEqual(await drain(),[{action:"sync"}]);
 
-        // Та же кнопка при включённой синхронизации сообщает о действии
-        // на всех устройствах. Без отдельного нажатия ничего не удаляется.
+        // Включение таймера не меняет команду.
         await render({...listState,auto:true});
         await swipeRow(0,-110);
         assert.deepEqual(await drain(),[]);
-        await button("Переместить в общую корзину").tap();
+        await button("В корзину").tap();
         assert.deepEqual(await drain(),[{action:"trash",id:row.id}]);
         const withEdits = {...full,cloud:true,preferCloud:true,
             alternative:{speakers:{},cues:[{start:0,end:200,speaker:null,text:"Новая версия"}]}};
-        await render({...signed,auto:true,rows:[withEdits],selected:withEdits,textSize:"large"});
+        await render({...signed,auto:false,rows:[withEdits],selected:withEdits,textSize:"large"});
         assert.equal(await page.locator(".cue p").textContent(),"Новая версия");
         await button("Действия с записью").click();
         assert.equal(await button("Удалить из кабинета…").count(),0);
-        assert.equal(await button("Переместить в общую корзину").count(),1);
+        assert.equal(await button("Удалить с Android и из кабинета…").count(),0);
+        assert.equal(await button("В корзину").count(),1);
         await button("Синхронизировать").click();
         assert.equal((await drain()).at(-1).action,"sync");
 

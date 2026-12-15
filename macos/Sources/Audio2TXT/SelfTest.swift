@@ -729,9 +729,16 @@ enum SelfTest {
         item.title = "После отправки"
         item.enqueue(owner) { $0.title = "После отправки" }
         let sent = item.pendingEdits![owner]!
-        item.moveToTrash(at: old)
-        item.sharedTrashOwner = owner
-        item.enqueue(owner) { $0.trash = .move(old) }
+        // Та же очередь нужна и при выключенном таймере. Проверяем отмену
+        // до первой отправки и сохранение более новой команды после ответа.
+        item.setTrashDate(old, account: owner)
+        var undo = item
+        undo.setTrashDate(nil, account: owner)
+        undo.acknowledge(.init(trash: .move(old)), owner: owner)
+        guard undo.trashedAt == nil, undo.trashExpiresAt == nil,
+              undo.pendingEdits?[owner]?.trash == .restore else {
+            throw AppError.message("Ответ на удаление отменил восстановление.")
+        }
         var remote = CloudEntry(id: "server", title: "До отправки", duration: 5000,
                                 created: old.timeIntervalSince1970, recordedAt: nil, needsRecordedAt: nil,
                                 version: 1, audio: false, localId: item.id, documentVersion: 0)

@@ -196,12 +196,6 @@ internal sealed class Cloud : IRecordCloud, IDictionaryCloud, IPreferenceCloud
     public Task<CloudEntry> SetRecordedAtAsync(string id, double recordedAt, CloudAccount account) =>
         SendAsync<CloudEntry>(Resource(id) + "/recorded-at", HttpMethod.Patch, account, new { recordedAt });
 
-    public async Task RemoveAsync(string id, CloudAccount account)
-    {
-        var result = await SendAsync<Receipt>(Resource(id), HttpMethod.Delete, account);
-        if (!result.Ok) throw new InvalidDataException("Кабинет не подтвердил удаление.");
-    }
-
     public async Task DownloadAsync(string id, string path, CloudAccount account)
     {
         using var request = Request(Resource(id) + "/audio", HttpMethod.Get, account);

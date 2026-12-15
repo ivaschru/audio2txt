@@ -151,6 +151,19 @@ data class Recording(
             deleted.takeIf { trashAccount == account },duration))
     }
 
+    // Удаление и восстановление используют одну очередь в обоих режимах.
+    // Для старой локальной корзины нет команды на сервере, которую надо
+    // отменить. Гостевая запись тоже не получает владельца от одного свайпа.
+    fun withTrashDate(account: String?, date: Long?): Recording {
+        val updated = copy(deleted = date)
+        if (account == null) return updated
+        val link = cloud(account)
+        if (link == null && localOwner != account && trashAccount != account) return updated
+        if (date == null && link?.trashedAt == null && link?.pending?.contains("trashedAt") != true)
+            return updated.copy(trashAccount = null)
+        return updated.mark(account, "trashedAt")
+    }
+
     fun mark(account: String?, field: String): Recording {
         val copy = cloud(account)
         if (account == null || copy == null)

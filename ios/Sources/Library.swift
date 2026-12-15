@@ -143,7 +143,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
     private(set) var account: CloudAccount?
     private(set) var syncState: String?
     private var textSync: TextSyncPreferences?
-    private(set) var modelActivity: String?
+    private(set) var modelActivity: ModelActivity?
     private(set) var modelsReady = false
     private(set) var speakerModelReady = false
     // Активный запрос отмечен в running. Когда он завершился, его цена
@@ -358,22 +358,12 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         }
     }
 
-    func usesSharedTrash(_ item: Recording) -> Bool {
-        guard automaticSyncEnabled, let owner = account?.accountId else { return false }
-        return cabinetCopy(item) != nil || (item.localText != nil && item.includedInSync(for: owner, automatic: true)
-                                            && !item.suppressedCabinet.contains(owner))
-    }
-
     @discardableResult
     func removeFromPhone(_ item: Recording) -> Bool {
         do {
             let date = Date()
             try change(item.id) {
-                $0.deletedAt = date
-                if usesSharedTrash($0), let id = account?.accountId {
-                    $0.sharedTrashOwner = id
-                    $0.enqueue(id) { $0.trash = .move(date) }
-                }
+                $0.setTrashDate(date, account: account?.accountId)
             }
             if playbackID == item.id { closePlayer() }
             return true
@@ -391,10 +381,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
                 try cursors.commit(nil, for: owner, in: root)
             }
             try change(item.id) {
-                if automaticSyncEnabled, let id = account?.accountId, $0.sharedTrashOwner == id {
-                    $0.enqueue(id) { $0.trash = .restore }
-                }
-                $0.deletedAt = nil
+                $0.setTrashDate(nil, account: account?.accountId)
             }
         }
     }
@@ -841,13 +828,26 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         speakerModelReady = models.hasSpeakers
     }
 
-    func downloadModels(includeSpeakers: Bool = true) async {
-        guard modelActivity == nil else { return }
-        modelActivity = "Подготовка моделей"
-        defer { modelActivity = nil; refreshModels() }
+    @discardableResult
+    func downloadModels(includeSpeakers: Bool = true) async -> Bool {
+        guard modelActivity == nil else { return false }
+        modelActivity = ModelActivity(title: "Подготовка загрузки")
+        // В карточке и настройках одно состояние. Медленный интерфейс
+        // пропускает промежуточные байты, но не накапливает очередь задач.
+        let (events, updates) = AsyncStream<ModelActivity>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let display = Task {
+            for await state in events where state != modelActivity { modelActivity = state }
+        }
         do {
-            try await models.download(includeSpeakers: includeSpeakers) { @MainActor [weak self] status in self?.modelActivity = status }
+            try await models.download(includeSpeakers: includeSpeakers, updates: updates)
         } catch { self.error = error.localizedDescription }
+        // Дожидаемся последнего события до сброса прогресса. Иначе после
+        // ошибки запоздалое обновление может навсегда выключить кнопку.
+        updates.finish()
+        await display.value
+        refreshModels()
+        modelActivity = nil
+        return modelsReady && (!includeSpeakers || speakerModelReady)
     }
 
     func transcribe(_ item: Recording, speakers: Bool, isDictation: Bool = false) async {
@@ -1166,25 +1166,6 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
             try manager.moveItem(at: temp, to: folder.appending(path: file))
             try change(item.id) { $0.audioFile = file }
         } catch { self.error = error.localizedDescription }
-    }
-
-    @discardableResult
-    func removeFromCabinet(_ item: Recording, alsoPhone: Bool) async -> Bool {
-        guard let account, let copy = item.cabinet[account.accountId] else { return false }
-        do {
-            try await cloud.remove(copy.id, account: account)
-            guard self.account?.accessToken == account.accessToken else { return false }
-            try change(item.id) {
-                $0.pendingEdits?[account.accountId] = nil
-                $0.suppressedCabinet.insert(account.accountId)
-                if alsoPhone { $0.deletedAt = .now }
-            }
-            if alsoPhone, playbackID == item.id { closePlayer() }
-            return true
-        } catch {
-            self.error = error.localizedDescription
-            return false
-        }
     }
 
     // Only the explicit upload button supplies uploadWithSpeakers. Checking a

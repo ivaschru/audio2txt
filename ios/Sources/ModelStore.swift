@@ -1,6 +1,45 @@
 import CryptoKit
 import Foundation
 
+// Размеры файлов отличаются на порядки. Процент относится к текущему
+// файлу, а счётчик учитывает только отсутствующие и непроверенные файлы.
+struct ModelActivity: Equatable, Sendable {
+    let title: String
+    var percent: Int?
+    var received: String?
+
+    static func downloading(_ file: String, bytes: Int64, expected: Int64) -> Self {
+        if expected > 0 {
+            return Self(title: file, percent: min(100, Int(100 * Double(bytes) / Double(expected))))
+        }
+        // Ответ без Content-Length всё равно показывает, что загрузка идёт.
+        return Self(title: file, received: ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+    }
+}
+
+// У async download(from:delegate:) обработчик завершения принадлежит
+// Foundation. didWriteData при таком вызове может вообще не приходить.
+// Для каждого запроса создаём отдельного делегата и наблюдаем за самой
+// задачей. Единственная запись observation происходит в didCreateTask
+// на очереди URLSession. Из callback наружу уходит только значение прогресса.
+final class ModelDownloadProgress: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let title: String
+    private let updates: AsyncStream<ModelActivity>.Continuation
+    private var observation: NSKeyValueObservation?
+
+    init(title: String, updates: AsyncStream<ModelActivity>.Continuation) {
+        self.title = title
+        self.updates = updates
+    }
+
+    func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+        observation = task.observe(\.countOfBytesReceived) { [title, updates] task, _ in
+            updates.yield(.downloading(title, bytes: task.countOfBytesReceived,
+                                       expected: task.countOfBytesExpectedToReceive))
+        }
+    }
+}
+
 struct ModelStore: Sendable {
     private struct Weight {
         let file: String
@@ -58,21 +97,22 @@ struct ModelStore: Sendable {
             (try? String(contentsOf: path.appendingPathExtension("sha256"), encoding: .utf8)) == weight.sha256
     }
 
-    func download(includeSpeakers: Bool = true, report: @Sendable (String) async -> Void) async throws {
+    func download(includeSpeakers: Bool, updates: AsyncStream<ModelActivity>.Continuation) async throws {
         let manager = FileManager.default
         try manager.createDirectory(at: root, withIntermediateDirectories: true)
         var folder = root
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try folder.setResourceValues(values)
-        let weights = Self.recognition + (includeSpeakers ? Self.diarization + [Self.separator] : [])
+        let weights = (Self.recognition + (includeSpeakers ? Self.diarization + [Self.separator] : []))
+            .filter { !present($0) }
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForResource = 1_800
         let session = URLSession(configuration: config)
         defer { session.finishTasksAndInvalidate() }
 
-        for (index, weight) in weights.enumerated() where !present(weight) {
-            await report("Загрузка модели \(index + 1) из \(weights.count)")
+        for (index, weight) in weights.enumerated() {
+            let fileNumber = "\(index + 1) из \(weights.count)"
             let path = location(weight)
             try manager.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
             let urls: [String]
@@ -95,11 +135,15 @@ struct ModelStore: Sendable {
             for (attempt, source) in urls.enumerated() {
                 do {
                     let url = URL(string: source)!
-                    let (file, response) = try await session.download(from: url)
+                    let title = attempt == 0 ? "Загрузка моделей · файл \(fileNumber)" : "Повторная загрузка · файл \(fileNumber)"
+                    updates.yield(ModelActivity(title: title))
+                    let progress = ModelDownloadProgress(title: title, updates: updates)
+                    let (file, response) = try await session.download(from: url, delegate: progress)
                     defer { try? manager.removeItem(at: file) }
                     guard (response as? HTTPURLResponse)?.statusCode == 200 else {
                         throw AppError.message("Сервер не отдал файл \(weight.file).")
                     }
+                    updates.yield(ModelActivity(title: "Проверка файла \(fileNumber)"))
                     guard try Self.hash(file) == weight.sha256 else {
                         throw AppError.message("Контрольная сумма \(weight.file) не совпала.")
                     }

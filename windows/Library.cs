@@ -116,6 +116,9 @@ internal sealed partial class Recording
         return Links.Count == 0 || (owner != null && Links.ContainsKey(owner));
     }
 
+    // Восстановление относится только к переносу текущего аккаунта.
+    internal bool SharedTrash => Pending?.TrashChanged == true || Current?.TrashedAt != null;
+
     // До подтверждения сервером нельзя уничтожать единственную звуковую
     // дорожку: пока ПК не был в сети, запись могли восстановить с телефона.
     internal bool AwaitingTrashSync => Links.Values.Any(link => link.Pending != null ||
@@ -362,11 +365,10 @@ internal sealed partial class Library
         item.Removed = removed;
         var now = DateTimeOffset.Now;
         item.Expires = removed ? now.AddDays(7) : null;
-        // Метка появляется только при явном действии. Старую локальную
-        // корзину никогда не отправляем целиком при включении синхронизации.
-        if (item.AccountId != null && (Preferences.AutoSyncAccounts.Contains(item.AccountId) ||
-            !removed && item.Pending?.TrashChanged == true) &&
-            item.CanQueueChanges)
+        // Таймер выбирает момент обмена. Сама команда сохраняется и при
+        // ручном режиме. Для старой локальной корзины без переноса в кабинет
+        // не создаём команду восстановления при первом открытии.
+        if (item.CanQueueChanges && (removed || item.SharedTrash))
             item.Pending = (item.Pending ?? new()) with
             {
                 TrashChanged = true,

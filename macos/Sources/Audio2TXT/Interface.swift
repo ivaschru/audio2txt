@@ -143,25 +143,11 @@ struct LibraryView: View {
     let openSettings: () -> Void
     @State private var edited: RenameDraft?
     @FocusState private var focusedRenameID: UUID?
-    @State private var removal: PendingRemoval?
     @State private var showRecentlyRemoved = false
     @State private var showSignOutConfirmation = false
     private struct RenameDraft {
         let id: UUID
         var title: String
-    }
-
-    private struct PendingRemoval {
-        let item: Item
-        let target: Library.CabinetRemoval
-        let includeMac: Bool
-
-        var title: String { includeMac ? "Удалить с Mac и из кабинета?" : "Удалить из кабинета?" }
-        var message: String {
-            let cloud = item.links[target.accountID]?.audio == true ? "аудио и расшифровка" : "расшифровка"
-            let local = includeMac ? "На Mac запись попадёт в «Недавно удалённые»." : "Копия на Mac останется доступна."
-            return "«\(item.title)»\n\nИз кабинета будут удалены \(cloud). \(local)"
-        }
     }
 
     var body: some View {
@@ -199,15 +185,6 @@ struct LibraryView: View {
             // belongs to the new selection and must survive the transition.
             if let edited, edited.id != selected { cancelRename() }
         }
-        .alert(removal?.title ?? "Удалить запись?", isPresented: Binding(get: { removal != nil },
-               set: { if !$0 { removal = nil } }), presenting: removal) { pending in
-            Button("Удалить", role: .destructive) {
-                Task {
-                    await model.removeFromCabinet(pending.item.id, target: pending.target, includeMac: pending.includeMac)
-                }
-            }
-            Button("Отмена", role: .cancel) {}
-        } message: { pending in Text(pending.message) }
         .alert("Выйти из аккаунта?", isPresented: $showSignOutConfirmation) {
             Button("Отмена", role: .cancel) {}
             Button("Выйти из аккаунта") { Task { await model.signOut() } }
@@ -508,7 +485,7 @@ struct LibraryView: View {
     }
 
     private func removeFromMacButton(_ item: Item) -> some View {
-        Button(model.usesSharedTrash(item) ? "В корзину" : "Удалить с Mac", systemImage: "trash", role: .destructive) {
+        Button("В корзину", systemImage: "trash", role: .destructive) {
             model.removeFromMac(item.id)
         }
         .disabled(!model.canRemoveFromMac(item))
@@ -521,14 +498,6 @@ struct LibraryView: View {
         }
         Divider()
         removeFromMacButton(item)
-        if !model.automaticSyncEnabled, let target = model.cabinetRemoval(for: item) {
-            Button("Удалить из кабинета…", role: .destructive) {
-                removal = PendingRemoval(item: item, target: target, includeMac: false)
-            }.disabled(!model.canRemoveFromCabinet(item))
-            Button("Удалить с Mac и из кабинета…", role: .destructive) {
-                removal = PendingRemoval(item: item, target: target, includeMac: true)
-            }.disabled(!model.canRemoveFromCabinet(item))
-        }
     }
 
     @ViewBuilder private func player(_ item: Item) -> some View {
@@ -775,7 +744,7 @@ private struct RecentlyRemovedView: View {
                 Button("Готово") { dismiss() }
                     .buttonStyle(ActionButtonStyle(.secondary))
             }
-            Text("Через \(Item.trashDays) дней записи удаляются с Mac навсегда.")
+            Text("Записи хранятся в корзине \(Item.trashDays) дней.")
                 .audioFont(.callout).foregroundStyle(secondary)
             if model.recentlyRemoved.isEmpty {
                 ContentUnavailableView("Здесь пока пусто", systemImage: "trash")
@@ -791,10 +760,13 @@ private struct RecentlyRemovedView: View {
                                     model.restoreRecording(item.id)
                                     if model.selected == item.id { dismiss() }
                                 }.buttonStyle(ActionButtonStyle(.secondary))
-                                Button { erasing = item } label: { Image(systemName: "trash") }
-                                    .buttonStyle(ActionButtonStyle(.icon))
-                                    .help("Удалить с Mac навсегда")
-                                    .accessibilityLabel("Удалить с Mac навсегда")
+                                // Для общей корзины сохраняем очередь и аудио до ответа кабинета.
+                                if item.sharedTrashOwner == nil {
+                                    Button { erasing = item } label: { Image(systemName: "trash") }
+                                        .buttonStyle(ActionButtonStyle(.icon))
+                                        .help("Удалить с Mac навсегда")
+                                        .accessibilityLabel("Удалить с Mac навсегда")
+                                }
                             }.disabled(model.syncBusy)
                             Divider()
                         }
@@ -1147,7 +1119,7 @@ struct SettingsView: View {
                     .toggleStyle(.switch).disabled(model.account == nil)
                 Text(model.account == nil
                      ? "Войдите в Audio2TXT, чтобы включить синхронизацию."
-                     : "При открытии библиотеки и затем каждые две минуты, пока она активна, синхронизируются тексты, названия, правки, словарь и общие настройки. Корзина общая для всех устройств. Аудио остаётся на Mac.")
+                     : "При открытии библиотеки и затем каждые две минуты, пока она активна, синхронизируются тексты, названия, правки, словарь и общие настройки. Корзина общая и при ручной синхронизации. Аудио остаётся на Mac.")
                     .audioFont(.caption).foregroundStyle(secondary)
             }
             Divider()

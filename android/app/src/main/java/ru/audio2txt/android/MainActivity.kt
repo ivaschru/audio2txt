@@ -346,7 +346,6 @@ class MainActivity : Activity() {
             "sync" -> app.synchronize()
             "downloadAudio" -> app.downloadAudio(id)
             "exportAudio" -> exportAudio(id, request.optBoolean("save"))
-            "deleteCloud" -> app.deleteCloud(id,request.getBoolean("both"))
             "cloud" -> app.cloud(id,speakers)
             "pay" -> app.cloud(id,speakers,request.getString("token"))
             "copy" -> clip(app.exporter(id,prefer).plain)

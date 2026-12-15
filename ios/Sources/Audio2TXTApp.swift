@@ -348,7 +348,7 @@ struct Home: View {
     }
 
     private func removeButton(_ item: Recording) -> some View {
-        Button(library.usesSharedTrash(item) ? "В общую корзину" : "Удалить с iPhone", systemImage: "trash", role: .destructive) {
+        Button("В корзину", systemImage: "trash", role: .destructive) {
             library.removeFromPhone(item)
         }
     }
@@ -403,7 +403,10 @@ struct Home: View {
                     Text(item.title).font(.headline)
                     HStack {
                         Button("Восстановить") { library.restore(item) }.buttonStyle(.bordered)
-                        Button("Удалить", role: .destructive) { eraseItem = item }.buttonStyle(.bordered)
+                        // Удаление строки до обмена уничтожило бы и очередь переноса.
+                        if item.sharedTrashOwner == nil {
+                            Button("Удалить", role: .destructive) { eraseItem = item }.buttonStyle(.bordered)
+                        }
                     }.font(.subheadline)
                 }.padding(.vertical, 5)
             }
@@ -560,6 +563,30 @@ private struct RecordingBackSwipe: UIViewControllerRepresentable {
     }
 }
 
+private struct ModelProgressView: View {
+    let state: ModelActivity
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                if state.percent == nil { ProgressView().controlSize(.small) }
+                Text(state.title)
+                Spacer(minLength: 4)
+                if let percent = state.percent {
+                    Text("\(percent)%").monospacedDigit()
+                } else if let received = state.received {
+                    Text(received).monospacedDigit()
+                }
+            }
+            if let percent = state.percent {
+                ProgressView(value: Double(percent), total: 100).accessibilityHidden(true)
+            }
+        }
+        .font(.subheadline)
+        .accessibilityElement(children: .combine)
+    }
+}
+
 private struct RecordingDetail: View {
     @Bindable var library: Library
     let item: Recording
@@ -571,7 +598,6 @@ private struct RecordingDetail: View {
     @AppStorage("exportTimes") private var includeTimes = false
     @AppStorage("exportSpeakers") private var includeSpeakers = true
     @State private var search = ""
-    @State private var removal: String?
     @State private var showExport = false
     @State private var audioExport: RecordingAudioExport?
     @State private var preparingAudioExport = false
@@ -627,17 +653,6 @@ private struct RecordingDetail: View {
         .toolbar(.hidden, for: .navigationBar)
         .safeAreaInset(edge: .top, spacing: 0) { recordingHeader }
         .background { RecordingBackSwipe().allowsHitTesting(false) }
-        .alert("Удалить запись?", isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } })) {
-            Button("Удалить", role: .destructive) {
-                let both = removal == "both"; removal = nil
-                Task {
-                    if await library.removeFromCabinet(item, alsoPhone: both), both { dismiss() }
-                }
-            }
-            Button("Отмена", role: .cancel) { removal = nil }
-        } message: {
-            Text(removal == "both" ? "Из кабинета запись удалится. На iPhone она попадёт в «Недавно удалённые»." : "Расшифровка и аудио будут удалены из кабинета.")
-        }
         .onChange(of: library.cachedCopy(item)?.version, initial: true) {
             if library.automaticSyncEnabled, let owner = library.account?.accountId {
                 preferCabinet = item.pendingEdits?[owner]?.document == nil
@@ -683,17 +698,13 @@ private struct RecordingDetail: View {
                     if copy.audio && item.audioFile == nil {
                         Button("Скачать аудио", systemImage: "arrow.down.circle") { Task { await library.downloadAudio(item) } }
                     }
-                    if !library.automaticSyncEnabled {
-                        Button("Удалить из кабинета…", systemImage: "icloud.slash", role: .destructive) { removal = "cabinet" }
-                        Button("Удалить с iPhone и из кабинета…", systemImage: "trash", role: .destructive) { removal = "both" }
-                    }
                 }
                 if let id = library.account?.accountId, item.localText != nil, library.cabinetCopy(item) == nil {
                     Button("Отправить текст в кабинет", systemImage: "icloud.and.arrow.up") {
                         Task { await library.sendText(item, for: id) }
                     }
                 }
-                Button(library.usesSharedTrash(item) ? "В общую корзину" : "Удалить с iPhone", systemImage: "trash", role: .destructive) {
+                Button("В корзину", systemImage: "trash", role: .destructive) {
                     // Pop only after the index has committed the move to Trash.
                     if library.removeFromPhone(item) { dismiss() }
                 }
@@ -820,22 +831,28 @@ private struct RecordingDetail: View {
                 HStack(spacing: 9) { localButton; cloudButton }
                 VStack(spacing: 9) { localButton; cloudButton }
             }
-            if !hasCloudJob {
-                Text("Для расчёта стоимости отправим только звук.")
-                    .font(.footnote).foregroundStyle(Palette.secondary)
+            if let state = library.modelActivity {
+                ModelProgressView(state: state)
             }
         }.padding(15)
             .background(Palette.card, in: RoundedRectangle(cornerRadius: 18))
     }
 
     private var localButton: some View {
-        Button {
+        let needsDownload = !library.modelsReady || (speakers && !library.speakerModelReady)
+        return Button {
+            // Сохраняем выбранный режим. Пока загружаются модели, настройки
+            // могут измениться. При ошибке остаётся исходное сообщение сети.
+            let separateSpeakers = speakers
             Task {
-                if !library.modelsReady || (speakers && !library.speakerModelReady) { await library.downloadModels(includeSpeakers: speakers) }
-                await library.transcribe(item, speakers: speakers)
+                if needsDownload {
+                    guard await library.downloadModels(includeSpeakers: separateSpeakers) else { return }
+                }
+                guard let current = library.item(item.id), current.deletedAt == nil else { return }
+                await library.transcribe(current, speakers: separateSpeakers)
             }
         } label: {
-            Label(library.modelsReady ? "На iPhone" : "Скачать модели", systemImage: "iphone")
+            Label(needsDownload ? "Скачать модели" : "На iPhone", systemImage: "iphone")
                 .frame(maxWidth: .infinity, minHeight: 44)
         }.buttonStyle(.borderedProminent).tint(Color(uiColor: Palette.action)).foregroundStyle(.white)
             .disabled(library.modelActivity != nil)
@@ -973,7 +990,7 @@ private struct Settings: View {
                     NavigationLink("Словарь") { DictionarySettings(dictionary: library.dictionary) }
                 }
                 Section("Распознавание на iPhone") {
-                    if let state = library.modelActivity { HStack { ProgressView(); Text(state) } }
+                    if let state = library.modelActivity { ModelProgressView(state: state) }
                     else if library.modelsReady && library.speakerModelReady { Label("Модели готовы", systemImage: "checkmark.circle") }
                     else { Button("Скачать локальные модели") { Task { await library.downloadModels() } } }
                     if library.modelsReady && !library.speakerModelReady {
@@ -993,7 +1010,7 @@ private struct Settings: View {
                             get: { library.automaticSyncEnabled },
                             set: { library.setAutomaticSync($0, for: account.accountId) }
                         ))
-                        Text("При открытии и каждые две минуты, пока приложение активно, синхронизируются тексты, названия, правки, словарь и общие настройки. Корзина общая для всех устройств. Аудио остаётся на iPhone.")
+                        Text("При открытии и каждые две минуты, пока приложение активно, синхронизируются тексты, названия, правки, словарь и общие настройки. Корзина общая и при ручной синхронизации. Аудио остаётся на iPhone.")
                             .font(.footnote).foregroundStyle(Palette.secondary)
                         Button("Выйти") { Task { await library.signOut() } }
                         Button("Удалить аккаунт", role: .destructive) {
@@ -1010,8 +1027,8 @@ private struct Settings: View {
                                 Text("По умолчанию аудио хранится семь дней после расшифровки. Срок можно изменить в настройках. Запись из «Недавно удалённых» можно восстановить в течение семи дней.")
                             }
                             Section("В облаке") {
-                                Text("При облачной расшифровке Audio2TXT сначала отправляет только звук на audio2txt.ru для расчёта стоимости. После подтверждения цены отправляется ваш словарь и начинается обработка. Отмена запуска не отзывает уже отправленный звук.")
-                                Text("Синхронизация передаёт названия, тексты с правками, метки говорящих, таймкоды, словарь и общие настройки. При включённой автосинхронизации удаление и восстановление действуют на всех устройствах.")
+                                Text("Когда вы выбираете «В облаке», Audio2TXT загружает на audio2txt.ru аудиодорожку, название, дату записи и параметры обработки. Затем приложение показывает стоимость. После подтверждения цены отправляется ваш словарь и начинается расшифровка. Отмена запуска не отзывает уже отправленное аудио.")
+                                Text("Синхронизация передаёт названия, тексты с правками, метки говорящих, таймкоды, словарь и общие настройки. Удаление и восстановление записей из кабинета передаются на другие устройства при следующей синхронизации.")
                             }
                             Section {
                                 Link("Обработка данных на audio2txt.ru", destination: URL(string: "https://audio2txt.ru/audio/conditions#service-privacy")!)

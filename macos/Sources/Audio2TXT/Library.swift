@@ -237,11 +237,6 @@ final class Library: ObservableObject {
         }
     }
 
-    struct CabinetRemoval {
-        let accountID: String
-        let jobID: String
-    }
-
     private let root: URL
     // Previous cursors may already have skipped events for cards without text.
     private var cursors = LibraryCursors(filename: "library-cards-sync.json")
@@ -326,10 +321,6 @@ final class Library: ObservableObject {
         }
     }
 
-    func usesSharedTrash(_ item: Item) -> Bool {
-        guard automaticSyncEnabled, let owner = account?.accountId else { return false }
-        return item.links[owner] != nil || item.includedInSync(for: owner, automatic: true)
-    }
     var isRecording: Bool { recordingSince != nil }
     var canQuit: Bool { !captureBusy && !isRecording }
 
@@ -642,18 +633,9 @@ final class Library: ObservableObject {
     }
 
     func canRemoveFromMac(_ item: Item) -> Bool {
-        // Moving an entry to the local trash does not need the cabinet.
-        // Keep only this recording available until its own operation settles.
+        // Перенос ставится в очередь и доступен офлайн. Дожидаемся только
+        // выполняющейся операции самой записи, чтобы сохранить её результат.
         working[item.id] == nil && item.cloudJobs.isEmpty
-    }
-
-    func canRemoveFromCabinet(_ item: Item) -> Bool {
-        !syncBusy && canRemoveFromMac(item)
-    }
-
-    func cabinetRemoval(for item: Item) -> CabinetRemoval? {
-        guard let owner = account?.accountId, let link = item.links[owner] else { return nil }
-        return CabinetRemoval(accountID: owner, jobID: link.id)
     }
 
     func removeFromMac(_ id: UUID) {
@@ -661,50 +643,11 @@ final class Library: ObservableObject {
         report {
             let date = Date()
             try update(id) {
-                $0.moveToTrash(at: date)
-                if usesSharedTrash($0), let owner = account?.accountId {
-                    $0.sharedTrashOwner = owner
-                    $0.enqueue(owner) { $0.trash = .move(date) }
-                }
+                $0.setTrashDate(date, account: account?.accountId)
             }
             selectAfterRemoving(id)
             notice = "Запись в «Недавно удалённых» на \(Item.trashDays) дней"
             undoRemoval = id
-        }
-    }
-
-    func removeFromCabinet(_ id: UUID, target: CabinetRemoval, includeMac: Bool) async {
-        // Bind the dialog to the exact account and result that the user saw.
-        guard let current = account, current.accountId == target.accountID,
-              let item = visibleItems.first(where: { $0.id == id }), canRemoveFromCabinet(item),
-              item.links[current.accountId]?.id == target.jobID else {
-            failure = "Запись или аккаунт изменились. Откройте меню записи заново."
-            return
-        }
-        exchangingLibrary = true
-        working[id] = "Удаляем из кабинета…"
-        defer { exchangingLibrary = false; working[id] = nil }
-        do {
-            try await cloud.remove(target.jobID, account: current)
-        } catch {
-            failure = "Кабинет не подтвердил удаление. Запись на Mac сохранена. \(error.localizedDescription)"
-            return
-        }
-        do {
-            try update(id) { recording in
-                Self.detachCabinetCopy(&recording, owner: current.accountId)
-                // Apply the reversible Mac step only after the server confirms.
-                if includeMac { recording.moveToTrash(at: Date()) }
-            }
-            if includeMac {
-                selectAfterRemoving(id)
-                notice = "Из кабинета удалено. На Mac — в «Недавно удалённых»."
-                undoRemoval = id
-            } else {
-                notice = "Запись удалена из кабинета"
-            }
-        } catch {
-            failure = "В кабинете запись удалена. Не удалось обновить библиотеку Mac. \(error.localizedDescription)"
         }
     }
 
@@ -747,14 +690,10 @@ final class Library: ObservableObject {
                 try cursors.commit(nil, for: owner, in: root)
             }
             try update(id) {
-                if automaticSyncEnabled, let owner = account?.accountId, $0.sharedTrashOwner == owner {
-                    $0.enqueue(owner) { $0.trash = .restore }
-                }
-                $0.trashedAt = nil
-                $0.trashExpiresAt = nil
+                $0.setTrashDate(nil, account: account?.accountId)
             }
             selected = id
-            notice = "Запись восстановлена на Mac"
+            notice = "Запись восстановлена"
         }
     }
 
