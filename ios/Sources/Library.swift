@@ -831,7 +831,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
     @discardableResult
     func downloadModels(includeSpeakers: Bool = true) async -> Bool {
         guard modelActivity == nil else { return false }
-        modelActivity = ModelActivity(title: "Подготовка загрузки")
+        modelActivity = ModelActivity()
         // В карточке и настройках одно состояние. Медленный интерфейс
         // пропускает промежуточные байты, но не накапливает очередь задач.
         let (events, updates) = AsyncStream<ModelActivity>.makeStream(bufferingPolicy: .bufferingNewest(1))

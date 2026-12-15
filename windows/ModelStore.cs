@@ -6,8 +6,23 @@ using System.Text.Json;
 
 namespace Audio2TXT;
 
-internal sealed record ModelFile(string File, string Asset, string Digest, string Primary, string Mirror);
-internal sealed record EngineProgress(string Label, int Percent);
+internal sealed record ModelFile(string File, string Asset, string Digest, string Primary, string Mirror, long Size);
+internal sealed record EngineProgress(string Label, int Percent, string? Volume = null)
+{
+    // При распознавании оставляем прежнюю подпись и проценты. Для загрузки
+    // подпись и полоса всегда относятся к одному снимку состояния.
+    public string Display => Volume == null ? $"{Label}  {Percent}%" : $"{Label} · {Percent}% · {Volume}";
+
+    internal static EngineProgress Download(long bytes, long total)
+    {
+        // Короткий словарь или конфигурация могут быть единственными
+        // недостающими файлами. Тогда показываем килобайты или байты.
+        var (unit, suffix) = total >= 1_000_000 ? (1_000_000, "МБ") :
+            total >= 1_000 ? (1_000, "КБ") : (1, "Б");
+        return new("Загрузка моделей", (int)Math.Min(99, bytes * 100 / total),
+            $"{bytes / unit} из {total / unit} {suffix}");
+    }
+}
 
 /// <summary>
 /// Only setup can contact a model publisher. A transcription only receives
@@ -58,17 +73,22 @@ internal sealed class ModelStore(string resources, string root)
         {
             if (!recheck && IsReady) return;
             Directory.CreateDirectory(root);
-            for (int i = 0; i < models.Length; i++)
-            {
-                var model = models[i];
-                var path = Path.Combine(root, model.File);
-                var name = Path.GetFileName(path);
-                int percent = i * 100 / models.Length;
-                void Report(string detail) => progress?.Report(new(
-                    $"Модели · {i + 1} из {models.Length} · {name} · {detail}", percent));
+            // Исключаем проверенные файлы до первой отрисовки процентов.
+            // HTTP-ответ может не сообщить размер, он известен из models.json.
+            progress?.Report(new("Проверка моделей", 0));
+            var missing = new List<ModelFile>();
+            foreach (var file in models)
+                if (!await MatchesAsync(Path.Combine(root, file.File), file.Digest).ConfigureAwait(false))
+                    missing.Add(file);
 
-                Report("Проверка");
-                if (await MatchesAsync(path, model.Digest).ConfigureAwait(false)) continue;
+            long done = 0, total = missing.Sum(file => file.Size);
+            foreach (var model in missing)
+            {
+                var path = Path.Combine(root, model.File);
+                // Зеркало начинает с нуля. Предыдущая попытка не входит в done,
+                // пока файл не проверен и не перенесён на постоянное место.
+                void Report(long received) => progress?.Report(
+                    EngineProgress.Download(done + Math.Min(received, model.Size), total));
                 File.Delete(Marker);
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);
                 // Replace a cache entry only after a complete, verified
@@ -80,10 +100,10 @@ internal sealed class ModelStore(string resources, string root)
                     catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException
                         or InvalidDataException or HttpIOException)
                     {
-                        Report("Повтор с audio2txt.ru");
                         await Fetch(model.Mirror, partial, model.Digest, Report).ConfigureAwait(false);
                     }
                     File.Move(partial, path, overwrite: true);
+                    done += model.Size;
                 }
                 finally { File.Delete(partial); }
             }
@@ -93,8 +113,9 @@ internal sealed class ModelStore(string resources, string root)
         finally { setup.Release(); }
     }
 
-    private static async Task Fetch(string url, string path, string digest, Action<string> report)
+    private static async Task Fetch(string url, string path, string digest, Action<long> report)
     {
+        report(0);
         // Timeout inactivity, not total download time. A slow connection can
         // still finish a large encoder, and a stalled primary yields to its mirror.
         using var idle = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -112,9 +133,10 @@ internal sealed class ModelStore(string resources, string root)
                 if (n == 0) break;
                 await output.WriteAsync(buffer.AsMemory(0, n)).ConfigureAwait(false);
                 if (Environment.TickCount64 - previous < 250) continue;
-                report($"{output.Position / 1e6:0.0} МБ");
+                report(output.Position);
                 previous = Environment.TickCount64;
             }
+            report(output.Position);
         }
         if (!await MatchesAsync(path, digest).ConfigureAwait(false))
             throw new InvalidDataException($"Не совпала контрольная сумма модели {Path.GetFileName(new Uri(url).LocalPath)}.");

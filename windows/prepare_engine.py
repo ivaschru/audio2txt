@@ -48,12 +48,15 @@ def model_manifest(source):
     # installation code. Windows verifies these same digests during setup.
     values = {node.targets[0].id: ast.literal_eval(node.value) for node in ast.parse(source).body
               if isinstance(node, ast.Assign) and isinstance(node.value, (ast.Constant, ast.Dict))}
+    # Оставляем исходники движка на закреплённой ревизии. Размер подбираем
+    # по её контрольной сумме, а не по имени файла из соседней версии.
+    sizes = json.loads((PROJECT.parent / MAC / 'model-sizes.json').read_text())
     rows = []
     def add(group, base, mirror, files):
         for source_name, digest in files.items():
             name = Path(source_name).name
             relative = name if group == 'f19f6cc' else f'{group}/{name}'
-            rows.append(dict(file=relative, asset=f'model/{group}/{name}', digest=digest,
+            rows.append(dict(file=relative, asset=f'model/{group}/{name}', digest=digest, size=sizes[digest],
                              primary=base + '/' + source_name, mirror=mirror + '/' + name))
 
     add('f19f6cc', values['ASR'], values['MODEL_MIRROR'], values['MODEL_FILES'])

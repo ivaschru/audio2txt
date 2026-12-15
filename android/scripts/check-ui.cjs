@@ -41,6 +41,16 @@ async function main() {
         await last("import");
         await button("Настройки").click();
         assert.equal(await page.getByText("Модели готовы").count(),1);
+        const downloading = {...empty,models:false,work:{label:"Загрузка моделей · 235 из 500 МБ",percent:47}};
+        await render(downloading);
+        const progressTitle = "Загрузка моделей · 47% · 235 из 500 МБ";
+        assert.equal(await page.getByText(progressTitle,{exact:true}).filter({visible:true}).count(),1);
+        assert.equal(await page.locator("progress.progress-bar").getAttribute("value"),"47");
+        await button("Готово").click();
+        assert.equal(await page.getByText(progressTitle,{exact:true}).filter({visible:true}).count(),1);
+        await render(empty);
+        assert.equal(await page.getByText(progressTitle,{exact:true}).filter({visible:true}).count(),0);
+        await button("Настройки").click();
         await button("Словарь").click();
         assert.equal(await page.getByText(/Словарь работает при диктовке и расшифровке записей/).count(),1);
         const hints = page.getByRole("textbox",{name:"Подсказки"});

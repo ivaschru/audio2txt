@@ -380,7 +380,7 @@ struct LibraryView: View {
             Divider()
             Group {
                 if model.installingModels {
-                    ModelSetupProgressView(progress: model.modelSetupProgress)
+                    ModelProgressView(state: model.modelSetupProgress ?? ModelActivity())
                 } else {
                     Button {
                         Task { await model.setupModels() }
@@ -584,6 +584,10 @@ struct LibraryView: View {
                 VStack(alignment: .leading, spacing: 8) { transcriptionButtons(item, working: working) }
             }
             .buttonStyle(ActionButtonStyle(.secondary))
+            // При первом запуске с кнопки «На Mac» боковая панель может быть скрыта.
+            if model.installingModels && item.audioFile != nil {
+                ModelProgressView(state: model.modelSetupProgress ?? ModelActivity())
+            }
             if let message = model.working[item.id] {
                 HStack {
                     ProgressView().controlSize(.small)
@@ -1233,7 +1237,7 @@ struct SettingsView: View {
             if dictation.preferences.enabled {
                 if !dictation.modelsAvailable {
                     if model.installingModels {
-                        ModelSetupProgressView(progress: model.modelSetupProgress)
+                        ModelProgressView(state: model.modelSetupProgress ?? ModelActivity())
                     } else {
                         Button("Скачать локальную модель") { Task { await model.setupModels() } }
                             .buttonStyle(ActionButtonStyle(.secondary))
@@ -1324,33 +1328,6 @@ private struct UpdatesSettings: View {
         .onReceive(updater.publisher(for: \.automaticallyChecksForUpdates)) { automaticChecks = $0 }
         .onReceive(updater.publisher(for: \.automaticallyDownloadsUpdates)) { automaticInstallation = $0 }
         .onReceive(updater.publisher(for: \.allowsAutomaticUpdates)) { allowsAutomaticInstallation = $0 }
-    }
-}
-
-private struct ModelSetupProgressView: View {
-    let progress: ModelSetupProgress?
-
-    private var detail: String {
-        guard let progress else { return "Подготовка компонентов…" }
-        let count = "Файлов готово: \(progress.completed) из \(progress.total)"
-        guard let bytes = progress.receivedBytes, bytes > 0 else { return count }
-        let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-        return "\(count) · \(size)"
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text("Загрузка моделей…").audioFont(.callout, weight: .medium)
-            if let progress {
-                ProgressView(value: Double(progress.completed), total: Double(progress.total))
-            } else {
-                ProgressView()
-            }
-            Text(detail).audioFont(.caption).foregroundStyle(.secondary).monospacedDigit()
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .help(progress?.fileName ?? detail)
-        .accessibilityElement(children: .combine)
     }
 }
 

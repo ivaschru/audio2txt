@@ -84,7 +84,7 @@ public partial class MainWindow : Window
         {
             JobProgress.Visibility = progress.Percent >= 100 ? Visibility.Collapsed : Visibility.Visible;
             JobProgress.Value = progress.Percent;
-            Status($"{progress.Label}  {progress.Percent}%");
+            Status(progress.Display);
         };
         visible = CollectionViewSource.GetDefaultView(library.Items);
         visible.Filter = item => item is Recording { Removed: false } row && row.VisibleFor(account?.AccountId);

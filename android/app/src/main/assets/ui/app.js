@@ -96,6 +96,9 @@ function dismiss() {
     const kind = sheet?.kind;
     sheet = null;
     if (dialog.open) dialog.close();
+    // На медленном соединении до следующего события могут пройти минуты.
+    // Сразу переносим прогресс из закрытых настроек на основной экран.
+    if (kind === "settings" && state.work && !state.work.row) repaint();
     if (kind === "price") native("clearPrice",{id:state.quote.row,token:state.quote.token});
     if (kind === "dictation") native("clearDictation");
     drawAlert();
@@ -463,7 +466,12 @@ function documentPanel(row) {
     return panel;
 }
 function progressLabel(work) {
-    return work.label + (work.percent >= 0 ? " · "+work.percent+"%" : "");
+    if (!(work.percent >= 0)) return work.label;
+    // Объём загрузки идёт после процента. В остальных заданиях без
+    // дополнительных сведений сохраняется обычная подпись с процентом.
+    const parts = work.label.split(" · ");
+    parts.splice(1, 0, work.percent+"%");
+    return parts.join(" · ");
 }
 function progressCard(work) {
     const p = el("progress","progress-bar"); p.max=100;

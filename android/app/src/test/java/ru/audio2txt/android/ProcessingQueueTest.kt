@@ -21,6 +21,14 @@ class ProcessingQueueTest {
     private fun ticket(row: String?, account: String? = "a") =
         Ticket(Work("Проверка задания",row),false,false,account) {}
 
+    @Test fun progressUsesBytesUntilVerification() {
+        val current = modelDownloadProgress(235_000_000,500_000_000)
+        assertEquals(47,current.percent)
+        assertEquals("Загрузка моделей · 235 из 500 МБ", current.label)
+        assertEquals(99,modelDownloadProgress(623,623).percent)
+        assertEquals("Загрузка моделей · 623 из 623 Б",modelDownloadProgress(623,623).label)
+    }
+
     @Test fun separateProgressCancellationAndRetry() {
         val queue = ProcessingQueue()
         val first = ticket("one")
