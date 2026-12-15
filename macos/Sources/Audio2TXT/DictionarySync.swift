@@ -74,7 +74,10 @@ final class DictionarySync {
 
     private let defaults: UserDefaults
     private var owner: String?
-    private var snapshot = Snapshot(local: .empty)
+    // On Mac the starter line belongs to the common base, so an untouched
+    // guest or new device cannot add it back to a customized account.
+    private static let initial = TranscriptionDictionary.empty.forEditing
+    private var snapshot = Snapshot(local: initial)
     private var transfer: Transfer?
     private var delayed: Task<Void, Never>?
     private var active: Task<Bool, Never>?
@@ -92,10 +95,12 @@ final class DictionarySync {
         get { value.spelling }
         set { edit(.init(hints: value.hints, spelling: newValue, builtinsEnabled: value.builtinsEnabled)) }
     }
+    #if os(iOS)
     var builtinsEnabled: Bool {
         get { value.builtinsEnabled }
         set { edit(.init(hints: value.hints, spelling: value.spelling, builtinsEnabled: newValue)) }
     }
+    #endif
 
     private func key(_ id: String?) -> String {
         "transcriptionDictionary." + (id.map { "account." + $0 } ?? "guest")
@@ -119,11 +124,11 @@ final class DictionarySync {
         }
         // A guest dictionary migrates to the first signed-in account once.
         // On logout the next guest must never inherit the previous account.
-        let guest = load(nil)?.local ?? legacy
-        snapshot = load(id) ?? Snapshot(local: .empty)
-        snapshot.local = guest.merged(with: snapshot.local, base: .empty)
+        let guest = (load(nil)?.local ?? legacy).forEditing
+        snapshot = load(id) ?? Snapshot(local: Self.initial)
+        snapshot.local = guest.merged(with: snapshot.local.forEditing, base: Self.initial)
         save()
-        if id != nil { defaults.set(try? JSONEncoder().encode(Snapshot(local: .empty)), forKey: key(nil)) }
+        if id != nil { defaults.set(try? JSONEncoder().encode(Snapshot(local: Self.initial)), forKey: key(nil)) }
     }
 
     func forget(_ id: String) {
@@ -168,7 +173,11 @@ final class DictionarySync {
                 while true {
                     try Task.checkCancellation()
                     let local = value
-                    let merged = local.merged(with: remote.value, base: snapshot.base?.value ?? .empty)
+                    // Merge all three versions in the editor's representation.
+                    // Compare against the actual wire value so the first sync
+                    // also retires the old server-side switch.
+                    let base = snapshot.base?.value.forEditing ?? Self.initial
+                    let merged = local.merged(with: remote.value.forEditing, base: base)
                     if merged == remote.value {
                         snapshot = Snapshot(local: merged, base: remote)
                         break
@@ -178,9 +187,10 @@ final class DictionarySync {
                         try Task.checkCancellation()
                         // The user can keep typing while the POST is in flight.
                         // Preserve these edits against the acknowledged revision.
-                        snapshot = Snapshot(local: value.merged(with: saved.value, base: local), base: saved)
+                        let acknowledged = saved.value.forEditing
+                        snapshot = Snapshot(local: value.merged(with: acknowledged, base: local), base: saved)
                         save()
-                        if value == saved.value { break }
+                        if value == acknowledged { break }
                         remote = saved
                     } catch let conflict as DictionaryConflict {
                         remote = conflict.current

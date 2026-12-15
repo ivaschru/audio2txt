@@ -34,19 +34,41 @@ struct TranscriptionDictionary: Codable, Sendable, Equatable {
 
     static let empty = Self(hints: "", spelling: "")
 
-    // Only the local matcher and desktop dictation worker see the combined
-    // list. Both match once, longest phrase first and then in input order,
-    // so a personal rule wins even when its spelling differs only in case.
+    // The old switch still travels on the wire, including in snapshots of
+    // already authorized jobs. Convert only the editable dictionary on Mac.
+    // Once converted, deleting the last line must leave an empty dictionary
+    // both locally and on the server, which also understands the old switch.
+    var forEditing: Self {
+        #if os(macOS)
+        return Self(hints: hints, spelling: effectiveSpelling, builtinsEnabled: false)
+        #else
+        return self
+        #endif
+    }
+
+    // Use the matcher's own syntax when upgrading. Preserve a personal rule
+    // verbatim, including its capitalization and choice of separator.
     var effectiveSpelling: String {
         guard builtinsEnabled else { return spelling }
+        if spelling.split(whereSeparator: \.isNewline).contains(where: {
+            Self.rule($0)?.source.lowercased() == "фипо"
+        }) { return spelling }
         let builtin = "фипо = Fippo"
         return spelling.isEmpty ? builtin : spelling + "\n" + builtin
+    }
+
+    private static func rule(_ line: Substring) -> (source: String, target: String)? {
+        guard let separator = line.firstIndex(where: { $0 == "=" || $0 == "→" }) else { return nil }
+        let source = line[..<separator].split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let target = line[line.index(after: separator)...].trimmingCharacters(in: .whitespaces)
+        guard !source.isEmpty, !target.isEmpty else { return nil }
+        return (source, target)
     }
 
     func cloudStartBody() throws -> Data {
         // A missing snapshot falls back to the account dictionary, which
         // may differ when sync is off. Send even empty personal fields and
-        // the explicit switch at job start. The server adds its own defaults.
+        // the explicit switch so that deletion also works in the cloud.
         try JSONEncoder().encode(["dictionary": self])
     }
 
@@ -65,11 +87,8 @@ struct TranscriptionDictionary: Codable, Sendable, Equatable {
     func apply(to transcript: Transcript, distinguishSpeakers: Bool) -> Transcript {
         let pairs = effectiveSpelling.split(whereSeparator: \.isNewline).enumerated().compactMap { index, line
             -> (index: Int, source: String, target: String)? in
-            guard let separator = line.firstIndex(where: { $0 == "=" || $0 == "→" }) else { return nil }
-            let source = line[..<separator].split(whereSeparator: \.isWhitespace).joined(separator: " ")
-            let target = line[line.index(after: separator)...].trimmingCharacters(in: .whitespaces)
-            guard !source.isEmpty, !target.isEmpty else { return nil }
-            return (index, source, target)
+            guard let rule = Self.rule(line) else { return nil }
+            return (index, rule.source, rule.target)
         }.sorted { lhs, rhs in
             lhs.source.count == rhs.source.count ? lhs.index < rhs.index : lhs.source.count > rhs.source.count
         }

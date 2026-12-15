@@ -38,9 +38,19 @@ struct TranscriptionDictionarySmoke {
                                             spelling: "фипо = Fippo\nFippo = продукт\nпул реквест → pull request")
         precondition(terms.hotwords == "фиппо\nfippo\nметка тест")
         let disabled = TranscriptionDictionary(hints: "", spelling: "", builtinsEnabled: false)
+        let initial = TranscriptionDictionary(hints: "", spelling: "фипо = Fippo", builtinsEnabled: false)
+        precondition(TranscriptionDictionary.empty.forEditing == initial)
+        precondition(disabled.forEditing == disabled)
+        for personal in ["фипо=Fippo", " ФИПО → Моё ", "x = y\nФипо = Другое"] {
+            let upgraded = TranscriptionDictionary(hints: "term", spelling: personal).forEditing
+            precondition(upgraded.spelling == personal && !upgraded.builtinsEnabled)
+            precondition(upgraded.forEditing == upgraded)
+        }
+        precondition(TranscriptionDictionary(hints: "", spelling: "в фипо = в приложении").forEditing.spelling
+                     == "в фипо = в приложении\nфипо = Fippo")
         // Check the actual wire keys: a round trip alone would mask an
         // omitted true via the backwards-compatible decoder.
-        for value in [terms, .empty, disabled] {
+        for value in [terms, .empty, initial, disabled] {
             let body = try value.cloudStartBody()
             let request = try JSONSerialization.jsonObject(with: body) as! [String: [String: Any]]
             let snapshot = request["dictionary"]!
@@ -55,7 +65,7 @@ struct TranscriptionDictionarySmoke {
             .init(start: 10, end: 100, speaker: "a", text: "ФИПО, Фипо, фипотест. Фиппо.")
         ])
         for diarize in [true, false] {
-            let result = TranscriptionDictionary.empty.apply(to: sample, distinguishSpeakers: diarize)
+            let result = initial.apply(to: sample, distinguishSpeakers: diarize)
             precondition(result.cues.first?.text == "Fippo, Fippo, фипотест. Фиппо.")
             precondition(disabled.apply(to: sample, distinguishSpeakers: diarize) == sample)
             let override = TranscriptionDictionary(hints: "", spelling: "Фипо = Моё\nМоё = Продукт")
@@ -103,20 +113,20 @@ struct TranscriptionDictionarySmoke {
         }
         device.select("a", transfer: exchange)
         let first = await device.sync()
-        precondition(first && server.hints == "old")
+        precondition(first && server.hints == "old" && server.spelling == initial.spelling && !server.builtinsEnabled)
         device.hints = "old\nlocal"
         conflict = true
         let second = await device.sync()
         precondition(second && server.hints == "remote\nlocal" && server.revision == 3)
         device.select(nil)
         device.select("b")
-        precondition(device.value == .empty)
+        precondition(device.value == initial)
         let restored = DictionarySync(defaults: defaults)
         restored.select("a", transfer: exchange)
         precondition(restored.value == server.value)
         server = .init(.empty, revision: 4)
         let cleared = await restored.sync()
-        precondition(cleared && restored.value == .empty)
+        precondition(cleared && restored.value == initial && server.value == initial)
         restored.forget("a")
 
         // A pre-switch draft and its base both survive the upgrade. A
@@ -124,7 +134,7 @@ struct TranscriptionDictionarySmoke {
         let legacy = #"{"local":{"hints":"term","spelling":"x = y"},"base":{"revision":4,"hints":"","spelling":""}}"#
         defaults.set(Data(legacy.utf8), forKey: "transcriptionDictionary.account.legacy")
         restored.select("legacy", transfer: exchange)
-        precondition(restored.value == .init(hints: "term", spelling: "x = y"))
+        precondition(restored.value == .init(hints: "term", spelling: "x = y\nфипо = Fippo", builtinsEnabled: false))
         server = .init(disabled, revision: 5)
         let migrated = await restored.sync()
         precondition(migrated && server.value == .init(hints: "term", spelling: "x = y", builtinsEnabled: false))
@@ -132,17 +142,34 @@ struct TranscriptionDictionarySmoke {
         let decoded = try JSONDecoder().decode(DictionaryRevision.self, from: saved)
         precondition(decoded == server)
 
-        // Either side may disable on first sync and re-enable on a later
-        // revision. Editing personal fields cannot reset the switch.
-        precondition(disabled.merged(with: .empty, base: .empty) == disabled)
-        precondition(TranscriptionDictionary.empty.merged(with: disabled, base: .empty) == disabled)
-        precondition(disabled.merged(with: .empty, base: disabled) == .empty)
-        restored.hints = "updated"
+        // Edit the ordinary starter line, then remove it offline. An untouched
+        // guest, restart, server refresh and fresh install must all respect it.
+        server = .init(.empty, revision: 0)
+        restored.select(nil)
+        precondition(restored.value == initial)
+        restored.spelling = "Фипо → Моё"
+        restored.select("edited", transfer: exchange)
+        let customized = await restored.sync()
+        precondition(customized && server.spelling == "Фипо → Моё" && !server.builtinsEnabled)
+        precondition(restored.value.apply(to: sample, distinguishSpeakers: false).cues[0].text.hasPrefix("Моё, Моё"))
         restored.spelling = ""
-        precondition(!restored.builtinsEnabled)
-        restored.builtinsEnabled = true
-        let enabled = await restored.sync()
-        precondition(enabled && server.value == .init(hints: "updated", spelling: ""))
+        let restarted = DictionarySync(defaults: defaults)
+        restarted.select("edited", transfer: exchange)
+        precondition(restarted.value == disabled)
+        let removed = await restarted.sync()
+        precondition(removed && server.value == disabled)
+        let revision = server.revision
+        restarted.select("new-device", transfer: exchange)
+        let downloaded = await restarted.sync()
+        precondition(downloaded && restarted.value == disabled && server.revision == revision)
+        precondition(restarted.value.apply(to: sample, distinguishSpeakers: true) == sample)
+        // The same deletion before the first login overrides a legacy default.
+        restarted.select(nil)
+        restarted.spelling = ""
+        server = .init(.empty, revision: 0)
+        restarted.select("new-account", transfer: exchange)
+        let firstLogin = await restarted.sync()
+        precondition(firstLogin && server.value == disabled)
         print("Dictionary smoke passed")
     }
 }

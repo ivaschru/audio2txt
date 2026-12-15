@@ -378,7 +378,10 @@ struct LibraryView: View {
                     }
                     .buttonStyle(ActionButtonStyle(.row(selected: model.selected == item.id)))
                     .accessibilityAddTraits(model.selected == item.id ? .isSelected : [])
-                    .contextMenu { recordingActions(item) }
+                    .accessibilityActions { recordingActions(item) }
+                    .overlay {
+                        NativeRowMenu(items: recordingActions(item))
+                    }
                     .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
@@ -436,34 +439,48 @@ struct LibraryView: View {
     private func detail(_ item: Item) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 14) {
+                let renaming = edited?.id == item.id
+                // The original title keeps its line count and the player stays
+                // in place while editing. Match the rounded field’s vertical
+                // inset in the label and let its leading inset extend into
+                // the margin, so focus never moves the title down or right.
                 HStack(spacing: 10) {
-                    if edited?.id == item.id {
-                        TextField("Название записи", text: Binding(get: { edited?.title ?? "" }, set: {
-                            if edited?.id == item.id { edited?.title = $0 }
-                        }))
-                        .audioFont(.title, weight: .semibold)
-                        .focused($focusedRenameID, equals: item.id)
-                        .task(id: item.id) { focusedRenameID = item.id }
-                        .onSubmit { rename(item) }
-                        .onExitCommand(perform: cancelRename)
-                        Button("Сохранить") { rename(item) }
-                            .buttonStyle(ActionButtonStyle(.primary)).keyboardShortcut(.return)
-                        Button(action: cancelRename) { Image(systemName: "xmark") }
-                            .buttonStyle(ActionButtonStyle(.icon))
-                            .accessibilityLabel("Отменить переименование")
-                    } else {
-                        Text(item.title).audioFont(.title, weight: .semibold).lineLimit(2)
-                            .textSelection(.enabled).accessibilityAddTraits(.isHeader)
-                        Button { beginRename(item) } label: { Image(systemName: "pencil") }
-                            .buttonStyle(ActionButtonStyle(.icon)).help("Переименовать").accessibilityLabel("Переименовать")
-                        ActionMenu(.icon, title: "Действия с записью") {
-                            recordingActions(item)
-                        } label: {
-                            Image(systemName: "ellipsis")
-                        }
-                        .help("Действия с записью")
+                    Text(item.title).audioFont(.title, weight: .semibold).lineLimit(2)
+                        .padding(.vertical, 4)
+                        .textSelection(.enabled).accessibilityAddTraits(.isHeader)
+                    Button { beginRename(item) } label: { Image(systemName: "pencil") }
+                        .buttonStyle(ActionButtonStyle(.icon)).help("Переименовать").accessibilityLabel("Переименовать")
+                    ActionMenu(.icon, title: "Действия с записью") {
+                        recordingActions(item)
+                    } label: {
+                        Image(systemName: "ellipsis")
                     }
+                    .help("Действия с записью")
                     Spacer()
+                }
+                .opacity(renaming ? 0 : 1)
+                .disabled(renaming)
+                .accessibilityHidden(renaming)
+                .overlay(alignment: .topLeading) {
+                    if renaming {
+                        HStack(spacing: 10) {
+                            TextField("Название записи", text: Binding(get: { edited?.title ?? "" }, set: {
+                                if edited?.id == item.id { edited?.title = $0 }
+                            }))
+                            .audioFont(.title, weight: .semibold)
+                            .textFieldStyle(.roundedBorder)
+                            .padding(.leading, -6)
+                            .focused($focusedRenameID, equals: item.id)
+                            .task(id: item.id) { focusedRenameID = item.id }
+                            .onSubmit { rename(item) }
+                            .onExitCommand(perform: cancelRename)
+                            Button("Сохранить") { rename(item) }
+                                .buttonStyle(ActionButtonStyle(.primary)).keyboardShortcut(.return)
+                            Button(action: cancelRename) { Image(systemName: "xmark") }
+                                .buttonStyle(ActionButtonStyle(.icon))
+                                .accessibilityLabel("Отменить переименование")
+                        }
+                    }
                 }
                 player(item)
                 actions(item)
@@ -1201,14 +1218,6 @@ struct SettingsView: View {
             dictionaryEditor("Точное написание",
                              "По одной замене на строку. Например, пул реквест = pull request.",
                              value: $dictionary.spelling)
-            Divider()
-            VStack(alignment: .leading, spacing: 7) {
-                Toggle("Встроенный словарь", isOn: $dictionary.builtinsEnabled)
-                    .toggleStyle(.switch)
-                    .audioFont(.section, weight: .semibold)
-                Text("Заменяет «фипо» на Fippo. Ваши правила имеют приоритет.")
-                    .audioFont(.caption).foregroundStyle(secondary)
-            }
             Text("Словарь работает при диктовке и расшифровке записей. При синхронизации и запуске облачной расшифровки отправим его на audio2txt.ru.")
                 .audioFont(.caption).foregroundStyle(secondary)
         }

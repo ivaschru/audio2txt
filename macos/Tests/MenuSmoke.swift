@@ -27,6 +27,7 @@ struct MenuSmoke {
                     precondition(app.activationPolicy() == (open ? .regular : .accessory))
                 }
                 try await run()
+                try await checkRowMenus()
                 try await checkAppShortcuts()
                 print("Native menu smoke passed.")
                 exit(0)
@@ -55,6 +56,52 @@ struct MenuSmoke {
               !second.items.contains(where: { $0.title == "Первый пункт" }) else {
             throw Failure("Native menu kept a previous SwiftUI snapshot.")
         }
+    }
+
+    @MainActor
+    private static func checkRowMenus() async throws {
+        // Ask the actual row views for their menus without starting a
+        // modal tracking loop or depending on the foreground application.
+        let host = NSHostingView(rootView: List {
+            ForEach(0..<2) { row in
+                Button("Row \(row)") {}
+                    .overlay { NativeRowMenu(items: Button("Command \(row)") {}) }
+            }
+        }.listStyle(.plain))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 260, height: 160),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+
+        func rows(in view: NSView) -> [RowMenuView] {
+            if let row = view as? RowMenuView { return [row] }
+            return view.subviews.flatMap { rows(in: $0) }
+        }
+        for _ in 0..<100 {
+            let cards = rows(in: host).sorted { $0.convert($0.bounds, to: nil).midY > $1.convert($1.bounds, to: nil).midY }
+            if cards.count == 2 && cards.allSatisfy({ !$0.bounds.isEmpty }) {
+                for (index, card) in cards.enumerated() {
+                    let rect = card.convert(card.bounds, to: nil)
+                    func event(_ type: NSEvent.EventType, _ flags: NSEvent.ModifierFlags = []) -> NSEvent {
+                        NSEvent.mouseEvent(with: type, location: NSPoint(x: rect.midX, y: rect.midY),
+                                           modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+                                           windowNumber: window.windowNumber, context: nil,
+                                           eventNumber: 1, clickCount: 1, pressure: 1)!
+                    }
+                    precondition(!RowMenuView.handles(event(.leftMouseDown)))
+                    for click in [event(.rightMouseDown), event(.leftMouseDown, .control)] {
+                        precondition(RowMenuView.handles(click))
+                        let menu = card.menu(for: click)
+                        menu?.update()
+                        precondition(menu?.items.map(\.title) == ["Command \(index)"])
+                    }
+                }
+                return
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        throw Failure("Missing recording menu views.")
     }
 
     private final class PasteProbe: NSTextView {
