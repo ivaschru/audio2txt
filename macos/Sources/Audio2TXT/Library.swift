@@ -27,6 +27,7 @@ struct Item: Codable, Identifiable {
     // подтверждённую дату, чтобы при повторной отправке скачанного аудио
     // не выдать это время за дату создания. Старый индекс читается без поля.
     var cabinetRecordedAt: Double?
+    var recordingSource: String?
     var links: [String: Remote] = [:]
     var cloudJobs: [String: String] = [:]
     var cloudStarts: [String: CloudStartIntent]?
@@ -52,15 +53,17 @@ struct Item: Codable, Identifiable {
         var version: Int
         var audio: Bool
         var documentVersion: Int? = nil
+        var hasTranscript: Bool? = nil
     }
 
     var durationMs: Int { Int((duration * 1000).rounded()) }
 
     // Bulk transfers must never move a local copy from one account to
     // another. Legacy unbound files can still be sent by a manual sync.
-    func includedInSync(for owner: String, automatic: Bool) -> Bool {
-        guard accountScope == nil, localText != nil, links[owner] == nil,
-              cloudJobs[owner] == nil, removedCabinetOwners?.contains(owner) != true else { return false }
+    func includedInSync(for owner: String, automatic: Bool, includeRecordings: Bool = false) -> Bool {
+        guard accountScope == nil, (localText != nil || (includeRecordings && audioFile != nil)),
+              links[owner] == nil, cloudJobs[owner] == nil,
+              removedCabinetOwners?.contains(owner) != true else { return false }
         if let sourceAccountID { return sourceAccountID == owner }
         return !automatic && links.isEmpty && cloudJobs.isEmpty && removedCabinetOwners?.isEmpty != false
     }
@@ -94,6 +97,7 @@ struct Item: Codable, Identifiable {
         if followsCabinetTitle == true && accountScope == owner { title = entry.title }
         applyRecordedAt(entry)
         links[owner]?.audio = entry.audio
+        recordingSource = entry.recordingSource ?? recordingSource
         reconcileMetadata(entry, owner: owner)
     }
 
@@ -105,13 +109,14 @@ struct Item: Codable, Identifiable {
         if audioFile == nil { duration = Double(entry.duration) / 1000 }
         reconcileMetadata(entry, owner: owner)
         links[owner] = Remote(id: entry.id, version: entry.version, audio: entry.audio,
-                              documentVersion: entry.documentVersion)
+                              documentVersion: entry.documentVersion, hasTranscript: entry.hasTranscript)
+        recordingSource = entry.recordingSource ?? recordingSource
         cabinetTexts[owner] = result.document
         detachedCabinetVersions?.removeValue(forKey: owner)
         removedCabinetOwners?.remove(owner)
         // Sync can return an earlier transcript while a new job awaits its
         // price confirmation. Only the matching result retires that job.
-        if cloudJobs[owner] == entry.id {
+        if let job = cloudJobs[owner], job == entry.id || job == entry.transcriptionJobId {
             transcriptionSavedAt = Date()
             clearCloudJob(for: owner)
         }
@@ -214,7 +219,9 @@ final class Library: ObservableObject {
     }
 
     private let root: URL
-    private var cursors = LibraryCursors()
+    // Previous cursors may already have skipped events for cards without text.
+    private var cursors = LibraryCursors(filename: "library-cards-sync.json")
+    private var supportsRecordingCards: Bool?
     let cloud = Cloud()
     let dictionary = DictionarySync()
     private let detector = MeetingDetector()
@@ -290,7 +297,9 @@ final class Library: ObservableObject {
     var activeItem: Item? { visibleItems.first { $0.id == selected } }
     func pending(automatic: Bool = false) -> [Item] {
         guard let owner = account?.accountId else { return [] }
-        return visibleItems.filter { $0.includedInSync(for: owner, automatic: automatic) }
+        return visibleItems.filter {
+            $0.includedInSync(for: owner, automatic: automatic, includeRecordings: supportsRecordingCards == true)
+        }
     }
 
     func usesSharedTrash(_ item: Item) -> Bool {
@@ -1044,6 +1053,7 @@ final class Library: ObservableObject {
             cloudRequests = CloudTranscriptions()
             cloudErrors.removeAll()
             account = nil
+            supportsRecordingCards = nil
             selectPreferences(nil)
             dictionary.select(nil)
             restartAutomaticSync()
@@ -1111,15 +1121,25 @@ final class Library: ObservableObject {
             // A previous upload can suspend the batch long enough for the user
             // to move a later entry to the trash. Resolve it again before sending.
             guard let item = visibleItems.first(where: { $0.id == queued.id }),
-                  let text = item.localText, item.links[current.accountId] == nil,
                   item.cloudJobs[current.accountId] == nil else { continue }
+            // Existing links from older servers always represent a document.
+            if let link = item.links[current.accountId], link.hasTranscript != false { continue }
+            if item.localText == nil && (supportsRecordingCards != true || item.audioFile == nil) { continue }
             working[item.id] = "Загружаем текст"
             do {
                 try update(item.id) { $0.beginUpload(owner: current.accountId) }
-                let entry = try await cloud.saveText(id: item.id, title: item.title,
-                    duration: item.durationMs, recordedAt: item.recordedAt, document: text, account: current)
-                // Idempotent PUT may have returned a newer edited document.
-                let result = try await cloud.document(entry.id, account: current)
+                let entry: CloudEntry
+                if let text = item.localText {
+                    entry = try await cloud.saveText(id: item.id, title: item.title,
+                        duration: item.durationMs, recordedAt: item.recordedAt, document: text, account: current)
+                } else {
+                    entry = try await cloud.saveRecording(id: item.id, title: item.title,
+                        duration: item.durationMs, recordedAt: item.recordedAt, account: current)
+                }
+                // Retry may return a finished document. In that case read
+                // the canonical edited version, even if we only sent a card.
+                let result = entry.hasTranscript == false ? CloudDocument(entry: entry, document: nil)
+                    : try await cloud.document(entry.id, account: current)
                 try update(item.id) {
                     if $0.title != item.title {
                         let title = $0.title
@@ -1140,6 +1160,7 @@ final class Library: ObservableObject {
         let owner = current.accountId
         let linked = Set(items.compactMap { $0.links[owner]?.id })
         let changes = try await cloud.changes(account: current, cursor: cursors[owner])
+        supportsRecordingCards = changes.supportsRecordingCards
         let removed = changes.removals(from: linked)
         var byID = [UUID: Item]()
         var byRemote = [String: UUID]()
@@ -1161,7 +1182,8 @@ final class Library: ObservableObject {
             if let match, let link = match.links[owner], link.id == entry.id, link.version == entry.version {
                 if match.needsMetadata(entry, owner: owner) { metadata[match.id] = entry }
             } else {
-                let result = try await cloud.document(entry.id, account: current)
+                let result = entry.hasTranscript == false ? CloudDocument(entry: entry, document: nil)
+                    : try await cloud.document(entry.id, account: current)
                 documents.append((match?.id, result))
             }
         }
@@ -1188,22 +1210,33 @@ final class Library: ObservableObject {
             var completedJobs = [UUID]()
             try transaction { records in
                 var indices = [UUID: Int]()
+                var unlinkedCards = Set<UUID>()
                 for i in records.indices {
                     let id = records[i].id
                     indices[id] = i
                     if let link = records[i].links[owner], removed.contains(link.id) {
                         Self.detachCabinetCopy(&records[i], owner: owner)
+                        if link.hasTranscript == false { unlinkedCards.insert(id) }
                     } else if let entry = metadata[id] {
                         records[i].applyMetadata(entry, owner: owner)
                     }
                 }
                 for (id, result) in documents {
                     if let id, let i = indices[id] {
-                        if records[i].cloudJobs[owner] == result.entry.id { completedJobs.append(id) }
+                        if let job = records[i].cloudJobs[owner],
+                           job == result.entry.id || job == result.entry.transcriptionJobId {
+                            completedJobs.append(id)
+                        }
                         records[i].apply(result, owner: owner)
                     } else if id == nil {
                         records.append(Self.imported(result, owner: owner))
                     }
+                }
+                // A card fetched on another device had no local contents to
+                // preserve. Keep the original with its audio and any text.
+                records.removeAll { row in
+                    unlinkedCards.contains(row.id) && row.links.isEmpty && row.audioFile == nil
+                        && row.localText == nil && row.cabinetTexts.isEmpty
                 }
             }
             for id in completedJobs {
@@ -1277,7 +1310,8 @@ final class Library: ObservableObject {
             // already uploaded audio. This click authorizes only its start.
             guard needsCloudStart(item) else { return }
             cloudErrors[item.id] = nil
-            do { try update(item.id) { $0.authorizeCloudStart(.init(job: job, dictionary: dictionary), for: owner) } }
+            let card = item.links[owner].flatMap { $0.hasTranscript == false ? $0.id : nil }
+            do { try update(item.id) { $0.authorizeCloudStart(.init(job: job, dictionary: dictionary, cardID: card), for: owner) } }
             catch { cloudErrors[item.id] = error.localizedDescription }
             watchCloudJobs(wake: true)
             return
@@ -1293,6 +1327,7 @@ final class Library: ObservableObject {
             watchCloudJobs(wake: true)
         }
         do {
+            let card = try await recordingCardForCloudJob(item, account: current)
             let job = try await AudioImport.withUploadAudio(from: file) { audio in
                 working[item.id] = "Отправляем звук"
                 return try await cloud.upload(audio, title: item.title, recordedAt: item.recordedAt,
@@ -1300,8 +1335,36 @@ final class Library: ObservableObject {
                     self?.working[item.id] = "\(Int(fraction * 100))% · Отправляем звук"
                 }
             }
-            try update(item.id) { $0.authorizeCloudStart(.init(job: job, dictionary: dictionary), for: owner) }
+            try update(item.id) {
+                $0.authorizeCloudStart(.init(job: job, dictionary: dictionary, cardID: card), for: owner)
+            }
         } catch { cloudErrors[item.id] = error.localizedDescription }
+    }
+
+    private func recordingCardForCloudJob(_ item: Item, account: CloudAccount) async throws -> String? {
+        let owner = account.accountId
+        if let link = item.links[owner] { return link.hasTranscript == false ? link.id : nil }
+        guard supportsRecordingCards != false, item.accountScope == nil, item.localText == nil,
+              item.removedCabinetOwners?.contains(owner) != true else { return nil }
+        let entry: CloudEntry
+        do {
+            entry = try await cloud.saveRecording(id: item.id, title: item.title, duration: item.durationMs,
+                                                  recordedAt: item.recordedAt, account: account)
+        } catch let error as HTTPFailure where error.status == 404 {
+            // An older server still accepts the existing audio upload path.
+            supportsRecordingCards = false
+            return nil
+        }
+        let result = entry.hasTranscript == false ? CloudDocument(entry: entry, document: nil)
+            : try await cloud.document(entry.id, account: account)
+        try update(item.id) {
+            if $0.title != item.title {
+                let title = $0.title
+                $0.enqueue(owner) { $0.title = title }
+            }
+            $0.apply(result, owner: owner)
+        }
+        return entry.hasTranscript == false ? entry.id : nil
     }
 
     private func jobsToRefresh(owner: String, background: Bool) -> [(UUID, String)] {
@@ -1367,6 +1430,8 @@ final class Library: ObservableObject {
             guard let item = currentItem() else { return }
             switch status.state {
             case "done":
+                // The server resolves a linked processing job to its card,
+                // including when another device has already synced the text.
                 let result = try await cloud.document(job, account: current)
                 guard currentItem() != nil else { return }
                 try update(id) { $0.apply(result, owner: owner) }
@@ -1403,6 +1468,17 @@ final class Library: ObservableObject {
     private func startCloudJob(_ id: UUID, with intent: CloudStartIntent, account: CloudAccount) async throws {
         guard cloudRequests.begin(id) else { return }
         defer { cloudRequests.finish(id) }
+        if let card = intent.cardID {
+            // Linkage is an idempotent metadata action. Resolve it before
+            // consuming consent or requesting the paid launch.
+            do {
+                try await cloud.linkTranscription(intent.job, to: card, account: account)
+            } catch let error as HTTPFailure where error.status == 404 || error.status == 409 {
+                try update(id) { $0.cloudStarts?[account.accountId] = nil }
+                cloudErrors[id] = error.localizedDescription
+                return
+            }
+        }
         // Consume the exact intent before sending the only paid request. If
         // the response is lost, the next poll reads the job instead of
         // replaying a charge. An explicit balance rejection keeps the job.

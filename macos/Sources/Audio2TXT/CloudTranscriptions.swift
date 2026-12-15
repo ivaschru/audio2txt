@@ -5,6 +5,7 @@ import Foundation
 struct CloudStartIntent: Codable, Equatable {
     let job: String
     let dictionary: TranscriptionDictionary
+    var cardID: String? = nil
 }
 
 // Фоновые GET не блокируют библиотеку. Только явная отправка файла и POST

@@ -526,6 +526,9 @@ struct LibraryView: View {
             Button("Скачать аудио", systemImage: "arrow.down.to.line") { Task { await model.download(item) } }
                 .buttonStyle(ActionButtonStyle(.secondary))
                 .disabled(model.syncBusy)
+        } else if model.remote(item)?.hasTranscript == false {
+            Label("Аудио на исходном устройстве", systemImage: "waveform")
+                .audioFont(.callout).foregroundStyle(secondary)
         } else {
             Label("Локальная копия текста", systemImage: "doc.text").audioFont(.callout).foregroundStyle(secondary)
         }
@@ -533,6 +536,10 @@ struct LibraryView: View {
 
     @ViewBuilder private func actions(_ item: Item) -> some View {
         let working = model.working[item.id] != nil
+        if let source = item.recordingSource {
+            let label = ["macOS": "Mac", "iOS": "iPhone", "Windows": "Windows", "Android": "Android"][source] ?? source
+            Text("Источник — \(label)").audioFont(.caption).foregroundStyle(secondary)
+        }
         if item.audioFile != nil || model.hasCloudJob(item) || model.cloudErrors[item.id] != nil {
             let hasText = item.localText != nil || model.cabinetText(for: item) != nil
             // Expose an ongoing cloud job even if a local transcript already
@@ -548,12 +555,12 @@ struct LibraryView: View {
                     .onboardingTarget(.transcribe)
             }
         }
-        // Cabinet actions use a finished transcript, so keep them available
-        // separately even for a record whose audio is only in the cabinet.
         if model.remote(item) != nil {
             Button("Открыть в кабинете", systemImage: "arrow.up.right.square") { model.openEditor(item) }
                 .buttonStyle(ActionButtonStyle(.secondary))
-        } else if item.localText != nil, model.account != nil, !model.hasCloudJob(item) {
+        }
+        if item.localText != nil, model.account != nil, !model.hasCloudJob(item),
+           model.remote(item) == nil || model.remote(item)?.hasTranscript == false {
             Button("Загрузить текст в Audio2TXT", systemImage: "arrow.up.to.line") { Task { await model.sendText(item) } }
                 .buttonStyle(ActionButtonStyle(.secondary))
                 .disabled(working || model.syncBusy)
@@ -624,7 +631,9 @@ struct LibraryView: View {
                             tab: $tab)
         } else {
             ContentUnavailableView("Расшифровки пока нет", systemImage: "text.quote",
-                description: Text("Выберите обработку на Mac или в облаке Audio2TXT."))
+                description: Text(item.audioFile == nil && model.remote(item)?.hasTranscript == false
+                                  ? "Запустите расшифровку в приложении на исходном устройстве."
+                                  : "Выберите обработку на Mac или в облаке Audio2TXT."))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }

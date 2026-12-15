@@ -557,6 +557,7 @@ enum SelfTest {
 
     private static func checkRecordingDates(_ text: Transcript, in directory: URL) throws {
         try checkCloudRequests()
+        try checkRecordingCards(text)
         try checkSharedSync(text, in: directory)
         let root = directory.appendingPathComponent("recording-dates")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
@@ -656,6 +657,35 @@ enum SelfTest {
         }
         requests.finish(a)
         guard !requests.hasActiveRequests else { throw AppError.message("Облачная операция заблокировала синхронизацию.") }
+    }
+
+    private static func checkRecordingCards(_ text: Transcript) throws {
+        let owner = "owner"
+        var item = Item(title: "Без текста", duration: 5, audioFile: "mix.m4a", sourceAccountID: owner)
+        guard item.includedInSync(for: owner, automatic: true, includeRecordings: true),
+              !item.includedInSync(for: owner, automatic: true),
+              !item.includedInSync(for: "different", automatic: false, includeRecordings: true) else {
+            throw AppError.message("Карточка попала в неподдерживаемый режим или другой аккаунт.")
+        }
+        let card = CloudEntry(id: "card", title: item.title, duration: 5000,
+                              created: 1_700_000_000, recordedAt: 1_700_000_000, needsRecordedAt: nil,
+                              version: 0, audio: false, localId: item.id, hasTranscript: false,
+                              recordingSource: "macOS")
+        item.apply(.init(entry: card, document: nil), owner: owner)
+        guard item.links[owner]?.hasTranscript == false, item.recordingSource == "macOS",
+              item.cabinetTexts[owner] == nil, item.audioFile == "mix.m4a",
+              !item.includedInSync(for: owner, automatic: true, includeRecordings: true) else {
+            throw AppError.message("Карточка потеряла исходное аудио или стала пустой расшифровкой.")
+        }
+        item.cloudJobs[owner] = "attempt"
+        var readyCard = card
+        readyCard.hasTranscript = true
+        readyCard.transcriptionJobId = "attempt"
+        item.apply(.init(entry: readyCard, document: text), owner: owner)
+        guard item.links[owner]?.id == card.id, item.cabinetTexts[owner] == text,
+              item.cloudJobs[owner] == nil, item.transcriptionSavedAt != nil else {
+            throw AppError.message("Результат облачного задания не заполнил исходную карточку.")
+        }
     }
 
     private static func checkSharedSync(_ text: Transcript, in directory: URL) throws {

@@ -16,6 +16,10 @@ struct CloudEntry: Codable {
     // version for every edit, including renames and moves to the shared trash.
     var documentVersion: Int? = nil
     var trashedAt: Double? = nil
+    // Omitted by older servers, whose library has only finished transcripts.
+    var hasTranscript: Bool? = nil
+    var recordingSource: String? = nil
+    var transcriptionJobId: String? = nil
 }
 
 struct LibraryPage: Decodable {
@@ -24,6 +28,7 @@ struct LibraryPage: Decodable {
     let nextCursor: String?
     let hasMore: Bool?
     let reset: Bool?
+    var supportsRecordingCards: Bool? = nil
 }
 
 struct LibraryChanges {
@@ -31,6 +36,7 @@ struct LibraryChanges {
     private var removed = Set<String>()
     private var fullSnapshot = false
     private(set) var nextCursor: String?
+    private(set) var supportsRecordingCards = false
 
     // Сравниваем только ссылки, известные до запроса. В частности, запись,
     // загруженная параллельно с полной сверкой, ещё не попала в её снимок.
@@ -40,15 +46,18 @@ struct LibraryChanges {
 
     // До последней страницы держим только метаданные. Если запись несколько
     // раз поменялась, загружаем один документ по её последнему состоянию.
-    static func read(cursor: String?, fetch: (String) async throws -> LibraryPage) async throws -> Self {
+    static func read(cursor: String?, includeRecordings: Bool = false,
+                     fetch: (String) async throws -> LibraryPage) async throws -> Self {
         var changes = Self()
-        var path = "?sync=1" + (cursor.map { "&cursor=\($0)" } ?? "")
+        let query = includeRecordings ? "?sync=1&cards=1" : "?sync=1"
+        var path = query + (cursor.map { "&cursor=\($0)" } ?? "")
         var legacy = false
         var first = true
         while true {
             try Task.checkCancellation()
             let page = try await fetch("/api/v1/macos/library" + path)
             try Task.checkCancellation()
+            changes.supportsRecordingCards = page.supportsRecordingCards == true
             for entry in page.entries {
                 changes.entries[entry.id] = entry
                 changes.removed.remove(entry.id)
@@ -79,7 +88,7 @@ struct LibraryChanges {
                 // Страница может содержать только удаления или ни одной
                 // видимой записи. Продолжение определяет исключительно hasMore.
                 if !more { return changes }
-                let following = "?sync=1&cursor=\(next)"
+                let following = query + "&cursor=\(next)"
                 guard following != path else { throw URLError(.badServerResponse) }
                 path = following
             }
@@ -94,9 +103,12 @@ struct LibraryChanges {
 // вызываем commit только после сохранения всех изменений в library.json.
 struct LibraryCursors {
     private var positions = [String: String]()
+    private let filename: String
+
+    init(filename: String = "library-sync.json") { self.filename = filename }
 
     mutating func load(in root: URL) {
-        let url = root.appendingPathComponent("library-sync.json")
+        let url = root.appendingPathComponent(filename)
         guard FileManager.default.fileExists(atPath: root.appendingPathComponent("library.json").path),
               let data = try? Data(contentsOf: url),
               let saved = try? JSONDecoder().decode([String: String].self, from: data) else {
@@ -112,7 +124,7 @@ struct LibraryCursors {
         guard positions[owner] != cursor else { return }
         var updated = positions
         updated[owner] = cursor
-        try JSONEncoder().encode(updated).write(to: root.appendingPathComponent("library-sync.json"), options: .atomic)
+        try JSONEncoder().encode(updated).write(to: root.appendingPathComponent(filename), options: .atomic)
         positions = updated
     }
 }
