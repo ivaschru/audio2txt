@@ -296,6 +296,8 @@ struct LibraryView: View {
 
     private func accountMenu(_ account: CloudAccount) -> some View {
         ActionMenu(.secondary, title: account.email) {
+            Text("Баланс: \(model.balanceTime ?? "—")")
+            Divider()
             Button("Перейти в кабинет") { model.openCabinet() }
             Button("Выйти из аккаунта") { showSignOutConfirmation = true }
                 .disabled(model.syncBusy || model.authBusy)
@@ -642,19 +644,14 @@ private struct CabinetStatusMark: View {
 
     var body: some View {
         let label = hasTranscript ? "Расшифровка в кабинете" : "Карточка в кабинете, расшифровки пока нет"
-        ZStack {
-            // Keep the same outline for both states. SF Symbols lacks a
-            // question-mark cloud, so the two small marks share an overlay.
-            Image(systemName: "cloud")
-                .font(.system(size: scale.size(16), weight: .medium))
-            Image(systemName: hasTranscript ? "checkmark" : "questionmark")
-                .font(.system(size: scale.size(7), weight: .semibold))
-                .offset(x: 0.6, y: 1.5)
-        }
-        .foregroundStyle(hasTranscript ? positive : secondary)
-        .help(label)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(label)
+        // The tint follows the window appearance. Help and VoiceOver also
+        // distinguish the two states when the user cannot rely on color.
+        Image(systemName: "cloud")
+            .font(.system(size: scale.size(13), weight: .medium))
+            .foregroundStyle(hasTranscript ? positive : secondary.opacity(0.78))
+            .help(label)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(label)
     }
 }
 

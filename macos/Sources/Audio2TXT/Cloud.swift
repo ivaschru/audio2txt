@@ -127,6 +127,14 @@ final class Cloud {
         let _: Result = try await send("/api/v1/macos/revoke", method: "POST", account: account)
     }
 
+    func availableBalanceTime(account: CloudAccount) async throws -> String {
+        struct Balance: Decodable { let availableTime: String }
+        // Use the cabinet's tariff and rounding, including when a positive
+        // balance buys less than one second.
+        let balance: Balance = try await send("/api/v1/balance", account: account)
+        return balance.availableTime
+    }
+
     func changes(account: CloudAccount, cursor: String?) async throws -> LibraryChanges {
         try await LibraryChanges.read(cursor: cursor, includeRecordings: true) { path in
             try await self.send(path, account: account)

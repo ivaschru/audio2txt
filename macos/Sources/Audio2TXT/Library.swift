@@ -165,6 +165,8 @@ final class Library: ObservableObject {
     @Published private(set) var items: [Item] = []
     @Published var selected: UUID? { didSet { if oldValue != selected { resetPlayer() } } }
     @Published private(set) var account: CloudAccount?
+    @Published private(set) var balanceTime: String?
+    private var balanceRefresh: Task<Void, Never>?
     @Published private(set) var recordingSince: Date?
     private var recordingOwner: String?
     @Published private(set) var recordingStoppedAt: Date?
@@ -185,7 +187,21 @@ final class Library: ObservableObject {
     @Published private(set) var authBusy = false
     @Published private(set) var installingModels = false
     @Published private(set) var modelSetupProgress: ModelSetupProgress?
-    @Published var notice: String? { didSet { undoRemoval = nil } }
+    @Published var notice: String? {
+        didSet {
+            undoRemoval = nil
+            // Restart the countdown even when the new message has the same
+            // text. A dismissed or replaced message must not close the next one.
+            noticeDismissal?.cancel()
+            noticeDismissal = nil
+            guard notice != nil else { return }
+            noticeDismissal = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(20))
+                guard !Task.isCancelled else { return }
+                self?.notice = nil
+            }
+        }
+    }
     @Published private(set) var undoRemoval: UUID?
     @Published var failure: String?
     @Published var showRecordingSetup = false
@@ -232,6 +248,7 @@ final class Library: ObservableObject {
     // в том числе если аудиофайл ещё ни разу не открывали.
     private var resumeAfterScrub: Bool?
     private var playerTimer: Timer?
+    private var noticeDismissal: Task<Void, Never>?
     private var libraryVisible = false
     private var automaticSyncTask: Task<Void, Never>?
     private var cloudWatchTask: Task<Void, Never>?
@@ -364,6 +381,7 @@ final class Library: ObservableObject {
         guard visible != libraryVisible else { return }
         libraryVisible = visible
         restartAutomaticSync()
+        if visible { refreshBalance() }
     }
 
     // A single response may cover both local and remote edits. Apply the
@@ -1028,6 +1046,7 @@ final class Library: ObservableObject {
         do {
             guard let signedIn = try await cloud.finishSignIn(url) else { return false }
             account = signedIn
+            refreshBalance()
             cloud.selectDictionary(dictionary, account: account, legacy: .empty)
             selectPreferences(account?.accountId)
             restartAutomaticSync()
@@ -1053,6 +1072,8 @@ final class Library: ObservableObject {
             cloudRequests = CloudTranscriptions()
             cloudErrors.removeAll()
             account = nil
+            balanceRefresh?.cancel()
+            balanceTime = nil
             supportsRecordingCards = nil
             selectPreferences(nil)
             dictionary.select(nil)
@@ -1070,6 +1091,19 @@ final class Library: ObservableObject {
         NSWorkspace.shared.open(cloud.cabinet())
     }
 
+    private func refreshBalance() {
+        guard let current = account else { return }
+        balanceRefresh?.cancel()
+        let cloud = cloud
+        balanceRefresh = Task { [weak self] in
+            let time = try? await cloud.availableBalanceTime(account: current)
+            // A response from a previous login or superseded request cannot
+            // replace the balance for the account currently shown in the menu.
+            guard !Task.isCancelled, self?.account?.accessToken == current.accessToken else { return }
+            self?.balanceTime = time
+        }
+    }
+
     func openEditor(_ item: Item) {
         if let link = remote(item) { NSWorkspace.shared.open(cloud.editor(link.id)) }
     }
@@ -1085,6 +1119,7 @@ final class Library: ObservableObject {
     // pending uploads. A failed pull must not resurrect stale cabinet copies.
     func synchronize(automatic: Bool = false) async {
         guard let user = account, !syncBusy else { return }
+        if !automatic { refreshBalance() }
         exchangingLibrary = true
         defer {
             exchangingLibrary = false
@@ -1483,6 +1518,7 @@ final class Library: ObservableObject {
         // the response is lost, the next poll reads the job instead of
         // replaying a charge. An explicit balance rejection keeps the job.
         try update(id) { $0.cloudStarts?[account.accountId] = nil }
+        defer { refreshBalance() }
         do {
             try await cloud.start(intent.job, account: account, dictionary: intent.dictionary)
             cloudRequests.setStatus(.init(job: intent.job, phase: .processing("Расшифровываем в облаке…")), for: id)
