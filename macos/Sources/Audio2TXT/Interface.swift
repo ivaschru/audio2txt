@@ -1319,11 +1319,11 @@ private struct UpdatesSettings: View {
                 updater.automaticallyChecksForUpdates = $0
             }))
             .toggleStyle(.switch)
-            Toggle("Устанавливать обновления автоматически", isOn: Binding(get: { automaticInstallation }, set: {
+            Toggle("Устанавливать обновления автоматически", isOn: Binding(get: { automaticChecks && automaticInstallation }, set: {
                 updater.automaticallyDownloadsUpdates = $0
             }))
             .toggleStyle(.switch)
-            .disabled(!allowsAutomaticInstallation)
+            .disabled(!automaticChecks || !allowsAutomaticInstallation)
         }
         .padding(22)
         .frame(maxWidth: .infinity, alignment: .leading)

@@ -326,6 +326,25 @@ final class Library: ObservableObject {
     var isRecording: Bool { recordingSince != nil }
     var canQuit: Bool { !captureBusy && !isRecording }
 
+    // Audio playback, recognition and file transfers run inside this
+    // process. A background restart must let them finish and save first.
+    var canRestartForUpdate: Bool {
+        !playing && working.isEmpty && !installingModels && !authBusy && !syncBusy
+    }
+
+    var updateActivityChanges: AnyPublisher<Void, Never> {
+        Publishers.MergeMany([
+            $recordingSince.map { $0 == nil }.removeDuplicates().eraseToAnyPublisher(),
+            $captureBusy.eraseToAnyPublisher(),
+            $playing.eraseToAnyPublisher(),
+            $working.map(\.isEmpty).removeDuplicates().eraseToAnyPublisher(),
+            $installingModels.eraseToAnyPublisher(),
+            $authBusy.eraseToAnyPublisher(),
+            $exchangingLibrary.eraseToAnyPublisher(),
+            $cloudRequests.map(\.hasActiveRequests).removeDuplicates().eraseToAnyPublisher()
+        ]).map { _ in () }.eraseToAnyPublisher()
+    }
+
     func recordingElapsed(at now: Date) -> TimeInterval {
         guard let recordingSince else { return 0 }
         return (recordingStoppedAt ?? now).timeIntervalSince(recordingSince)
