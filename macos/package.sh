@@ -39,6 +39,8 @@ for architecture in arm64 x86_64; do
     ditto "$app" "$bundle"
     # Strip unused slices from the application and its executable helpers.
     # Any changed nested binary must be signed again before sealing the app.
+    # lipo -create can produce mode 0700 under a restrictive build umask.
+    # Match the owner's execute bit so those binaries are thinned too.
     while IFS= read -r -d '' binary; do
         if ! file -b "$binary" | grep -q '^Mach-O'; then continue; fi
         if [[ "$(lipo -archs "$binary")" != "$architecture" ]]; then
@@ -46,7 +48,7 @@ for architecture in arm64 x86_64; do
             chmod 755 "$temporary/thin"
             mv "$temporary/thin" "$binary"
         fi
-    done < <(find "$bundle/Contents" -type f -perm -111 -print0)
+    done < <(find "$bundle/Contents" -type f -perm -100 -print0)
     ./sign-bundle.sh "$bundle"
     arch "-$architecture" "$bundle/Contents/MacOS/Audio2TXT" --self-test
     name="Audio2TXT-$version-$build-macOS-$architecture.dmg"

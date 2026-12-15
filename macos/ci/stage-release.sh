@@ -36,6 +36,7 @@ done
 
 # Keys and their temporary keychain are outside the artifact paths. The only
 # password passed to security(1) belongs to this randomly generated keychain.
+build_umask=$(umask)
 umask 077
 private=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/audio2txt-signing.XXXXXXXX")
 keychain="$private/signing.keychain-db"
@@ -69,6 +70,10 @@ xcrun notarytool store-credentials "$AUDIO2TXT_NOTARY_PROFILE" --keychain "$keyc
     --key "$private/notary.p8" --key-id "$MACOS_NOTARY_KEY_ID" --issuer "$MACOS_NOTARY_ISSUER" >/dev/null
 unset MACOS_SIGNING_CERTIFICATE MACOS_SIGNING_PASSWORD MACOS_NOTARY_KEY MACOS_SPARKLE_KEY
 
+# Keep the signing material private, but build the distributable app with
+# the runner's original file modes. A 077 mask also makes directories in
+# the installed app accessible only to the user who copied it.
+umask "$build_umask"
 ./package.sh
 signer="$PWD/.build/artifacts/sparkle/Sparkle/bin/sign_update"
 # A wrong but valid secret could sign an update current installations reject.
