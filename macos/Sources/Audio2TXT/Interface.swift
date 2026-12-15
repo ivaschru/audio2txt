@@ -136,6 +136,7 @@ struct LibraryView: View {
     @State private var tab = TextTab.local
     @State private var removal: PendingRemoval?
     @State private var showRecentlyRemoved = false
+    @State private var showSignOutConfirmation = false
     private struct RenameDraft {
         let id: UUID
         var title: String
@@ -206,6 +207,12 @@ struct LibraryView: View {
             }
             Button("Отмена", role: .cancel) {}
         } message: { pending in Text(pending.message) }
+        .alert("Выйти из аккаунта?", isPresented: $showSignOutConfirmation) {
+            Button("Отмена", role: .cancel) {}
+            Button("Выйти из аккаунта") { Task { await model.signOut() } }
+        } message: {
+            Text("Все локально сохранённые аудио и расшифровки останутся на Mac.")
+        }
         .sheet(isPresented: $showRecentlyRemoved) { RecentlyRemovedView(model: model) }
         .onboardingTour(onboarding)
         .environment(\.audioTextScale, model.textScale)
@@ -284,13 +291,15 @@ struct LibraryView: View {
         .buttonStyle(ActionButtonStyle(.secondary))
         .fixedSize(horizontal: true, vertical: false)
         .disabled(model.syncBusy)
-        .help("Синхронизировать тексты, названия, правки, словарь, настройки и корзину. Аудио останется на Mac.")
+        .help("Синхронизировать данные и проверить облачные расшифровки")
     }
 
     private func accountMenu(_ account: CloudAccount) -> some View {
         ActionMenu(.secondary, title: account.email) {
+            Text("Баланс: \(model.balanceTime ?? "—")")
+            Divider()
             Button("Перейти в кабинет") { model.openCabinet() }
-            Button("Выйти из Audio2TXT") { Task { await model.signOut() } }
+            Button("Выйти из аккаунта") { showSignOutConfirmation = true }
                 .disabled(model.syncBusy || model.authBusy)
         } label: {
             Label {
@@ -312,9 +321,19 @@ struct LibraryView: View {
                     Button("Добавить из файла", systemImage: "doc.badge.plus") {
                         Task { await model.importAudio() }
                     }
-                    Button("Начать запись на Mac", systemImage: "record.circle") {
-                        Task { await model.startRecording() }
-                    }.disabled(model.isRecording || model.captureBusy)
+                    // isRecording remains true while the stopped tracks are
+                    // being saved. Show that phase before the live recording.
+                    if model.recordingStoppedAt != nil {
+                        Label("Сохраняем запись…", systemImage: "waveform")
+                    } else if model.isRecording {
+                        Label("Идёт запись", systemImage: "record.circle.fill")
+                    } else if model.captureBusy {
+                        Label("Начинаем запись…", systemImage: "record.circle")
+                    } else {
+                        Button("Начать запись на Mac", systemImage: "record.circle") {
+                            Task { await model.startRecording() }
+                        }
+                    }
                 } label: {
                     Image(systemName: "plus")
                 }
@@ -330,12 +349,9 @@ struct LibraryView: View {
                             HStack(alignment: .firstTextBaseline, spacing: 6) {
                                 Text(item.title).audioFont(.callout, weight: .semibold).lineLimit(2)
                                     .multilineTextAlignment(.leading)
-                                if model.remote(item) != nil {
-                                    Image(systemName: "cloud")
-                                        .audioFont(.caption, weight: .medium)
-                                        .foregroundStyle(positive)
-                                        .help("В кабинете")
-                                        .accessibilityLabel("В кабинете")
+                                if let remote = model.remote(item) {
+                                    // Older links were created only for finished transcripts.
+                                    CabinetStatusMark(hasTranscript: remote.hasTranscript != false)
                                 }
                             }
                             HStack(spacing: 5) {
@@ -396,13 +412,10 @@ struct LibraryView: View {
     private func status(_ item: Item) -> String? {
         if let message = model.working[item.id] { return message }
         if model.cloudErrors[item.id] != nil { return "Ошибка расшифровки в облаке" }
-        if model.quote(for: item) != nil { return "Ожидает подтверждения" }
-        if model.hasCloudJob(item) { return "Обновите статус" }
-        // The cloud mark already communicates the cabinet link. Keep a text
-        // status above it only when the user needs processing feedback.
-        if model.remote(item) != nil { return nil }
-        if item.localText != nil || model.cabinetText(for: item) != nil { return "Текст на Mac" }
-        return "На Mac"
+        if model.needsCloudStart(item) { return "Можно запустить в облаке" }
+        // The cloud icon shows where the transcript is available. The subtitle
+        // is reserved for an operation in progress or needing attention.
+        return model.cloudProgress(for: item)
     }
 
     private func detail(_ item: Item) -> some View {
@@ -512,6 +525,9 @@ struct LibraryView: View {
             Button("Скачать аудио", systemImage: "arrow.down.to.line") { Task { await model.download(item) } }
                 .buttonStyle(ActionButtonStyle(.secondary))
                 .disabled(model.syncBusy)
+        } else if model.remote(item)?.hasTranscript == false {
+            Label("Аудио на исходном устройстве", systemImage: "waveform")
+                .audioFont(.callout).foregroundStyle(secondary)
         } else {
             Label("Локальная копия текста", systemImage: "doc.text").audioFont(.callout).foregroundStyle(secondary)
         }
@@ -519,7 +535,11 @@ struct LibraryView: View {
 
     @ViewBuilder private func actions(_ item: Item) -> some View {
         let working = model.working[item.id] != nil
-        if item.audioFile != nil {
+        if let source = item.recordingSource {
+            let label = ["macOS": "Mac", "iOS": "iPhone", "Windows": "Windows", "Android": "Android"][source] ?? source
+            Text("Источник — \(label)").audioFont(.caption).foregroundStyle(secondary)
+        }
+        if item.audioFile != nil || model.hasCloudJob(item) || model.cloudErrors[item.id] != nil {
             let hasText = item.localText != nil || model.cabinetText(for: item) != nil
             // Expose an ongoing cloud job even if a local transcript already
             // exists. A completed recording can otherwise show the text first.
@@ -534,12 +554,12 @@ struct LibraryView: View {
                     .onboardingTarget(.transcribe)
             }
         }
-        // Cabinet actions use a finished transcript, so keep them available
-        // separately even for a record whose audio is only in the cabinet.
         if model.remote(item) != nil {
             Button("Открыть в кабинете", systemImage: "arrow.up.right.square") { model.openEditor(item) }
                 .buttonStyle(ActionButtonStyle(.secondary))
-        } else if item.localText != nil, model.account != nil {
+        }
+        if item.localText != nil, model.account != nil, !model.hasCloudJob(item),
+           model.remote(item) == nil || model.remote(item)?.hasTranscript == false {
             Button("Загрузить текст в Audio2TXT", systemImage: "arrow.up.to.line") { Task { await model.sendText(item) } }
                 .buttonStyle(ActionButtonStyle(.secondary))
                 .disabled(working || model.syncBusy)
@@ -554,9 +574,11 @@ struct LibraryView: View {
                     .audioFont(.section, weight: .semibold)
                     .accessibilityAddTraits(.isHeader)
             }
-            Toggle("Разделять по говорящим", isOn: $model.distinguishSpeakers)
-                .toggleStyle(.switch).controlSize(.small)
-                .help("Для следующей расшифровки на Mac или в облаке")
+            if item.audioFile != nil {
+                Toggle("Разделять по говорящим", isOn: $model.distinguishSpeakers)
+                    .toggleStyle(.switch).controlSize(.small)
+                    .help("Для следующей расшифровки на Mac или в облаке")
+            }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) { transcriptionButtons(item, working: working) }
                 VStack(alignment: .leading, spacing: 8) { transcriptionButtons(item, working: working) }
@@ -580,19 +602,12 @@ struct LibraryView: View {
     }
 
     @ViewBuilder private func transcriptionButtons(_ item: Item, working: Bool) -> some View {
-        Button("На Mac", systemImage: "laptopcomputer") { Task { await model.transcribe(item) } }
-            .disabled(working || model.installingModels).help("Расшифровка на этом Mac")
-        if let quote = model.quote(for: item) {
-            // Inline confirmation keeps a late price from another recording
-            // from replacing the amount or the action under the pointer.
-            Text("Стоимость — " + (Double(quote.price) / 100).formatted(.currency(code: "RUB")))
-            Button("Запустить в облаке") {
-                Task { await model.cloudTranscribe(item, confirmed: quote) }
-            }
-            .disabled(working || !model.canStartCloud)
-            Button("Позже") { model.postpone(quote) }
-        } else {
-            Button(model.hasCloudJob(item) ? "Обновить статус" : "В облаке", systemImage: "cloud") {
+        if item.audioFile != nil {
+            Button("На Mac", systemImage: "laptopcomputer") { Task { await model.transcribe(item) } }
+                .disabled(working || model.installingModels).help("Расшифровка на этом Mac")
+        }
+        if model.needsCloudStart(item) || (item.audioFile != nil && !model.hasCloudJob(item)) {
+            Button("В облаке", systemImage: "cloud") {
                 Task {
                     // Sign-in only establishes the account. Upload begins on a
                     // later explicit click so logging in cannot send audio.
@@ -602,7 +617,7 @@ struct LibraryView: View {
             }
             .disabled(working || !model.canStartCloud)
             .help(model.account == nil ? "Войти в Audio2TXT для серверной расшифровки" :
-                                         "Отправить аудио в выбранный аккаунт Audio2TXT")
+                                         "Запустить облачную расшифровку с оплатой из баланса")
         }
     }
 
@@ -615,9 +630,28 @@ struct LibraryView: View {
                             tab: $tab)
         } else {
             ContentUnavailableView("Расшифровки пока нет", systemImage: "text.quote",
-                description: Text("Выберите обработку на Mac или в облаке Audio2TXT."))
+                description: Text(item.audioFile == nil && model.remote(item)?.hasTranscript == false
+                                  ? "Запустите расшифровку в приложении на исходном устройстве."
+                                  : "Выберите обработку на Mac или в облаке Audio2TXT."))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+}
+
+private struct CabinetStatusMark: View {
+    @Environment(\.audioTextScale) private var scale
+    let hasTranscript: Bool
+
+    var body: some View {
+        let label = hasTranscript ? "Расшифровка в кабинете" : "Карточка в кабинете, расшифровки пока нет"
+        // The tint follows the window appearance. Help and VoiceOver also
+        // distinguish the two states when the user cannot rely on color.
+        Image(systemName: "cloud")
+            .font(.system(size: scale.size(13), weight: .medium))
+            .foregroundStyle(hasTranscript ? positive : secondary.opacity(0.78))
+            .help(label)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(label)
     }
 }
 
@@ -681,7 +715,7 @@ private struct TranscriptPanel: View {
             }
             Divider()
             Button("Копировать в буфер обмена") { model.copyTranscript(snapshot()) }
-            Button("Копировать путь к TXT-файлу") { model.copyTranscriptPath(snapshot(), for: item.id) }
+            Button("Копировать TXT-файл") { model.copyTranscriptFile(snapshot(), for: item.id) }
         } label: {
             Label("Экспорт", systemImage: "square.and.arrow.up")
         }

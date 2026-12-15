@@ -23,8 +23,21 @@ enum SelfTest {
         }
     }
 
+    private static func checkLibraryDisplay() throws {
+        let builtIn = NSRect(x: 0, y: 87, width: 1710, height: 986)
+        let onVirtualDisplay = NSRect(x: 1710, y: 228, width: 820, height: 849)
+        let onBuiltIn = libraryWindowFrame(onVirtualDisplay, in: builtIn, center: true)
+        let clipped = NSRect(x: -20, y: 57, width: 820, height: 849)
+        guard onBuiltIn == NSRect(x: 445, y: 155.5, width: 820, height: 849),
+              libraryWindowFrame(onBuiltIn, in: builtIn, center: false) == onBuiltIn,
+              libraryWindowFrame(clipped, in: builtIn, center: false).origin == builtIn.origin else {
+            throw AppError.message("Окно библиотеки осталось за пределами выбранного экрана.")
+        }
+    }
+
     static func run() throws {
         try checkUpdateSources()
+        try checkLibraryDisplay()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("audio2txt-test-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -81,7 +94,7 @@ enum SelfTest {
         try checkPlaybackSlider(in: directory)
         try checkReadingParagraphs()
         try checkExport(input)
-        try checkCopyTranscriptPath(input, in: directory)
+        try checkCopyTranscriptFile(input, in: directory)
         try checkRemoval(input, in: directory)
         try checkRecordingDates(input, in: directory)
         try checkRetention(input, in: directory)
@@ -544,6 +557,7 @@ enum SelfTest {
 
     private static func checkRecordingDates(_ text: Transcript, in directory: URL) throws {
         try checkCloudRequests()
+        try checkRecordingCards(text)
         try checkSharedSync(text, in: directory)
         let root = directory.appendingPathComponent("recording-dates")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
@@ -604,43 +618,73 @@ enum SelfTest {
 
     private static func checkCloudRequests() throws {
         var requests = CloudTranscriptions()
-        let a = CloudTranscriptions.Quote(id: UUID(), job: "first", price: 7,
-            dictionary: .init(hints: "A", spelling: ""))
-        let b = CloudTranscriptions.Quote(id: UUID(), job: "second", price: 95,
-            dictionary: .init(hints: "B", spelling: ""))
-        // Delay A until B has a price. Double clicks, stale views, switching
-        // rows and postponing B must never transfer consent to another job.
-        guard requests.begin(a.id, job: nil, confirmed: nil),
-              !requests.begin(a.id, job: nil, confirmed: nil),
-              requests.begin(b.id, job: nil, confirmed: nil) else {
-            throw AppError.message("Облачная загрузка заблокирована или продублирована.")
+        let a = UUID()
+        let b = UUID()
+        let owner = "owner"
+        let dictionary = TranscriptionDictionary(hints: "A", spelling: "")
+        let start = CloudStartIntent(job: "first", dictionary: dictionary)
+        let priced = CloudTranscriptions.Status(job: "first", phase: .ready)
+        guard requests.begin(a), !requests.begin(a), requests.begin(b) else {
+            throw AppError.message("Одна облачная операция заблокировала другую или запустилась повторно.")
         }
-        requests.offer(b)
-        requests.finish(b.id)
-        guard requests.hasActiveRequests else { throw AppError.message("Потерян активный запрос.") }
-        requests.offer(a)
-        requests.finish(a.id)
-        guard !requests.hasActiveRequests, requests.quotes == [a.id: a, b.id: b],
-              !requests.begin(a.id, job: a.job, confirmed: b),
-              !requests.begin(a.id, job: "changed", confirmed: a),
-              requests.begin(a.id, job: a.job, confirmed: a),
-              !requests.begin(a.id, job: a.job, confirmed: a) else {
-            throw AppError.message("Неверное подтверждение цены.")
+        requests.finish(b)
+        requests.setStatus(priced, for: a)
+        guard requests.isActive(a), !requests.isActive(b),
+              requests.statuses[a] == priced, requests.statuses[b] == nil else {
+            throw AppError.message("Облачное состояние записей смешалось.")
         }
-        requests.dismiss(b)
-        guard !requests.begin(b.id, job: b.job, confirmed: b),
-              requests.begin(b.id, job: b.job, confirmed: nil) else {
-            throw AppError.message("Не удалось повторно запросить цену.")
+
+        // Старые файлы библиотеки содержат ID задания, но не разрешение на
+        // запуск. Снимок словаря нового задания читается после перезапуска.
+        var item = Item(title: "Запись", duration: 1)
+        item.cloudJobs[owner] = "old-job"
+        guard item.cloudStart(for: owner) == nil else {
+            throw AppError.message("Старое задание получило разрешение на платный запуск.")
         }
-        requests.offer(b)
-        requests.finish(b.id)
-        guard requests.begin(b.id, job: b.job, confirmed: b) else {
-            throw AppError.message("Вторая запись не стартовала во время обработки первой.")
+        item.authorizeCloudStart(start, for: owner)
+        item = try JSONDecoder().decode(Item.self, from: JSONEncoder().encode(item))
+        guard item.cloudStart(for: owner) == start, item.cloudStart(for: "different-owner") == nil else {
+            throw AppError.message("После перезапуска потерялся снимок запуска или граница аккаунта.")
         }
-        requests.finish(a.id)
-        requests.finish(b.id)
-        guard !requests.hasActiveRequests, requests.quotes.isEmpty else {
-            throw AppError.message("После завершения остались незакрытые запросы.")
+        item.cloudStarts?[owner] = nil
+        guard item.cloudStart(for: owner) == nil, item.cloudJobs[owner] == start.job else {
+            throw AppError.message("Проверка после попытки запуска потеряла ID или разрешила второй платный запрос.")
+        }
+        item.authorizeCloudStart(start, for: owner)
+        item.clearCloudJob(for: owner)
+        guard item.cloudStart(for: owner) == nil, item.cloudStarts?[owner] == nil else {
+            throw AppError.message("Завершённое задание оставило разрешение на запуск.")
+        }
+        requests.finish(a)
+        guard !requests.hasActiveRequests else { throw AppError.message("Облачная операция заблокировала синхронизацию.") }
+    }
+
+    private static func checkRecordingCards(_ text: Transcript) throws {
+        let owner = "owner"
+        var item = Item(title: "Без текста", duration: 5, audioFile: "mix.m4a", sourceAccountID: owner)
+        guard item.includedInSync(for: owner, automatic: true, includeRecordings: true),
+              !item.includedInSync(for: owner, automatic: true),
+              !item.includedInSync(for: "different", automatic: false, includeRecordings: true) else {
+            throw AppError.message("Карточка попала в неподдерживаемый режим или другой аккаунт.")
+        }
+        let card = CloudEntry(id: "card", title: item.title, duration: 5000,
+                              created: 1_700_000_000, recordedAt: 1_700_000_000, needsRecordedAt: nil,
+                              version: 0, audio: false, localId: item.id, hasTranscript: false,
+                              recordingSource: "macOS")
+        item.apply(.init(entry: card, document: nil), owner: owner)
+        guard item.links[owner]?.hasTranscript == false, item.recordingSource == "macOS",
+              item.cabinetTexts[owner] == nil, item.audioFile == "mix.m4a",
+              !item.includedInSync(for: owner, automatic: true, includeRecordings: true) else {
+            throw AppError.message("Карточка потеряла исходное аудио или стала пустой расшифровкой.")
+        }
+        item.cloudJobs[owner] = "attempt"
+        var readyCard = card
+        readyCard.hasTranscript = true
+        readyCard.transcriptionJobId = "attempt"
+        item.apply(.init(entry: readyCard, document: text), owner: owner)
+        guard item.links[owner]?.id == card.id, item.cabinetTexts[owner] == text,
+              item.cloudJobs[owner] == nil, item.transcriptionSavedAt != nil else {
+            throw AppError.message("Результат облачного задания не заполнил исходную карточку.")
         }
     }
 
@@ -822,7 +866,7 @@ enum SelfTest {
         }
     }
 
-    private static func checkCopyTranscriptPath(_ input: Transcript, in directory: URL) throws {
+    private static func checkCopyTranscriptFile(_ input: Transcript, in directory: URL) throws {
         let library = directory.appendingPathComponent("Export Library", isDirectory: true)
         let model = Library(libraryRoot: library, restoreAccount: false)
         let id = UUID()
@@ -830,31 +874,36 @@ enum SelfTest {
         let target = recording.appendingPathComponent("Расшифровка.txt")
         let clipboard = NSPasteboard.withUniqueName()
         defer { clipboard.releaseGlobally() }
+        func pastedFiles() -> [URL]? {
+            clipboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        }
 
         // Text-only cabinet entries start without a recording directory.
         let first = TranscriptExport(input, title: "Встреча", includeSpeakers: true, includeTimes: true)
-        model.copyTranscriptPath(first, for: id, clipboard: clipboard)
-        guard clipboard.string(forType: .string) == target.path,
-              try String(contentsOf: target, encoding: .utf8) == first.plainText else {
-            throw AppError.message("Путь к новому TXT или настройки экспорта неверны.")
+        model.copyTranscriptFile(first, for: id, clipboard: clipboard)
+        guard clipboard.types?.contains(.fileURL) == true, pastedFiles() == [target],
+              clipboard.string(forType: .string) == nil,
+              let file = pastedFiles()?.first,
+              try String(contentsOf: file, encoding: .utf8) == first.plainText else {
+            throw AppError.message("Буфер обмена должен содержать TXT-файл с выбранными настройками экспорта.")
         }
 
         // A later click updates the same file with the currently shown text
-        // and options. Switching title must not strand the copied path.
+        // and options, including after the recording has been renamed.
         let updated = TranscriptExport(input, title: "Новое название", includeSpeakers: false, includeTimes: false)
-        model.copyTranscriptPath(updated, for: id, clipboard: clipboard)
-        guard clipboard.string(forType: .string) == target.path,
+        model.copyTranscriptFile(updated, for: id, clipboard: clipboard)
+        guard pastedFiles() == [target],
               try String(contentsOf: target, encoding: .utf8) == updated.plainText,
               try FileManager.default.contentsOfDirectory(atPath: recording.path) == [target.lastPathComponent] else {
             throw AppError.message("Повторное копирование должно обновить тот же TXT.")
         }
 
         // Block just the destination directory. A failed save must not put
-        // a path to nonexistent text into the user's clipboard.
+        // a reference to a nonexistent file into the user's clipboard.
         let invalid = UUID()
         try Data().write(to: library.appendingPathComponent(invalid.uuidString))
-        model.copyTranscriptPath(first, for: invalid, clipboard: clipboard)
-        guard clipboard.string(forType: .string) == target.path, model.failure != nil else {
+        model.copyTranscriptFile(first, for: invalid, clipboard: clipboard)
+        guard pastedFiles() == [target], model.failure != nil else {
             throw AppError.message("Неудачная запись TXT заменила содержимое буфера обмена.")
         }
     }

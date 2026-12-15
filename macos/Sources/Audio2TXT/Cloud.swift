@@ -4,7 +4,7 @@ import Security
 
 struct CloudDocument: Decodable {
     let entry: CloudEntry
-    let document: Transcript
+    let document: Transcript?
 }
 
 struct CloudAccount: Codable {
@@ -127,14 +127,41 @@ final class Cloud {
         let _: Result = try await send("/api/v1/macos/revoke", method: "POST", account: account)
     }
 
+    func availableBalanceTime(account: CloudAccount) async throws -> String {
+        struct Balance: Decodable { let availableTime: String }
+        // Use the cabinet's tariff and rounding, including when a positive
+        // balance buys less than one second.
+        let balance: Balance = try await send("/api/v1/balance", account: account)
+        return balance.availableTime
+    }
+
     func changes(account: CloudAccount, cursor: String?) async throws -> LibraryChanges {
-        try await LibraryChanges.read(cursor: cursor) { path in
+        try await LibraryChanges.read(cursor: cursor, includeRecordings: true) { path in
             try await self.send(path, account: account)
         }
     }
 
     func document(_ id: String, account: CloudAccount) async throws -> CloudDocument {
-        try await send("/api/v1/macos/library/\(id)", account: account)
+        try await send("/api/v1/macos/library/\(id)?cards=1", account: account)
+    }
+
+    func saveRecording(id: UUID, title: String, duration: Int, recordedAt: Double?,
+                       account: CloudAccount) async throws -> CloudEntry {
+        struct Card: Encodable {
+            let title: String
+            let duration: Int
+            let recordedAt: Double?
+            let sourceClient = "macOS"
+        }
+        let card = Card(title: title, duration: duration, recordedAt: recordedAt)
+        return try await send("/api/v1/macos/recordings/\(id.uuidString.lowercased())", method: "PUT",
+                              data: JSONEncoder().encode(card), account: account)
+    }
+
+    func linkTranscription(_ job: String, to card: String, account: CloudAccount) async throws {
+        struct Receipt: Decodable { let ok: Bool }
+        let _: Receipt = try await send("/api/v1/macos/library/\(card)/processing", method: "POST",
+                                       data: JSONEncoder().encode(["jobId": job]), account: account)
     }
 
     func remove(_ id: String, account: CloudAccount) async throws {
@@ -252,6 +279,7 @@ final class Cloud {
             let fields = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
             let message = switch http.statusCode {
             case 401: "Сеанс Audio2TXT истёк. Войдите снова."
+            case 402: fields?["error"] as? String ?? "Недостаточно средств на балансе Audio2TXT."
             case 404: "Запрошенная запись или функция пока недоступна на Audio2TXT."
             default: fields?["error"] as? String ?? "Audio2TXT вернул ошибку \(http.statusCode)."
             }
