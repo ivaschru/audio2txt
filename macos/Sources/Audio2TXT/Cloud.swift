@@ -5,6 +5,8 @@ import Security
 struct CloudDocument: Decodable {
     let entry: CloudEntry
     let document: Transcript?
+    var original: Transcript? = nil
+    var preview: Transcript? = nil
 }
 
 struct CloudAccount: Codable {
@@ -142,7 +144,7 @@ final class Cloud {
     }
 
     func document(_ id: String, account: CloudAccount) async throws -> CloudDocument {
-        try await send("/api/v1/macos/library/\(id)?cards=1", account: account)
+        try await send("/api/v1/macos/library/\(id)?cards=1&includeOriginal=1", account: account)
     }
 
     func saveRecording(id: UUID, title: String, duration: Int, recordedAt: Double?,
@@ -158,10 +160,11 @@ final class Cloud {
                               data: JSONEncoder().encode(card), account: account)
     }
 
-    func linkTranscription(_ job: String, to card: String, account: CloudAccount) async throws {
+    func linkTranscription(_ job: String, to card: String, preview: Bool, account: CloudAccount) async throws {
+        struct Link: Encodable { let jobId: String; let preview: Bool }
         struct Receipt: Decodable { let ok: Bool }
         let _: Receipt = try await send("/api/v1/macos/library/\(card)/processing", method: "POST",
-                                       data: JSONEncoder().encode(["jobId": job]), account: account)
+                                       data: JSONEncoder().encode(Link(jobId: job, preview: preview)), account: account)
     }
 
     func remove(_ id: String, account: CloudAccount) async throws {

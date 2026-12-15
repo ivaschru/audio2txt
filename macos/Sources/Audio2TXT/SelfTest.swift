@@ -584,6 +584,7 @@ enum SelfTest {
         try checkCloudRequests()
         try checkRecordingCards(text)
         try checkSharedSync(text, in: directory)
+        try checkTranscriptEditing(in: directory)
         let root = directory.appendingPathComponent("recording-dates")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         let owner = "test"
@@ -1087,5 +1088,116 @@ enum SelfTest {
         let rows = json?["cues"] as? [[String: Any]]
         try check(json?["title"] as? String == title && rows?.count == 121 &&
                   rows?.first?["speaker"] is NSNull && rows?.last?["start_ms"] as? Int == literal.start, "JSON")
+    }
+}
+
+extension SelfTest {
+    // All requests below are simulated by real Codable responses. Exercise
+    // the persisted outbox and model, without account access, audio or TCC.
+    static func checkTranscriptEditing(in directory: URL) throws {
+        func check(_ value: Bool, _ step: String) throws {
+            if !value { throw AppError.message("Редактор расшифровки – " + step) }
+        }
+        let root = directory.appendingPathComponent("transcript-edit")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        let owner = "author"
+        let raw = Transcript(speakers: ["a": "Анна", "b": "Иван"], cues: [
+            .init(start: 0, end: 1000, speaker: "a", text: "Я говорил"),
+            .init(start: 1000, end: 2000, speaker: "a", text: "с ним."),
+            .init(start: 2200, end: 3300, speaker: "b", text: "В 10?")
+        ])
+        let base = raw.editable
+        let split = try base.split(0, at: 9)
+        try check(split.joinedCues.count == 3 && split.joiningNext(0).matches(base), "разделение и объединение")
+        let timed = try split.retimed(0, from: "00:00.125", to: "00:00:00,750", duration: 4000)
+        try check(timed.cues[0].start == 125 && timed.cues[0].end == 750, "точные таймкоды")
+        try check((try? split.retimed(1, from: "00:03", to: "00:05", duration: 4000)) == nil, "границы времени")
+        let merged = timed.mergingSpeakers(["b"], into: "a")
+        try check(merged.cues.allSatisfy { $0.speaker == "a" } && merged.speakers.count == 1, "говорящие")
+        let first = Item(title: "Проверка", duration: 4, localText: raw)
+        let path = root.appendingPathComponent("library.json")
+        try JSONEncoder().encode([first]).write(to: path)
+        let library = Library(libraryRoot: root, restoreAccount: false)
+        library.editTranscript(first, key: "", document: split, typing: true)
+        library.flushTyping()
+        let reopened = Library(libraryRoot: root, restoreAccount: false)
+        guard var row = reopened.activeItem, let working = row.workingText("") else {
+            throw AppError.message("Не восстановлена правка после перезапуска.")
+        }
+        try check(working.joinedCues == split.cues && row.history("").original?.cues == base.cues, "автосохранение")
+        let srt = try TranscriptExport(working, title: row.title, includeSpeakers: true, includeTimes: true).data(for: .srt)
+        try check(String(decoding: srt, as: UTF8.self).contains("3\n"), "экспорт ручной разбивки")
+        func result(_ doc: Transcript, revision: Int, version: Int? = nil) -> CloudDocument {
+            CloudDocument(entry: CloudEntry(id: "server", title: "Встреча", duration: 4000, created: 1,
+                recordedAt: nil, needsRecordedAt: nil, version: version ?? revision, audio: false,
+                localId: first.id, documentVersion: revision, hasTranscript: true), document: doc.withCabinetVersion(0))
+        }
+
+        row.beginUpload(owner: owner)
+        var legacyServer = row
+        legacyServer.apply(result(base, revision: 0), owner: owner, sent: split)
+        try check(legacyServer.sendableEdit(owner)?.document?.cues == split.cues, "повтор после старого PUT")
+        row.apply(result(split, revision: 1), owner: owner, sent: split)
+        try check(row.sendableEdit(owner) == nil && row.history(owner).original?.cues == base.cues, "первая синхронизация")
+        var legacy = first
+        legacy.links[owner] = .init(id: "server", version: 1, audio: false, documentVersion: 1)
+        legacy.cabinetTexts[owner] = base
+        try check(legacy.legacyAlternative(owner) == nil, "служебные поля не создают версии")
+        legacy.cabinetTexts[owner] = split
+        try check(legacy.legacyAlternative(owner) != nil, "разные старые результаты")
+
+        let ours = split.replacing(0, with: .init(start: split.cues[0].start, end: split.cues[0].end, speaker: "a", text: "Мы говорили"))
+        let theirs = split.replacing(2, with: .init(start: 2200, end: 3300, speaker: "b", text: "В 11?"))
+        legacy.apply(result(split, revision: 1, version: 2), owner: owner)
+        legacy.writeText(ours, key: owner)
+        try check(legacy.legacyAlternative(owner)?.cues == base.cues, "старый текст после получения данных и начала правки")
+        var interrupted = first
+        interrupted.beginUpload(owner: owner)
+        interrupted.writeText(ours, key: owner)
+        let retry = interrupted.firstUpload(owner)
+        try check(retry.edited && retry.text?.cues == ours.cues, "повторная отправка после правки берёт актуальный текст")
+        interrupted.apply(result(base, revision: 0), owner: owner, sent: raw)
+        try check(interrupted.workingText(owner)?.cues == ours.cues && interrupted.history(owner).conflict != true,
+                  "правки во время первого обмена")
+        var offline = first
+        offline.writeText(ours, key: "")
+        offline.apply(result(theirs, revision: 1), owner: owner)
+        try check(offline.history(owner).conflict == true && offline.workingText(owner)?.cues == ours.cues,
+                  "первая синхронизация двух разных правок")
+        row.writeText(ours, key: owner)
+        let sent = row.sendableEdit(owner)!
+        let body = try JSONSerialization.jsonObject(with: sent.body(version: 1)) as! [String: Any]
+        try check(body["edited"] as? Bool == true && body["version"] as? Int == 1, "протокол первой правки")
+        var race = row
+        race.writeText(theirs, key: owner)
+        race.apply(result(ours, revision: 2), owner: owner, sent: sent.document)
+        try check(race.workingText(owner)?.cues == theirs.cues && race.sendableEdit(owner)?.baseDocumentVersion == 2,
+                  "ответ не заменяет ввод")
+        row.apply(result(theirs, revision: 2), owner: owner, sent: sent.document)
+        let combined = row.workingText(owner)!
+        try check(combined.cues[0] == ours.cues[0] && combined.cues[2] == theirs.cues[2] &&
+                  row.sendableEdit(owner)?.baseDocumentVersion == 2, "разные реплики")
+        let overlap = theirs.replacing(0, with: .init(start: split.cues[0].start, end: split.cues[0].end, speaker: "b", text: "Они говорили"))
+        row.apply(result(overlap, revision: 3), owner: owner, sent: combined)
+        row = try JSONDecoder().decode(Item.self, from: JSONEncoder().encode(row))
+        try check(row.history(owner).disputed == [0] && row.sendableEdit(owner) == nil &&
+                  row.workingText(owner)?.cues == combined.cues, "сохранение конфликта")
+        row.enqueue(owner) { $0.title = "Переименовано" }
+        try check(row.sendableEdit(owner)?.title != nil && row.sendableEdit(owner)?.document == nil, "независимая отправка названия")
+        try check(row.editorKey("second") != owner && row.sendableEdit("second") == nil, "смена аккаунта")
+        row.writeText(combined.joiningNext(0), key: owner)
+        try check(row.history(owner).disputed == nil && row.history(owner).conflict == true, "смещение реплик")
+        row.offerRecognition(raw, key: owner)
+        try check(row.history(owner).preview?.cues == base.cues && row.workingText(owner)?.cues != base.cues, "повтор на Mac")
+        var preview = result(overlap, revision: 3)
+        preview.preview = theirs
+        row.cloudJobs[owner] = "second-run"
+        row.apply(preview, owner: owner)
+        try check(row.history(owner).preview?.cues == theirs.cues && row.cloudJobs[owner] == nil &&
+                  row.links[owner]?.id == "server", "повтор в облаке")
+        race.apply(result(theirs, revision: 3), owner: owner)
+        try check(race.sendableEdit(owner) == nil && race.workingText(owner)?.cues == theirs.cues, "потерянный ответ")
+        race.apply(result(overlap, revision: 4), owner: owner)
+        try check(race.workingText(owner)?.cues == overlap.cues, "изменение с сайта")
     }
 }

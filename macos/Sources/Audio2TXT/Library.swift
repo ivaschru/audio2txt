@@ -10,6 +10,8 @@ struct Item: Codable, Identifiable {
     var duration: Double
     var audioFile: String?
     var localText: Transcript?
+    var localEdited: Bool?
+    var histories: [String: TranscriptHistory]?
     var pendingEdits: [String: LibraryEdit]?
     var sharedTrashOwner: String?
     // Persist the intended owner before PUT. Its response can be lost even
@@ -101,8 +103,11 @@ struct Item: Codable, Identifiable {
         reconcileMetadata(entry, owner: owner)
     }
 
-    mutating func apply(_ result: CloudDocument, owner: String) {
+    mutating func apply(_ result: CloudDocument, owner: String, sent: Transcript? = nil) {
         let entry = result.entry
+        // Reconcile before replacing the last common snapshot. After this
+        // point cabinetTexts is the new base for a future local edit.
+        reconcileTranscript(result, owner: owner, sent: sent)
         // У оригинала остаётся локальное имя, у копии — название из кабинета.
         if followsCabinetTitle == true && accountScope == owner { title = entry.title }
         applyRecordedAt(entry)
@@ -116,7 +121,7 @@ struct Item: Codable, Identifiable {
         removedCabinetOwners?.remove(owner)
         // Sync can return an earlier transcript while a new job awaits its
         // price confirmation. Only the matching result retires that job.
-        if let job = cloudJobs[owner], job == entry.id || job == entry.transcriptionJobId {
+        if let job = cloudJobs[owner], job == entry.id || job == entry.transcriptionJobId || result.preview != nil {
             transcriptionSavedAt = Date()
             clearCloudJob(for: owner)
         }
@@ -177,6 +182,9 @@ final class Library: ObservableObject {
     @Published private(set) var position = 0.0
     @Published private(set) var modelsReady = false
     @Published private(set) var working: [UUID: String] = [:]
+    @Published private var localRecognition = Set<UUID>()
+    private var saveTyping: Task<Void, Never>?
+    private var syncTyping: Task<Void, Never>?
     @Published private var exchangingLibrary = false
     @Published private(set) var cloudErrors: [UUID: String] = [:]
     @Published private var cloudRequests = CloudTranscriptions()
@@ -307,8 +315,7 @@ final class Library: ObservableObject {
     func cabinetText(for item: Item) -> Transcript? {
         // Keep each account's downloaded text separate from the local original.
         guard let owner = account?.accountId ?? item.accountScope else { return nil }
-        let version = item.detachedCabinetVersions?[owner] ?? item.links[owner]?.documentVersion ?? item.links[owner]?.version
-        return item.cabinetTexts[owner]?.withCabinetVersion(version)
+        return item.cachedDocument(owner)
     }
 
     var activeItem: Item? { visibleItems.first { $0.id == selected } }
@@ -398,6 +405,7 @@ final class Library: ObservableObject {
         // Открытие окна и активация приложения часто приходят вместе.
         // Один переход к видимой библиотеке запускает один цикл обмена.
         guard visible != libraryVisible else { return }
+        if !visible { flushTyping() }
         libraryVisible = visible
         restartAutomaticSync()
         if visible { refreshBalance() }
@@ -405,10 +413,12 @@ final class Library: ObservableObject {
 
     // A single response may cover both local and remote edits. Apply the
     // acknowledged revision immediately, even when it predates our cursor.
-    private func sendEdits(_ account: CloudAccount) async throws {
+    private func sendEdits(_ account: CloudAccount, only recording: UUID? = nil) async throws {
         let owner = account.accountId
-        for row in items {
-            guard let edit = row.pendingEdits?[owner] else { continue }
+        let queued = items.filter { ($0.id == recording || recording == nil) && $0.pendingEdits?[owner] != nil }
+        for id in queued.map(\.id) {
+            guard let row = items.first(where: { $0.id == id }),
+                  var edit = row.sendableEdit(owner) else { continue }
             try Task.checkCancellation()
             guard self.account?.accessToken == account.accessToken else { throw CancellationError() }
             let saved: CloudDocument
@@ -420,31 +430,38 @@ final class Library: ObservableObject {
                     // Let the incoming deletion detach the row, never PUT it.
                     continue
                 }
-            } else if let document = row.localText {
+            } else {
+                let upload = row.firstUpload(owner)
+                guard let document = upload.text, document.emptyIndex == nil else { continue }
+                edit.document = document.submitted
                 let date: Date?
                 if case .move(let moved) = edit.trash { date = moved } else { date = nil }
                 // A recording made and trashed offline must arrive in trash
                 // directly. Do not briefly expose it in the active library.
                 let first = try await cloud.saveText(id: row.id, title: row.title,
                     duration: Int((row.duration * 1000).rounded()), recordedAt: row.recordedAt,
-                    document: document, trashedAt: date, account: account)
+                    document: document.submitted, trashedAt: date, edited: upload.edited, account: account)
                 if (edit.title != nil && first.title != edit.title) ||
                     (edit.trash != nil && (first.trashedAt == nil) != (date == nil)) {
                     // A previous PUT may already have succeeded before its
                     // response was lost. Reuse that job and its revision.
-                    saved = try await cloud.patch(edit, id: first.id, version: first.version, account: account)
+                    var metadata = edit
+                    metadata.document = nil
+                    saved = try await cloud.patch(metadata, id: first.id, version: first.version, account: account)
                 } else {
                     saved = try await cloud.document(first.id, account: account)
                 }
-            } else { continue }
+            }
             try Task.checkCancellation()
             guard self.account?.accessToken == account.accessToken else { throw CancellationError() }
             try update(row.id) { row in
+                // Never acknowledge the text merely because PATCH returned.
+                // A 409 can yield the other editor's version, and the user
+                // can continue typing while this request is in flight.
+                let sent = edit.document
+                edit.document = nil
                 row.acknowledge(edit, owner: owner)
-                row.apply(saved, owner: owner)
-            }
-            if let local = edit.document, local != saved.document {
-                failure = "В кабинете текст изменился. Обе версии доступны в записи."
+                row.apply(saved, owner: owner, sent: sent)
             }
         }
     }
@@ -528,6 +545,85 @@ final class Library: ObservableObject {
             guard let index = items.firstIndex(where: { $0.id == id }) else { return }
             edit(&items[index])
         }
+    }
+
+    // A keystroke changes the live model immediately, so a second keystroke
+    // or an in-flight pull cannot edit a stale copy. Coalesce whole-library
+    // JSON writes and flush the final batch on close, selection change or quit.
+    func editTranscript(_ item: Item, key: String, document: Transcript,
+                        typing: Bool = false, history: TranscriptHistory? = nil) {
+        guard let i = items.firstIndex(where: { $0.id == item.id }),
+              items[i].editorKey(account?.accountId) == key else { return }
+        if let history { items[i].putHistory(history, key) }
+        items[i].writeText(document, key: key)
+        saveTyping?.cancel()
+        saveTyping = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            self?.flushTyping()
+        }
+        if !typing { flushTyping() }
+        scheduleTextSync()
+    }
+
+    func flushTyping() {
+        guard saveTyping != nil else { return }
+        saveTyping?.cancel()
+        saveTyping = nil
+        report { try transaction { _ in } }
+    }
+
+    private func scheduleTextSync() {
+        syncTyping?.cancel()
+        guard libraryVisible, automaticSyncEnabled, let owner = account?.accountId else { return }
+        syncTyping = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            guard let self, self.libraryVisible, self.automaticSyncEnabled,
+                  self.account?.accountId == owner else { return }
+            // A later keystroke may supersede a sleeping timer. Once a real
+            // exchange begins let it finish and rebase the newer draft.
+            self.syncTyping = nil
+            await self.synchronize(automatic: true)
+        }
+    }
+
+    func sameRevision(_ item: Item, key: String, snapshot: Transcript) -> Bool {
+        guard let current = items.first(where: { $0.id == item.id }),
+              current.editorKey(account?.accountId) == key,
+              current.links[key]?.documentVersion == item.links[key]?.documentVersion else { return false }
+        return snapshot.matches(current.workingText(key)?.editable)
+    }
+
+    func resolveTranscript(_ item: Item, key: String, current: Transcript, result: Transcript,
+                           history: TranscriptHistory) {
+        report {
+            try update(item.id) {
+                $0.putHistory(history, key)
+                if result.matches($0.cachedDocument(key)?.editable) {
+                    $0.clearTextEdit(key)
+                } else if !current.matches(result) || item.history(key).conflict == true {
+                    $0.writeText(result, key: key)
+                }
+            }
+            scheduleTextSync()
+        }
+    }
+
+    func fetchOriginal(_ item: Item, owner: String) async -> Transcript? {
+        guard let user = account, user.accountId == owner, let link = item.links[owner] else { return nil }
+        do {
+            let response = try await cloud.document(link.id, account: user)
+            guard account?.accessToken == user.accessToken else { return nil }
+            guard let original = response.original?.editable else {
+                failure = "Сервер не вернул исходную расшифровку."
+                return nil
+            }
+            try update(item.id) {
+                var history = $0.history(owner)
+                history.original = original
+                $0.putHistory(history, owner)
+            }
+            return original
+        } catch { failure = error.localizedDescription; return nil }
     }
 
     func rename(_ item: Item, title: String) {
@@ -620,6 +716,12 @@ final class Library: ObservableObject {
             var versions = item.detachedCabinetVersions ?? [:]
             versions[owner] = link.documentVersion ?? link.version
             item.detachedCabinetVersions = versions
+        }
+        if let draft = item.pendingEdits?[owner]?.document {
+            item.cabinetTexts[owner] = draft
+            if item.detachedCabinetVersions == nil { item.detachedCabinetVersions = [:] }
+            item.detachedCabinetVersions?[owner] = 1
+            item.histories?[owner]?.conflict = nil
         }
         item.pendingEdits?[owner] = nil
         if item.sharedTrashOwner == owner { item.sharedTrashOwner = nil }
@@ -996,8 +1098,9 @@ final class Library: ObservableObject {
         let speakers = distinguishSpeakers
         if !modelsReady { await setupModels() }
         guard modelsReady, working[item.id] == nil, visibleItems.contains(where: { $0.id == item.id }) else { return }
+        localRecognition.insert(item.id)
         working[item.id] = "Распознаём на Mac"
-        defer { working[item.id] = nil }
+        defer { working[item.id] = nil; localRecognition.remove(item.id) }
         let result = folder(item.id).appendingPathComponent(".transcription-incomplete.json")
         do {
             let owner = account?.accountId
@@ -1040,15 +1143,10 @@ final class Library: ObservableObject {
             // frame count. Playback metadata may round an AAC tail differently.
             try update(item.id) {
                 if let canonicalDuration { $0.duration = Double(canonicalDuration) / 1000 }
-                $0.localText = text
-                if let owner, let link = $0.links[owner] {
-                    $0.enqueue(owner) {
-                        $0.document = text
-                        $0.baseDocumentVersion = link.documentVersion ?? link.version
-                    }
-                }
+                $0.offerRecognition(text, key: $0.editorKey(owner))
                 $0.transcriptionSavedAt = Date()
             }
+            scheduleTextSync()
             try? FileManager.default.removeItem(at: result)
         } catch { failure = error.localizedDescription }
     }
@@ -1131,7 +1229,20 @@ final class Library: ObservableObject {
         guard let user = account, !syncBusy else { return }
         exchangingLibrary = true
         defer { exchangingLibrary = false }
-        if await upload([item], to: user, showFeedback: true) { notice = "Текст отправлен в кабинет." }
+        guard item.workingText(item.editorKey(user.accountId))?.emptyIndex == nil else { failure = "Заполните пустую реплику."; return }
+        if await upload([item], to: user, showFeedback: true) {
+            do {
+                try await sendEdits(user, only: item.id)
+                guard let row = items.first(where: { $0.id == item.id }) else { return }
+                if row.history(user.accountId).conflict == true {
+                    notice = "Сравните изменения в расшифровке."
+                } else if row.pendingEdits?[user.accountId]?.document != nil {
+                    notice = "На Mac остались неотправленные правки."
+                } else {
+                    notice = "Текст отправлен в кабинет."
+                }
+            } catch { failure = error.localizedDescription }
+        }
     }
 
     // The toolbar and timer run the same exchange, even when there are no
@@ -1157,8 +1268,19 @@ final class Library: ObservableObject {
             try await pull(user)
             try Task.checkCancellation()
             let success = await upload(pending(automatic: automatic), to: user, showFeedback: !automatic)
+            // A 409, an edit during upload or the first split on an older
+            // server may leave a rebased draft. Send once on this same click.
+            if success && items.contains(where: { $0.sendableEdit(user.accountId)?.document != nil }) {
+                try await sendEdits(user)
+            }
             if !automatic && success {
-                notice = profileOK ? "Синхронизация завершена." : "Записи синхронизированы. Словарь или настройки не обновились."
+                if items.contains(where: { $0.history(user.accountId).conflict == true }) {
+                    notice = "Есть расхождения в расшифровках. Откройте отмеченные записи для сравнения."
+                } else if items.contains(where: { $0.pendingEdits?[user.accountId]?.document != nil || $0.localText?.emptyIndex != nil }) {
+                    notice = "На Mac остались неотправленные правки."
+                } else {
+                    notice = profileOK ? "Синхронизация завершена." : "Записи синхронизированы. Словарь или настройки не обновились."
+                }
             }
         } catch {
             if !automatic, !Task.isCancelled { failure = error.localizedDescription }
@@ -1178,14 +1300,20 @@ final class Library: ObservableObject {
                   item.cloudJobs[current.accountId] == nil else { continue }
             // Existing links from older servers always represent a document.
             if let link = item.links[current.accountId], link.hasTranscript != false { continue }
-            if item.localText == nil && (supportsRecordingCards != true || item.audioFile == nil) { continue }
+            // A linked empty card with a draft is filled by sendEdits via
+            // PATCH. Sending a second PUT would upload an older local copy.
+            if item.links[current.accountId] != nil && item.pendingEdits?[current.accountId]?.document != nil { continue }
+            let upload = item.firstUpload(current.accountId)
+            if upload.text == nil && (supportsRecordingCards != true || item.audioFile == nil) { continue }
+            if upload.text?.emptyIndex != nil { continue }
             working[item.id] = "Загружаем текст"
             do {
                 try update(item.id) { $0.beginUpload(owner: current.accountId) }
                 let entry: CloudEntry
-                if let text = item.localText {
+                if let text = upload.text {
                     entry = try await cloud.saveText(id: item.id, title: item.title,
-                        duration: item.durationMs, recordedAt: item.recordedAt, document: text, account: current)
+                        duration: item.durationMs, recordedAt: item.recordedAt, document: text.submitted,
+                        edited: upload.edited, account: current)
                 } else {
                     entry = try await cloud.saveRecording(id: item.id, title: item.title,
                         duration: item.durationMs, recordedAt: item.recordedAt, account: current)
@@ -1199,7 +1327,7 @@ final class Library: ObservableObject {
                         let title = $0.title
                         $0.enqueue(current.accountId) { $0.title = title }
                     }
-                    $0.apply(result, owner: current.accountId)
+                    $0.apply(result, owner: current.accountId, sent: upload.text?.submitted)
                 }
             } catch {
                 issues.append("\(item.title) — \(error.localizedDescription)")
@@ -1326,6 +1454,13 @@ final class Library: ObservableObject {
         } catch { failure = error.localizedDescription }
     }
 
+    // A sync or audio download also uses working, but only recognition gets
+    // a spinner. A priced job waiting for a click has no background work.
+    func recognizing(_ item: Item) -> Bool {
+        if localRecognition.contains(item.id) || cloudRequests.isActive(item.id) { return true }
+        return cloudErrors[item.id] == nil && cloudProgress(for: item) != nil
+    }
+
     func hasCloudJob(_ item: Item) -> Bool {
         guard let owner = account?.accountId else { return false }
         return item.cloudJobs[owner] != nil
@@ -1364,8 +1499,8 @@ final class Library: ObservableObject {
             // already uploaded audio. This click authorizes only its start.
             guard needsCloudStart(item) else { return }
             cloudErrors[item.id] = nil
-            let card = item.links[owner].flatMap { $0.hasTranscript == false ? $0.id : nil }
-            do { try update(item.id) { $0.authorizeCloudStart(.init(job: job, dictionary: dictionary, cardID: card), for: owner) } }
+            let card = item.links[owner]?.id
+            do { try update(item.id) { $0.authorizeCloudStart(.init(job: job, dictionary: dictionary, cardID: card, preview: item.links[owner]?.hasTranscript != false), for: owner) } }
             catch { cloudErrors[item.id] = error.localizedDescription }
             watchCloudJobs(wake: true)
             return
@@ -1390,14 +1525,14 @@ final class Library: ObservableObject {
                 }
             }
             try update(item.id) {
-                $0.authorizeCloudStart(.init(job: job, dictionary: dictionary, cardID: card), for: owner)
+                $0.authorizeCloudStart(.init(job: job, dictionary: dictionary, cardID: card, preview: $0.links[owner]?.hasTranscript != false), for: owner)
             }
         } catch { cloudErrors[item.id] = error.localizedDescription }
     }
 
     private func recordingCardForCloudJob(_ item: Item, account: CloudAccount) async throws -> String? {
         let owner = account.accountId
-        if let link = item.links[owner] { return link.hasTranscript == false ? link.id : nil }
+        if let link = item.links[owner] { return link.id }
         guard supportsRecordingCards != false, item.accountScope == nil, item.localText == nil,
               item.removedCabinetOwners?.contains(owner) != true else { return nil }
         let entry: CloudEntry
@@ -1418,7 +1553,7 @@ final class Library: ObservableObject {
             }
             $0.apply(result, owner: owner)
         }
-        return entry.hasTranscript == false ? entry.id : nil
+        return entry.id
     }
 
     private func jobsToRefresh(owner: String, background: Bool) -> [(UUID, String)] {
@@ -1526,7 +1661,7 @@ final class Library: ObservableObject {
             // Linkage is an idempotent metadata action. Resolve it before
             // consuming consent or requesting the paid launch.
             do {
-                try await cloud.linkTranscription(intent.job, to: card, account: account)
+                try await cloud.linkTranscription(intent.job, to: card, preview: intent.preview == true, account: account)
             } catch let error as HTTPFailure where error.status == 404 || error.status == 409 {
                 try update(id) { $0.cloudStarts?[account.accountId] = nil }
                 cloudErrors[id] = error.localizedDescription

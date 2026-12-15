@@ -58,6 +58,9 @@ struct LibraryEdit: Codable, Equatable {
     var trash: Trash?
     var document: Transcript?
     var baseDocumentVersion: Int?
+    // Manual boundaries have to survive the transition from a recording
+    // card to its first document. An absent key is the legacy machine path.
+    var manual: Bool?
 
     func body(version: Int) throws -> Data {
         var payload: [String: Any] = ["version": version]
@@ -69,6 +72,7 @@ struct LibraryEdit: Codable, Equatable {
         }
         if let document {
             payload["document"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(document))
+            if manual == true { payload["edited"] = true }
         }
         return try JSONSerialization.data(withJSONObject: payload)
     }
@@ -76,16 +80,17 @@ struct LibraryEdit: Codable, Equatable {
 
 extension Cloud {
     func saveText(id: UUID, title: String, duration: Int, recordedAt: Double?, document: Transcript,
-                  trashedAt: Date? = nil, account: CloudAccount) async throws -> CloudEntry {
+                  trashedAt: Date? = nil, edited: Bool = false, account: CloudAccount) async throws -> CloudEntry {
         struct Payload: Encodable {
             let title: String
             let duration: Int
             let recordedAt: Double?
             let document: Transcript
             let trashedAt: Double?
+            let edited: Bool?
         }
         let payload = Payload(title: title, duration: duration, recordedAt: recordedAt,
-                              document: document, trashedAt: trashedAt?.timeIntervalSince1970)
+                              document: document, trashedAt: trashedAt?.timeIntervalSince1970, edited: edited ? true : nil)
         return try await send("/api/v1/macos/library/\(id.uuidString.lowercased())", method: "PUT",
                               data: JSONEncoder().encode(payload), account: account)
     }
@@ -136,7 +141,7 @@ extension Cloud {
                 let current = try await document(id, account: account)
                 // Never overwrite another editor's transcript after a stale
                 // write. Keep both versions locally for explicit selection.
-                if let text = edit.document, text != current.document,
+                if let text = edit.document, current.document != nil, text != current.document,
                    edit.baseDocumentVersion != (current.entry.documentVersion ?? current.entry.version) {
                     var metadata = edit
                     metadata.document = nil
@@ -257,6 +262,7 @@ extension SyncedRecording {
         if current.document == sent.document {
             current.document = nil
             current.baseDocumentVersion = nil
+            current.manual = nil
         }
         pendingEdits?[owner] = current == LibraryEdit() ? nil : current
     }

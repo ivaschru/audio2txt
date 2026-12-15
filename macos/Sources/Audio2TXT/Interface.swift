@@ -103,7 +103,7 @@ struct MainWindowView: View {
     var body: some View {
         ZStack {
             // Preserve the actual library tree so the split width, transcript
-            // tab and scroll offsets survive a round trip through settings.
+            // editor and scroll offsets survive a round trip through settings.
             LibraryView(model: model, onboarding: onboarding, openSettings: openSettings)
                 .opacity(navigation.showsSettings ? 0 : 1)
                 .allowsHitTesting(!navigation.showsSettings)
@@ -143,7 +143,6 @@ struct LibraryView: View {
     let openSettings: () -> Void
     @State private var edited: RenameDraft?
     @FocusState private var focusedRenameID: UUID?
-    @State private var tab = TextTab.local
     @State private var removal: PendingRemoval?
     @State private var showRecentlyRemoved = false
     @State private var showSignOutConfirmation = false
@@ -199,14 +198,6 @@ struct LibraryView: View {
             // A sidebar context menu can rename a different row. Its draft
             // belongs to the new selection and must survive the transition.
             if let edited, edited.id != selected { cancelRename() }
-            tab = model.activeItem?.localText == nil || model.automaticSyncEnabled ? .cabinet : .local
-        }
-        .onChange(of: model.activeItem.flatMap { model.remote($0)?.version }) {
-            if model.automaticSyncEnabled { tab = .cabinet }
-        }
-        .onChange(of: model.activeItem?.localText, initial: true) {
-            guard let owner = model.account?.accountId else { return }
-            if model.activeItem?.pendingEdits?[owner]?.document != nil { tab = .local }
         }
         .alert(removal?.title ?? "Удалить запись?", isPresented: Binding(get: { removal != nil },
                set: { if !$0 { removal = nil } }), presenting: removal) { pending in
@@ -359,7 +350,11 @@ struct LibraryView: View {
                             HStack(alignment: .firstTextBaseline, spacing: 6) {
                                 Text(item.title).audioFont(.callout, weight: .semibold).lineLimit(2)
                                     .multilineTextAlignment(.leading)
-                                if let remote = model.remote(item) {
+                                if model.recognizing(item) {
+                                    RecognitionIndicator()
+                                        .accessibilityLabel("Идёт распознавание")
+                                        .help(status(item) ?? "Идёт распознавание")
+                                } else if let remote = model.remote(item) {
                                     // Older links were created only for finished transcripts.
                                     CabinetStatusMark(hasTranscript: remote.hasTranscript != false)
                                 }
@@ -433,7 +428,9 @@ struct LibraryView: View {
         if model.needsCloudStart(item) { return "Можно запустить в облаке" }
         // The cloud icon shows where the transcript is available. The subtitle
         // is reserved for an operation in progress or needing attention.
-        return model.cloudProgress(for: item)
+        if let progress = model.cloudProgress(for: item) { return progress }
+        if item.history(item.editorKey(model.account?.accountId)).conflict == true { return "Сравните правки" }
+        return nil
     }
 
     private func detail(_ item: Item) -> some View {
@@ -588,11 +585,11 @@ struct LibraryView: View {
                     .onboardingTarget(.transcribe)
             }
         }
-        if model.remote(item) != nil {
+        if model.remote(item)?.hasTranscript == false {
             Button("Открыть в кабинете", systemImage: "arrow.up.right.square") { model.openEditor(item) }
                 .buttonStyle(ActionButtonStyle(.secondary))
         }
-        if item.localText != nil, model.account != nil, !model.hasCloudJob(item),
+        if item.workingText(item.editorKey(model.account?.accountId)) != nil, model.account != nil, !model.hasCloudJob(item),
            model.remote(item) == nil || model.remote(item)?.hasTranscript == false {
             Button("Загрузить текст в Audio2TXT", systemImage: "arrow.up.to.line") { Task { await model.sendText(item) } }
                 .buttonStyle(ActionButtonStyle(.secondary))
@@ -656,12 +653,10 @@ struct LibraryView: View {
     }
 
     @ViewBuilder private func transcript(_ item: Item) -> some View {
-        let cabinet = model.cabinetText(for: item)
-        if let text = (tab == .cabinet ? cabinet ?? item.localText : item.localText ?? cabinet) {
-            // Сразу после синхронизации версии совпадают, выбирать пока нечего.
-            TranscriptPanel(model: model, item: item, text: text,
-                            hasVersions: item.localText != nil && cabinet != nil && item.localText != cabinet,
-                            tab: $tab)
+        let key = item.editorKey(model.account?.accountId)
+        if let text = item.workingText(key) {
+            TranscriptPanel(model: model, item: item, text: text, owner: key, renaming: edited != nil)
+                .id(item.id.uuidString + (model.account?.accountId ?? ""))
         } else {
             ContentUnavailableView("Расшифровки пока нет", systemImage: "text.quote",
                 description: Text(item.audioFile == nil && model.remote(item)?.hasTranscript == false
@@ -669,6 +664,25 @@ struct LibraryView: View {
                                   : "Выберите обработку на Mac или в облаке Audio2TXT."))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+}
+
+private struct RecognitionIndicator: View {
+    @Environment(\.audioTextScale) private var scale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        // Only this small view redraws during recognition. Match the cloud's
+        // alignment so switching status does not move a wrapped title.
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion)) { context in
+            let phase = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1)
+            Circle().trim(from: 0, to: 0.76)
+                .stroke(ink, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                .rotationEffect(.degrees(reduceMotion ? -90 : phase * 360))
+                .frame(width: scale.size(12), height: scale.size(12))
+        }
+        .frame(width: scale.size(19), height: scale.size(16))
+        .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + scale.size(5) }
     }
 }
 
@@ -690,51 +704,8 @@ private struct CabinetStatusMark: View {
     }
 }
 
-private enum TextTab { case local, cabinet }
-
-// Плеер обновляет библиотеку десять раз в секунду. Панель не наблюдает
-// за позицией плеера, поэтому пересобирает реплики только при изменении
-// своих входных данных. При смене версии текст и его метки меняются вместе.
-private struct TranscriptPanel: View {
-    let model: Library
-    let item: Item
-    let text: Transcript
-    let hasVersions: Bool
-    @Binding var tab: TextTab
-    @AppStorage("exportSpeakers") private var exportSpeakers = true
-    @AppStorage("exportTimes") private var exportTimes = false
-
-    var body: some View {
-        let paragraphs = text.readingParagraphs
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Расшифровка").audioFont(.section, weight: .semibold)
-                    .accessibilityAddTraits(.isHeader)
-                Text("· Реплик: \(paragraphs.count)").audioFont(.callout).foregroundStyle(secondary)
-                Spacer()
-                exportMenu(text, item: item)
-            }
-            if hasVersions {
-                ActionSegments("Версия", selection: $tab, options: [.local, .cabinet]) {
-                    $0 == .local ? "На Mac" : "Из кабинета"
-                }.frame(maxWidth: 238)
-            }
-        }.padding(.horizontal, 19).padding(.vertical, 12)
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(paragraphs, id: \.cues.startIndex) { paragraph in
-                    TranscriptParagraphRow(paragraph: paragraph, speakers: text.speakers,
-                                           hasAudio: item.audioFile != nil) { time in
-                        model.seek(item, time: time, autoplay: true)
-                    }
-                    Divider().padding(.horizontal, 19).opacity(0.75)
-                }
-            }
-        }
-        .id(tab)
-    }
-
-    private func exportMenu(_ text: Transcript, item: Item) -> some View {
+extension TranscriptPanel {
+    func exportMenu(_ text: Transcript, item: Item) -> some View {
         func snapshot() -> TranscriptExport {
             TranscriptExport(text, title: item.title, includeSpeakers: exportSpeakers, includeTimes: exportTimes)
         }
@@ -758,7 +729,7 @@ private struct TranscriptPanel: View {
     }
 }
 
-private struct TranscriptParagraphRow: View {
+struct TranscriptParagraphRow: View {
     let paragraph: Transcript.ReadingParagraph
     let speakers: [String: String]
     let hasAudio: Bool

@@ -196,6 +196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        model.flushTyping()
         guard let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String else { return }
         // Sparkle normally asks AppKit to terminate. Save here so this also
         // covers the “install on quit” action and a manual DMG replacement.
