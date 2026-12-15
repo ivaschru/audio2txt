@@ -649,16 +649,17 @@ struct LibraryView: View {
 }
 
 private struct CabinetStatusMark: View {
+    // Match the green to the selected row in each appearance. The solid
+    // symbol also distinguishes a ready transcript independently of color.
+    private static let readyTint = Color.adaptive(light: 0x186537, dark: 0x7be7ac)
     @Environment(\.audioTextScale) private var scale
     let hasTranscript: Bool
 
     var body: some View {
         let label = hasTranscript ? "Расшифровка в кабинете" : "Карточка в кабинете, расшифровки пока нет"
-        // The tint follows the window appearance. Help and VoiceOver also
-        // distinguish the two states when the user cannot rely on color.
-        Image(systemName: "cloud")
-            .font(.system(size: scale.size(13), weight: .medium))
-            .foregroundStyle(hasTranscript ? positive : secondary.opacity(0.78))
+        Image(systemName: hasTranscript ? "cloud.fill" : "cloud")
+            .font(.system(size: scale.size(hasTranscript ? 14 : 13), weight: hasTranscript ? .semibold : .medium))
+            .foregroundStyle(hasTranscript ? Self.readyTint : secondary.opacity(0.78))
             .help(label)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(label)
