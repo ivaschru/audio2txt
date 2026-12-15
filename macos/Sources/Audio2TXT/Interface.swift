@@ -98,6 +98,7 @@ struct MainWindowView: View {
     let openSettings: () -> Void
     let backToLibrary: () -> Void
     let checkForUpdates: () -> Void
+    @State private var restartAfterRecordingSetup = false
 
     var body: some View {
         ZStack {
@@ -117,9 +118,18 @@ struct MainWindowView: View {
         }
         // These window-level presentations may be triggered by either page
         // or by capture and network work while the menu bar is the only UI.
-        .sheet(isPresented: $model.showRecordingSetup) {
-            RecordingSetupView(model: model, restart: restart)
-                .environment(\.audioTextScale, model.textScale)
+        .sheet(isPresented: $model.showRecordingSetup, onDismiss: {
+            guard restartAfterRecordingSetup else { return }
+            restartAfterRecordingSetup = false
+            restart()
+        }) {
+            RecordingSetupView(model: model, restart: {
+                // AppKit can decline termination while a modal sheet is open.
+                // Ask it to terminate only after SwiftUI has dismissed the sheet.
+                restartAfterRecordingSetup = true
+                model.showRecordingSetup = false
+            })
+            .environment(\.audioTextScale, model.textScale)
         }
         .alert("Audio2TXT", isPresented: Binding(get: { model.failure != nil }, set: { if !$0 { model.failure = nil } })) {
             Button("Закрыть", role: .cancel) { model.failure = nil }

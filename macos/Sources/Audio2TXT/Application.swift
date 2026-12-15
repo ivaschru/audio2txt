@@ -6,6 +6,8 @@ import SwiftUI
 @main
 @MainActor
 struct Application {
+    static let recordingAccessRestartArgument = "--reopen-after-recording-access"
+
     static func main() {
         if CommandLine.arguments.dropFirst().first == "--transcribe-local" {
             MacTranscriber.runCommand(Array(CommandLine.arguments.dropFirst(2)))
@@ -125,6 +127,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if let build, let window = UpdateWindowState.take(afterInstalling: build, from: defaults) {
             mainNavigation.showsSettings = window.showsSettings
             showMain(takingFocus: window.wasActive)
+        } else if CommandLine.arguments.contains(Application.recordingAccessRestartArgument) {
+            // The permissions button restarts the same build. Restore the
+            // library even when a normal launch would stay in the menu bar.
+            showLibrary()
         } else if !defaults.bool(forKey: "openedLibrary") {
             // Existing users can launch into the menu bar as before.
             // Recording permissions are requested when they choose to record or configure it.
@@ -497,12 +503,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         // Wait for this app to exit before opening the same installed bundle.
         // Two instances must not load and write the same library during restart.
+        // Pass the window request only to this launch. A later ordinary launch
+        // should continue to use the normal menu bar behavior.
         let relaunch = Process()
         relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
         relaunch.arguments = ["-c", """
             while kill -0 "$1" 2>/dev/null; do /bin/sleep 0.1; done
-            exec /usr/bin/open "$2"
-            """, "audio2txt-relaunch", String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundlePath]
+            exec /usr/bin/open -a "$2" --args "$3"
+            """, "audio2txt-relaunch", String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundlePath,
+            Application.recordingAccessRestartArgument]
         do {
             try relaunch.run()
             NSApp.terminate(nil)
