@@ -290,7 +290,7 @@ struct LibraryView: View {
     private func accountMenu(_ account: CloudAccount) -> some View {
         ActionMenu(.secondary, title: account.email) {
             Button("Перейти в кабинет") { model.openCabinet() }
-            Button("Выйти из Audio2TXT") { Task { await model.signOut() } }
+            Button("Выйти из аккаунта") { Task { await model.signOut() } }
                 .disabled(model.syncBusy || model.authBusy)
         } label: {
             Label {
