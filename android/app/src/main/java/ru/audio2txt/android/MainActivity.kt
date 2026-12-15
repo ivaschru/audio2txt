@@ -337,7 +337,6 @@ class MainActivity : Activity() {
             "cancelWork" -> app.cancelWork(request.getString("ticket"))
             "setting" -> app.setting(request.getString("name"),request)
             "dismiss" -> app.clearMessage()
-            "clearPrice" -> app.clearQuote(id,request.getString("token"))
             "clearDictation" -> app.clearDictation()
             "login" -> browser(app.beginLogin())
             "logout" -> app.logout()
@@ -347,7 +346,6 @@ class MainActivity : Activity() {
             "downloadAudio" -> app.downloadAudio(id)
             "exportAudio" -> exportAudio(id, request.optBoolean("save"))
             "cloud" -> app.cloud(id,speakers)
-            "pay" -> app.cloud(id,speakers,request.getString("token"))
             "copy" -> clip(app.exporter(id,prefer).plain)
             "copyDictation" -> { clip(app.snapshot().getString("dictation")); app.clearDictation() }
             "shareDictation" -> {

@@ -49,7 +49,7 @@ internal sealed class Cloud : IRecordCloud, IDictionaryCloud, IPreferenceCloud
         catch (JsonException) { return null; }
     }
 
-    public async Task<CloudAccount> LoginAsync(CancellationToken cancellation)
+    public async Task<CloudAccount> LoginAsync(CancellationToken cancellation, Func<bool> canSwitch)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         timeout.CancelAfter(TimeSpan.FromMinutes(15));
@@ -92,6 +92,7 @@ internal sealed class Cloud : IRecordCloud, IDictionaryCloud, IPreferenceCloud
                 new { client_id = Client, grant_type = "authorization_code", redirect_uri = callback, code, code_verifier = verifier }, timeout.Token);
             var account = new CloudAccount(result.AccessToken, result.AccountId, result.Email, DateTimeOffset.UtcNow.AddSeconds(result.ExpiresIn));
             timeout.Token.ThrowIfCancellationRequested();
+            if (!canSwitch()) throw new InvalidOperationException("Дождитесь окончания обработки и повторите вход.");
             var encoded = JsonSerializer.SerializeToUtf8Bytes(account, Library.Json);
             var temporary = sessionPath + ".tmp";
             File.WriteAllBytes(temporary, ProtectedData.Protect(encoded, null, DataProtectionScope.CurrentUser));
@@ -136,9 +137,13 @@ internal sealed class Cloud : IRecordCloud, IDictionaryCloud, IPreferenceCloud
         return query;
     }
 
+    // При замене аккаунта локальный файл уже содержит новый сеанс.
+    public Task RevokeAsync(CloudAccount account) =>
+        SendAsync<Receipt>(Native + "/revoke", HttpMethod.Post, account);
+
     public async Task LogoutAsync(CloudAccount account)
     {
-        await SendAsync<Receipt>(Native + "/revoke", HttpMethod.Post, account);
+        await RevokeAsync(account);
         File.Delete(sessionPath);
     }
 

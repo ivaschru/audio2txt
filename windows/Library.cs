@@ -46,6 +46,8 @@ internal sealed class CabinetCopy
     public bool CloudAudio { get; set; }
     public bool CloudDeleted { get; set; }
     public string? JobId { get; set; }
+    // У старых заданий намерения нет. Обычный опрос не должен их оплачивать.
+    public TranscriptionDictionary? PendingStart { get; set; }
 }
 
 internal sealed partial class Recording
@@ -103,8 +105,7 @@ internal sealed partial class Recording
         set
         {
             Link.JobId = value;
-            // Задание может завершиться и через обычную синхронизацию.
-            // Цена предыдущего задания не должна остаться в карточке.
+            Link.PendingStart = null;
             ClearCloudStatus();
         }
     }

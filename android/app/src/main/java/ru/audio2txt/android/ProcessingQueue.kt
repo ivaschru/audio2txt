@@ -19,7 +19,6 @@ internal class Ticket(var work: Work, val inference: Boolean, val quiet: Boolean
  * прогресс или отмена не могут затронуть повторный запуск той же записи. */
 internal class ProcessingQueue {
     private val active = mutableMapOf<String,Ticket>()
-    private val offers = mutableMapOf<String,Offer>()
     val busy get() = active.isNotEmpty()
     val exclusive get() = active.values.firstOrNull { it.cloudAccount == null }
     val libraryBusy get() = exclusive?.let { it.work.row == null } == true
@@ -40,20 +39,4 @@ internal class ProcessingQueue {
 
     fun cloudProgress(account: String?) = active.values.filter { account != null && it.cloudAccount == account }
         .associate { checkNotNull(it.work.row) to it.work.json(it.id) }
-
-    // Две цены могут прийти в любом порядке. В WebView уходит только
-    // одноразовый идентификатор предложения, сумма и ID открытой записи.
-    // Действующую цену и серверное задание проверяет Sync.transcribe.
-    class Offer(val price: Price) {
-        val token = UUID.randomUUID().toString()
-        fun json() = obj("row" to price.row,"kopecks" to price.kopecks,"token" to token)
-    }
-    fun offer(price: Price) { offers[price.row] = Offer(price) }
-    fun price(row: Recording, account: String?) = offers[row.id]?.takeIf {
-        it.price.account == account && it.price.job == row.jobs[account]
-    }
-    fun dismiss(row: String, token: String) {
-        if (offers[row]?.token == token) offers.remove(row)
-    }
-    fun clearPrices() = offers.clear()
 }

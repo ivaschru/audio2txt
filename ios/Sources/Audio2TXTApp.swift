@@ -287,6 +287,11 @@ struct Home: View {
                 Task { await library.openShareInbox() }
             }
         }
+        .onChange(of: library.account?.accountId) { _, _ in
+            // После переключения не оставляем открытой карточку другого профиля.
+            path = []
+            search = ""
+        }
         .onChange(of: retentionDays) { _, _ in library.maintenance(retentionDays: retentionDays) }
     }
 
@@ -599,8 +604,6 @@ private struct RecordingDetail: View {
                 }
                 if let busy = library.running[item.id] {
                     HStack(spacing: 10) { ProgressView(); Text(busy).font(.subheadline) }.frame(minHeight: 44)
-                } else if case .priced(let quote) = library.cloudStatus[item.id] {
-                    priceConfirmation(quote)
                 } else {
                     if case .message(let text) = library.cloudStatus[item.id] {
                         Text(text).font(.subheadline)
@@ -789,27 +792,6 @@ private struct RecordingDetail: View {
         }
     }
 
-    // Каждое подтверждение находится внутри своей карточки. Если цена
-    // другой записи придёт во время нажатия, действие и сумма не изменятся.
-    private func priceConfirmation(_ quote: Library.Quote) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Запустить облачную расшифровку?").font(.headline)
-            Text("Стоимость \(Double(quote.price) / 100, format: .currency(code: "RUB")).")
-            HStack(spacing: 9) {
-                Button("Отмена") { library.dismissQuote(quote) }
-                    .frame(minHeight: 44).buttonStyle(.bordered)
-                Button("Расшифровать") {
-                    Task { await library.cloudTranscribe(item, for: quote.accountID, confirmed: quote) }
-                }
-                .frame(minHeight: 44).buttonStyle(.borderedProminent)
-                .tint(Color(uiColor: Palette.action)).foregroundStyle(.white)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(15)
-        .background(Palette.card, in: RoundedRectangle(cornerRadius: 18))
-    }
-
     private var recognition: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(item.hasText ? "Расшифровать заново" : "Расшифровать").font(.headline)
@@ -845,25 +827,20 @@ private struct RecordingDetail: View {
             .disabled(library.modelActivity != nil)
     }
 
-    private var hasCloudJob: Bool {
-        guard let id = library.account?.accountId else { return false }
-        // Карточка могла открыться до окончания отправки. Проверяем
-        // актуальную ссылку на задание, в том числе после отмены цены.
-        return library.item(item.id)?.jobs[id] != nil
-    }
-
     private var cloudButton: some View {
-        Button {
+        let owner = library.account?.accountId
+        let job = owner.flatMap { library.item(item.id)?.jobs[$0] }
+        let resume = owner.flatMap { library.readyJob(item.id, owner: $0) }
+        let checking = job != nil && resume == nil
+        return Button {
             guard let account = library.account else {
                 library.signIn()
                 return
             }
-            // Повторное нажатие проверяет существующее задание. Оплата
-            // остаётся отдельным действием после получения точной цены.
-            let upload = hasCloudJob ? nil : speakers
-            Task { await library.cloudTranscribe(item, for: account.accountId, uploadWithSpeakers: upload) }
+            let upload = job == nil ? speakers : nil
+            Task { await library.cloudTranscribe(item, for: account.accountId, speakers: upload, resume: resume) }
         } label: {
-            Label(hasCloudJob ? "Проверить статус" : "В облаке", systemImage: "icloud")
+            Label(checking ? "Проверить статус" : "В облаке", systemImage: "icloud")
                 .frame(maxWidth: .infinity, minHeight: 44)
         }.buttonStyle(.bordered)
     }
@@ -999,11 +976,15 @@ private struct Settings: View {
                         ))
                         Text("При открытии и каждые две минуты, пока приложение активно, синхронизируются тексты, названия, правки, словарь и общие настройки. Корзина общая и при ручной синхронизации. Аудио остаётся на iPhone.")
                             .font(.footnote).foregroundStyle(Palette.secondary)
+                        Button("Сменить аккаунт") { library.signIn(switchAccount: true) }
                         Button("Выйти") { Task { await library.signOut() } }
                         Button("Удалить аккаунт", role: .destructive) {
                             target = Target(id: account.accountId, email: account.email)
                         }
-                    } else { Button("Войти в Audio2TXT") { library.signIn() } }
+                    } else {
+                        Button("Войти в Audio2TXT") { library.signIn() }
+                        Button("Войти с другой почтой") { library.signIn(switchAccount: true) }
+                    }
                     if let deletionResult { Text(deletionResult) }
                 }
                 Section("Приложение") {
@@ -1014,7 +995,7 @@ private struct Settings: View {
                                 Text("По умолчанию аудио хранится семь дней после расшифровки. Срок можно изменить в настройках. Запись из «Недавно удалённых» можно восстановить в течение семи дней.")
                             }
                             Section("В облаке") {
-                                Text("Когда вы выбираете «В облаке», Audio2TXT загружает на audio2txt.ru аудиодорожку, название, дату записи и параметры обработки. Затем приложение показывает стоимость. После подтверждения цены отправляется ваш словарь и начинается расшифровка. Отмена запуска не отзывает уже отправленное аудио.")
+                                Text("Когда вы выбираете «В облаке», Audio2TXT загружает на audio2txt.ru аудиодорожку, название, дату записи и параметры обработки. Приложение передаёт словарь и запускает расшифровку с оплатой из баланса аккаунта.")
                                 Text("Синхронизация передаёт названия, тексты с правками, метки говорящих, таймкоды, словарь и общие настройки. Удаление и восстановление записей из кабинета передаются на другие устройства при следующей синхронизации.")
                             }
                             Section {

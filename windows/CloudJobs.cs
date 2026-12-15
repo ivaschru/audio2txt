@@ -14,7 +14,7 @@ internal sealed record CloudJob(string JobId, string State, string? Message, lon
 }
 
 // Строка списка и открытая карточка читают один статус записи. Проценты
-// загрузки и цена живут только до смены задания или аккаунта. После
+// загрузки и сообщения живут только до смены задания или аккаунта. После
 // перезапуска по сохранённому JobId снова запрашиваем состояние у сервера.
 internal sealed partial class Recording : INotifyPropertyChanged
 {
@@ -31,13 +31,12 @@ internal sealed partial class Recording : INotifyPropertyChanged
         }
     }
 
-    internal CloudJob? Quote { get; set; }
-    internal string? QuoteTitle => Quote?.PriceKopecks is long price
-        ? $"Расшифровать за {price / 100m:0.##} ₽" : null;
+    internal bool ReadyToStart { get; set; }
+    internal TranscriptionDictionary? PendingStart { get => Current?.PendingStart; set => Link.PendingStart = value; }
 
     internal void ClearCloudStatus()
     {
-        Quote = null;
+        ReadyToStart = false;
         cloudStatus = null;
         // К моменту завершения задания кабинет мог обновить название,
         // длительность и значок облака и у невыбранной строки.
@@ -47,7 +46,7 @@ internal sealed partial class Recording : INotifyPropertyChanged
 
 // Все продолжения работают в диспетчере окна. Синхронизация, обработка на
 // ПК и облако делят блокировку конкретной записи. Сетевой запрос по одной
-// записи не мешает загружать другие и подтверждать их стоимость.
+// записи не мешает загружать другие и запускать их обработку.
 internal sealed class CloudJobs(Library library, HashSet<Guid> busy, Action<Recording> refresh)
 {
     private async Task RunAsync(Recording item, Func<Task> operation)
@@ -69,40 +68,31 @@ internal sealed class CloudJobs(Library library, HashSet<Guid> busy, Action<Reco
     internal Task UploadAsync(Recording item, Func<Task<string>> upload)
     {
         if (item.JobId != null) return Task.CompletedTask;
+        var snapshot = new TranscriptionDictionary(library.Preferences);
         return RunAsync(item, async () =>
         {
             item.CloudStatus = "Загрузка записи…";
             item.JobId = await upload();
+            item.PendingStart = snapshot;
             library.Save();
             item.CloudStatus = "Проверяем состояние обработки…";
         });
     }
 
-    internal Task ConfirmAsync(Recording item, Func<string, Task> start)
-    {
-        if (item.JobId is not { } id || item.Quote?.JobId != id) return Task.CompletedTask;
-        return RunAsync(item, async () =>
-        {
-            // До следующего ответа о цене повторно отправлять /start нельзя.
-            // При потере ответа следующий опрос проверит то же задание.
-            item.Quote = null;
-            item.CloudStatus = "Запускаем расшифровку…";
-            await start(id);
-            item.CloudStatus = "Запись в очереди.";
-        });
-    }
-
     internal Task PollAsync(Recording item, Func<string, Task<CloudJob>> poll,
-        Func<string, Task<CloudDocument>> download)
+        Func<string, Task<CloudDocument>> download, Func<string, TranscriptionDictionary, Task> start,
+        bool resume = false)
     {
         if (item.JobId is not { } id) return Task.CompletedTask;
+        var owner = item.AccountId;
         return RunAsync(item, async () =>
         {
+            // Только явный запуск может возобновить старое или отклонённое
+            // задание. При обновлении статуса одного JobId недостаточно.
+            var snapshot = resume && item.ReadyToStart ? new TranscriptionDictionary(library.Preferences) : null;
             var job = await poll(id);
-            // Состояние priced без суммы ещё не даёт пользователю цены
-            // для подтверждения. Сбрасываем старое предложение, но сохраняем
-            // JobId для следующего опроса. Нулевая цена допустима.
-            item.Quote = job is { State: "priced", PriceKopecks: not null } ? job : null;
+            if (item.AccountId != owner || item.JobId != id || job.JobId != id) return;
+            item.ReadyToStart = false;
             switch (job.State)
             {
                 case "done":
@@ -115,9 +105,25 @@ internal sealed class CloudJobs(Library library, HashSet<Guid> busy, Action<Reco
                     item.CloudStatus = job.Message ?? "Облачная расшифровка не завершена.";
                     break;
                 case "priced":
-                    item.CloudStatus = item.Quote == null
-                        ? "Стоимость пока недоступна. Проверим ещё раз."
-                        : "Ожидает подтверждения стоимости";
+                    if (job.PriceKopecks == null)
+                    {
+                        item.CloudStatus = "Задание ещё не готово. Проверим ещё раз.";
+                        break;
+                    }
+                    var dictionary = snapshot ?? item.PendingStart;
+                    if (dictionary == null || item.Removed)
+                    {
+                        item.ReadyToStart = true;
+                        item.CloudStatus = "Можно запустить в облаке";
+                        break;
+                    }
+                    // Снимаем намерение на диске до отправки. Даже при обрыве
+                    // связи следующий опрос только прочитает состояние задания.
+                    item.PendingStart = null;
+                    library.Save();
+                    item.CloudStatus = "Запускаем расшифровку…";
+                    await start(id, dictionary);
+                    item.CloudStatus = "Запись в очереди.";
                     break;
                 default:
                     item.CloudStatus = job.Message;

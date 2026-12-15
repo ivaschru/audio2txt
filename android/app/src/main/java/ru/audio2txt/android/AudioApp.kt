@@ -59,7 +59,10 @@ class AudioApp : Application() {
     private var attaching = false
     private var inlineJob = false
     private var auto: Job? = null
-    private var account: Account? = null
+    @Volatile private var account: Account? = null
+    // Готовность возобновить задание показываем только после GET этого
+    // аккаунта. При смене профиля его статус нельзя перенести в другой.
+    private val readyJobs = mutableMapOf<String,String>()
     internal val processing = ProcessingQueue()
     private var dictation: String? = null
     private var pendingDictation: String? = null
@@ -81,7 +84,6 @@ class AudioApp : Application() {
     fun message(text: String) { alert = text; update() }
     fun clearMessage() { alert = null; update() }
     fun clearDictation() { dictation = null; update() }
-    fun clearQuote(row: String, token: String) { processing.dismiss(row,token); update() }
     fun setTake(state: Take?) {
         val previous = capture
         capture = state
@@ -461,10 +463,11 @@ class AudioApp : Application() {
                     api.exchange(checkNotNull(pending).getString("verifier"),code).also { vault.save("account",it.json()) }
                 }
                 if (user != null) {
+                    val previous = account
                     if (account?.id != user.id) {
                         stopPlayer()
                         selected = null
-                        processing.clearPrices()
+                        readyJobs.clear()
                         dictation = null
                         pendingDictation = null
                     }
@@ -472,6 +475,11 @@ class AudioApp : Application() {
                     account = user
                     foreground()
                     update()
+                    // Новая сессия уже сохранена. Отзываем только прежнюю,
+                    // без очистки хранилища, как при полном выходе.
+                    if (previous != null && previous.bearer != user.bearer) withContext(Dispatchers.IO) {
+                        try { api.revoke(previous) } catch (_: IOException) { }
+                    }
                 }
             } catch (e: Exception) { if (e !is CancellationException) message(e.localizedMessage ?: "Не удалось войти в Audio2TXT.") }
         }
@@ -486,7 +494,7 @@ class AudioApp : Application() {
                 account = null
                 dictation = null
                 pendingDictation = null
-                processing.clearPrices()
+                readyJobs.clear()
                 selected = null
                 background()
                 update()
@@ -534,19 +542,17 @@ class AudioApp : Application() {
         if (row.file != null || row.cloud(user.id)?.audio != true) return
         work(Work("Загрузка аудио",id)) { withContext(Dispatchers.IO) { sync.download(user,row) } }
     }
-    fun cloud(id: String, speakers: Boolean, token: String? = null) {
+    fun cloud(id: String, speakers: Boolean) {
         val user = user()
         val row = active(id)
-        val offer = processing.price(row,user.id)
-        val permission = if (token != null) offer?.takeIf { it.token == token }?.price
-            ?: throw IOException("Сначала проверьте стоимость.") else null
+        val terms = dictionaries.current(user.id)
+        val resume = readyJobs[id]?.takeIf { it == row.jobs[user.id] }
         work(Work("Проверка задания",id),cloudAccount=user.id) { report ->
-            // Очищаем только принятое в работу предложение. Если служба
-            // не запустилась, пользователь всё ещё может подтвердить цену.
-            if (offer != null) processing.dismiss(id,offer.token)
-            val terms = dictionaries.current(user.id)
-            val price = withContext(Dispatchers.IO) { sync.transcribe(user,row,speakers,permission,terms,report) }
-            if (price != null && account?.id == user.id) processing.offer(price)
+            readyJobs.remove(id)
+            val ready = withContext(Dispatchers.IO) {
+                sync.transcribe(user,row,speakers,terms,resume,{ account === user },report)
+            }
+            if (ready != null && account === user) readyJobs[id] = ready
         }
     }
 
@@ -605,17 +611,16 @@ class AudioApp : Application() {
         val ticket = processing.exclusive
         val current = rows.firstOrNull { it.id==selected && it.deleted==null }
         val cloudJobs = processing.cloudProgress(me?.id)
-        val price = current?.takeIf { it.id !in cloudJobs && ticket == null && !inlineJob }
-            ?.let { processing.price(it,me?.id) }
         val metrics = meters()
         val dictionary = dictionary()
         val options = profile()
         return obj("ready" to ready,"rows" to JSONArray(rows.map { row ->
-            row.view(me?.id,false).apply {
-                if (processing.price(row,me?.id) != null) put("awaitingPrice",true)
-            }
+            row.view(me?.id,false)
         }),
-            "selected" to current?.view(me?.id,true),
+            "selected" to current?.view(me?.id,true)?.apply {
+                if (me != null && current.jobs[me.id]?.let { it == readyJobs[current.id] } == true)
+                    put("readyToStart",true)
+            },
             "take" to metrics.opt("take"),
             "work" to if (inlineJob) Work("Импорт файлов").json() else ticket?.work?.json(ticket.id),
             "cloudJobs" to JSONObject(cloudJobs),
@@ -623,7 +628,6 @@ class AudioApp : Application() {
             "alert" to alert, "dictation" to dictation,
             "builtinsEnabled" to dictionary.builtinsEnabled,
             "dictationHints" to dictionary.hints, "dictationSpelling" to dictionary.spelling,
-            "quote" to price?.json(),
             "account" to me?.email,"auto" to autoEnabled(),"retention" to retention,
             "giga" to models.ready(false),"models" to models.ready(true),
             "theme" to options.theme,"dark" to isDark,"textSize" to options.textSize,"diarize" to options.diarize,

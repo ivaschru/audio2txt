@@ -225,13 +225,10 @@ public partial class MainWindow : Window
             }
             LocalButton.IsEnabled = audio && !working;
             ProcessingCard.Visibility = audio || item.JobId != null ? Visibility.Visible : Visibility.Collapsed;
-            CloudButton.Content = item.JobId == null ? "В облаке" : "Обновить статус";
+            CloudButton.Content = item.JobId == null || item.ReadyToStart ? "В облаке" : "Обновить статус";
             CloudButton.IsEnabled = (audio || item.JobId != null) && !working;
             RecognizePanel.Header = item.HasTranscript ? "Расшифровать заново" : "Расшифровать";
             if (!preserveExpansion) RecognizePanel.IsExpanded = !item.HasTranscript || item.JobId is not null;
-            QuoteButton.Visibility = item.Quote is null ? Visibility.Collapsed : Visibility.Visible;
-            QuoteButton.IsEnabled = !working;
-            QuoteButton.Content = item.QuoteTitle;
             TextControls.Visibility = item.HasTranscript ? Visibility.Visible : Visibility.Collapsed;
             TextMode.Visibility = item.Local is not null && item.Cabinet is not null && !Equivalent(item.Local, item.Cabinet)
                 ? Visibility.Visible : Visibility.Collapsed;
@@ -575,6 +572,7 @@ public partial class MainWindow : Window
     {
         if (account is not { } current) { _ = SignIn(); return; }
         Menu(AccountButton, ("Перейти в кабинет", () => Cloud.Open(cloud.Cabinet)),
+            ("Сменить аккаунт", () => _ = SignIn()),
             ("Выйти", () => _ = SignOut(current)));
     }
 
@@ -584,7 +582,20 @@ public partial class MainWindow : Window
         var attempt = new CancellationTokenSource();
         login = attempt;
         Status("Завершите вход в браузере.");
-        try { account = await cloud.LoginAsync(attempt.Token); AccountChanged(); Status("Вход выполнен."); }
+        try
+        {
+            var previous = account;
+            // Проверяем занятость при возврате из браузера. Записи прежнего
+            // кабинета могут обновляться, пока пользователь выбирает почту.
+            account = await cloud.LoginAsync(attempt.Token, () => !updatingCloud && busy.Count == 0);
+            AccountChanged();
+            Status("Вход выполнен.");
+            if (previous != null && previous.AccessToken != account.AccessToken)
+            {
+                try { await cloud.RevokeAsync(previous); }
+                catch (Exception) { Status("Вход выполнен. Не удалось закрыть прежний сеанс на сервере."); }
+            }
+        }
         catch (OperationCanceledException) { if (login == attempt) Status("Вход не завершён."); }
         catch (Exception error) { Status(error.Message); }
         finally { if (login == attempt) login = null; attempt.Dispose(); Refresh(true); }
@@ -593,6 +604,7 @@ public partial class MainWindow : Window
     private async Task SignOut(CloudAccount current)
     {
         if (updatingCloud || busy.Count > 0) { Status("Дождитесь завершения облачной операции."); return; }
+        login?.Cancel();
         try { await cloud.LogoutAsync(current); account = null; AccountChanged(); Status("Вышли из аккаунта."); }
         catch (Exception error) { Status(error.Message); }
         Refresh(true);
@@ -602,7 +614,7 @@ public partial class MainWindow : Window
     {
         if (account is not { } current) { await SignIn(); return; }
         if (Item is not { } item || !CanUse(item)) return;
-        if (item.JobId != null) { await PollJob(item, current); return; }
+        if (item.JobId != null) { await PollJob(item, current, item.ReadyToStart); return; }
         if (library.Audio(item) is not { } audio) return;
         var speakers = SpeakersBox.IsChecked == true;
         await jobs.UploadAsync(item, () => CloudAudio.UploadAsync(audio, wave =>
@@ -614,12 +626,6 @@ public partial class MainWindow : Window
             item.CloudStatus = "Загрузка записи…";
             return cloud.UploadAsync(path, item, speakers, current, x => item.CloudStatus = $"Загрузка записи {x:P0}");
         }));
-    }
-
-    private async void ConfirmQuoteClick(object sender, RoutedEventArgs e)
-    {
-        if (account is not { } current || Item is not { } item || !CanUse(item)) return;
-        await jobs.ConfirmAsync(item, id => cloud.StartAsync(id, current, new TranscriptionDictionary(library.Preferences)));
     }
 
     private async void UploadTextClick(object sender, RoutedEventArgs e)
@@ -730,8 +736,9 @@ public partial class MainWindow : Window
         await CheckAutoSync();
     }
 
-    private Task PollJob(Recording item, CloudAccount current) =>
-        jobs.PollAsync(item, id => cloud.JobAsync(id, current), id => cloud.DocumentAsync(id, current));
+    private Task PollJob(Recording item, CloudAccount current, bool resume = false) =>
+        jobs.PollAsync(item, id => cloud.JobAsync(id, current), id => cloud.DocumentAsync(id, current),
+            (id, dictionary) => cloud.StartAsync(id, current, dictionary), resume);
 
     private void DetailMenu(object sender, RoutedEventArgs e) { if (Item is { } item) Menu((Button)sender, Actions(item)); }
     private void RecordingMenu(object sender, MouseButtonEventArgs e)

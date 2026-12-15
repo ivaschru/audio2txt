@@ -119,8 +119,8 @@ struct Item: Codable, Identifiable {
         cabinetTexts[owner] = result.document
         detachedCabinetVersions?.removeValue(forKey: owner)
         removedCabinetOwners?.remove(owner)
-        // Sync can return an earlier transcript while a new job awaits its
-        // price confirmation. Only the matching result retires that job.
+        // Sync can return an earlier transcript while a new job is pending.
+        // Only the matching result retires that job.
         if let job = cloudJobs[owner], job == entry.id || job == entry.transcriptionJobId || result.preview != nil {
             transcriptionSavedAt = Date()
             clearCloudJob(for: owner)
@@ -1108,16 +1108,20 @@ final class Library: ObservableObject {
     }
 
     func signIn() {
-        guard account == nil, !authBusy else { return }
+        guard !authBusy else { return }
         report { try cloud.beginSignIn() }
     }
 
     func handleSignInCallback(_ url: URL) async -> Bool {
-        guard account == nil, !authBusy else { return false }
+        // Проверку попытки и state выполняет finishSignIn. Существующий
+        // сеанс нужен до успешного обмена кода, в том числе при отмене.
+        guard !authBusy else { return false }
         authBusy = true
         defer { authBusy = false }
         do {
             guard let signedIn = try await cloud.finishSignIn(url) else { return false }
+            let previous = account
+            resetCloudSession()
             account = signedIn
             refreshBalance()
             cloud.selectDictionary(dictionary, account: account, legacy: .empty)
@@ -1126,11 +1130,28 @@ final class Library: ObservableObject {
             watchCloudJobs()
             if activeItem == nil { selected = visibleItems.first?.id }
             notice = "Вход выполнен."
+            if let previous, previous.accessToken != signedIn.accessToken {
+                try? await cloud.revoke(previous)
+            }
             return true
         } catch {
             failure = error.localizedDescription
             return false
         }
+    }
+
+    // Задания и словарь остаются в профиле владельца. Не показываем
+    // старый статус и баланс, пока подгружается другой кабинет.
+    private func resetCloudSession() {
+        resetPlayer()
+        cloudWatchTask?.cancel()
+        cloudWatchTask = nil
+        cloudPollTask?.cancel()
+        cloudRequests = CloudTranscriptions()
+        cloudErrors.removeAll()
+        balanceRefresh?.cancel()
+        balanceTime = nil
+        supportsRecordingCards = nil
     }
 
     func signOut() async {
@@ -1139,15 +1160,8 @@ final class Library: ObservableObject {
         defer { authBusy = false }
         do {
             try cloud.forget()
-            cloudWatchTask?.cancel()
-            cloudWatchTask = nil
-            cloudPollTask?.cancel()
-            cloudRequests = CloudTranscriptions()
-            cloudErrors.removeAll()
+            resetCloudSession()
             account = nil
-            balanceRefresh?.cancel()
-            balanceTime = nil
-            supportsRecordingCards = nil
             selectPreferences(nil)
             dictionary.select(nil)
             restartAutomaticSync()
