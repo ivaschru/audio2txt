@@ -500,6 +500,65 @@ private struct TranscriptReadingView: View {
     }
 }
 
+// В режиме со скрытой системной панелью UIKit блокирует интерактивный
+// возврат. Оставляем его штатный переход и оба распознавателя, меняя
+// только условие начала жеста на время показа конкретной записи.
+private struct RecordingBackSwipe: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> Controller { Controller() }
+    func updateUIViewController(_ controller: Controller, context: Context) {}
+
+    final class Controller: UIViewController, UIGestureRecognizerDelegate {
+        private var saved: [(gesture: UIGestureRecognizer, delegate: UIGestureRecognizerDelegate?, enabled: Bool)] = []
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            // При отменённом свайпе этот метод вызывается повторно.
+            // Не заменяем сохранённые делегаты ссылкой на самих себя.
+            guard saved.isEmpty, let nav = navigationController else { return }
+            var gestures = [nav.interactivePopGestureRecognizer]
+            if #available(iOS 26, *) { gestures.append(nav.interactiveContentPopGestureRecognizer) }
+            for case let gesture? in gestures {
+                saved.append((gesture, gesture.delegate, gesture.isEnabled))
+                gesture.delegate = self
+                gesture.isEnabled = true
+            }
+        }
+
+        func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
+            guard let nav = navigationController, nav.viewControllers.count > 1,
+                  nav.transitionCoordinator == nil else { return false }
+            // Жест от края имеет собственное направление. Для жеста по всей
+            // карточке не перехватываем вертикальную прокрутку текста.
+            guard gesture !== nav.interactivePopGestureRecognizer,
+                  let pan = gesture as? UIPanGestureRecognizer else { return true }
+            let speed = pan.velocity(in: nav.view)
+            let rtl = nav.view.effectiveUserInterfaceLayoutDirection == .rightToLeft
+            return (rtl ? -speed.x : speed.x) > abs(speed.y)
+        }
+
+        func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            // Перемотка вправо должна оставаться у ползунка плеера.
+            var target = touch.view
+            while let current = target {
+                if current is UISlider { return false }
+                target = current.superview
+            }
+            return true
+        }
+
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
+            // Во время жеста пользователь ещё может вернуться в карточку.
+            // Восстанавливаем настройки списка только после завершения перехода.
+            for entry in saved where entry.gesture.delegate === self {
+                entry.gesture.delegate = entry.delegate
+                entry.gesture.isEnabled = entry.enabled
+            }
+            saved.removeAll()
+        }
+    }
+}
+
 private struct RecordingDetail: View {
     @Bindable var library: Library
     let item: Recording
@@ -561,35 +620,12 @@ private struct RecordingDetail: View {
             .frame(maxWidth: .infinity)
         }
         .background(Palette.paper)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Menu {
-                    Button("Переименовать", systemImage: "pencil", action: rename)
-                    if let copy = library.cabinetCopy(item) {
-                        Button("Открыть в кабинете", systemImage: "arrow.up.right.square") { openURL(library.editorURL(copy.id)) }
-                        if copy.audio && item.audioFile == nil {
-                            Button("Скачать аудио", systemImage: "arrow.down.circle") { Task { await library.downloadAudio(item) } }
-                        }
-                        if !library.automaticSyncEnabled {
-                            Button("Удалить из кабинета…", systemImage: "icloud.slash", role: .destructive) { removal = "cabinet" }
-                            Button("Удалить с iPhone и из кабинета…", systemImage: "trash", role: .destructive) { removal = "both" }
-                        }
-                    }
-                    if let id = library.account?.accountId, item.localText != nil, library.cabinetCopy(item) == nil {
-                        Button("Отправить текст в кабинет", systemImage: "icloud.and.arrow.up") {
-                            Task { await library.sendText(item, for: id) }
-                        }
-                    }
-                    Button(library.usesSharedTrash(item) ? "В общую корзину" : "Удалить с iPhone", systemImage: "trash", role: .destructive) {
-                        // Pop only after the index has committed the move to Trash.
-                        if library.removeFromPhone(item) { dismiss() }
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle").frame(minWidth: 44, minHeight: 44).accessibilityLabel("Действия с записью")
-                }
-            }
-        }
+        // Панель UINavigationBar анимируется отдельно при возврате к списку.
+        // Обе кнопки принадлежат карточке и едут вместе с ней, даже если
+        // пользователь остановил свайп на полпути и вернул запись на экран.
+        .toolbar(.hidden, for: .navigationBar)
+        .safeAreaInset(edge: .top, spacing: 0) { recordingHeader }
+        .background { RecordingBackSwipe().allowsHitTesting(false) }
         .alert("Удалить запись?", isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } })) {
             Button("Удалить", role: .destructive) {
                 let both = removal == "both"; removal = nil
@@ -628,6 +664,61 @@ private struct RecordingDetail: View {
             }
         }
         #endif
+    }
+
+    private var recordingHeader: some View {
+        HStack(spacing: 0) {
+            Button { dismiss() } label: {
+                headerIcon("chevron.backward")
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Назад")
+            .accessibilityIdentifier("recording.back")
+            Spacer()
+            Menu {
+                Button("Переименовать", systemImage: "pencil", action: rename)
+                if let copy = library.cabinetCopy(item) {
+                    Button("Открыть в кабинете", systemImage: "arrow.up.right.square") { openURL(library.editorURL(copy.id)) }
+                    if copy.audio && item.audioFile == nil {
+                        Button("Скачать аудио", systemImage: "arrow.down.circle") { Task { await library.downloadAudio(item) } }
+                    }
+                    if !library.automaticSyncEnabled {
+                        Button("Удалить из кабинета…", systemImage: "icloud.slash", role: .destructive) { removal = "cabinet" }
+                        Button("Удалить с iPhone и из кабинета…", systemImage: "trash", role: .destructive) { removal = "both" }
+                    }
+                }
+                if let id = library.account?.accountId, item.localText != nil, library.cabinetCopy(item) == nil {
+                    Button("Отправить текст в кабинет", systemImage: "icloud.and.arrow.up") {
+                        Task { await library.sendText(item, for: id) }
+                    }
+                }
+                Button(library.usesSharedTrash(item) ? "В общую корзину" : "Удалить с iPhone", systemImage: "trash", role: .destructive) {
+                    // Pop only after the index has committed the move to Trash.
+                    if library.removeFromPhone(item) { dismiss() }
+                }
+            } label: {
+                headerIcon("ellipsis.circle")
+            }
+            .accessibilityLabel("Действия с записью")
+            .accessibilityIdentifier("recording.actions")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(Palette.paper)
+    }
+
+    @ViewBuilder
+    private func headerIcon(_ name: String) -> some View {
+        let icon = Image(systemName: name)
+            .font(.system(size: 20, weight: .semibold))
+            .foregroundStyle(Color.primary)
+            .frame(width: 44, height: 44)
+            .contentShape(Circle())
+        if #available(iOS 26, *) {
+            icon.glassEffect(.regular.interactive(), in: Circle())
+        } else {
+            icon.background(Palette.card, in: Circle())
+        }
     }
 
     private var audio: some View {
