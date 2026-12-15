@@ -8,7 +8,7 @@ for name in MACOS_SIGNING_CERTIFICATE MACOS_SIGNING_PASSWORD MACOS_NOTARY_KEY \
 done
 
 # Reject a duplicate/downgrade before provisioning a signing identity. All
-# six signed feeds remain independent and will be compared again at publish.
+# four architecture-specific feeds remain independent and will be compared again at publish.
 release="$PWD/dist/release"
 mkdir -p "$release"/{previous,github,mirror}
 version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Resources/Info.plist)
@@ -20,7 +20,7 @@ github=https://github.com/ivaschru/audio2txt/releases/download
 mirror=https://audio2txt.ru/audio/assets/macos
 for channel in github mirror; do
     origin="$mirror"; if [[ "$channel" == github ]]; then origin="$github/macos-updates"; fi
-    for feed in appcast.xml appcast-arm64.xml appcast-x86_64.xml; do
+    for feed in appcast-arm64.xml appcast-x86_64.xml; do
         previous="$release/previous/$channel-$feed"
         curl -fsSL --retry 2 --max-time 25 "$origin/$feed" -o "$previous"
         old_build=$(xmllint --xpath 'string(//*[local-name()="version"][1])' "$previous")
@@ -69,13 +69,15 @@ unset MACOS_SIGNING_CERTIFICATE MACOS_SIGNING_PASSWORD MACOS_NOTARY_KEY MACOS_SP
 ./package.sh
 signer="$PWD/.build/artifacts/sparkle/Sparkle/bin/sign_update"
 # A wrong but valid secret could sign an update current installations reject.
-# Verify the existing appcast with the enrolled Sparkle key before staging.
-"$signer" --ed-key-file "$AUDIO2TXT_SPARKLE_KEY_FILE" --verify "$release/previous/github-appcast.xml"
-for architecture in arm64 x86_64 universal; do
-    feed="appcast-$architecture.xml"; if [[ "$architecture" == universal ]]; then feed=appcast.xml; fi
+# Verify the feeds being replaced. The legacy appcast.xml stays pinned
+# to 1.5.1 on both hosts and is never part of a new release artifact.
+for architecture in arm64 x86_64; do
+    feed="appcast-$architecture.xml"
+    for channel in github mirror; do
+        "$signer" --ed-key-file "$AUDIO2TXT_SPARKLE_KEY_FILE" --verify "$release/previous/$channel-$feed"
+    done
     dmg="$PWD/dist/installers/Audio2TXT-$version-$build-macOS-$architecture.dmg"
-    # The universal bundle is the only one available after packaging. For the
-    # other feeds, the installer itself is the source of the app architecture.
+    # Sign the entry using the app inside this specific architecture's DMG.
     mount=$(mktemp -d "$private/volume.XXXXXXXX")
     hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$dmg" >/dev/null
     (
@@ -93,6 +95,6 @@ grep -Fxq 'c074417bb676a29ae942dd37c5ba9c444699767dbb746ed2338781a75da89fca  dec
     ../shared/transcription/portable-engine/wasm.sha256
 curl -fsSL --retry 2 --max-time 80 "$github/macos-v1.1.1/ffmpeg-portable-source.tar.gz" -o "$release/ffmpeg-portable-source.tar.gz"
 (cd "$release" && printf '%s  %s\n' b7e2cb5725001b9e85f5f0260c332d0d7fb93b3776170c5db9e46275c7083a60 ffmpeg-portable-source.tar.gz | shasum -a 256 -c -)
-(cd "$release" && shasum -a 256 Audio2TXT-*.dmg ffmpeg-portable-source.tar.gz > release.sha256)
+(cd "$release" && shasum -a 256 "Audio2TXT-$version-$build-macOS-"{arm64,x86_64}.dmg ffmpeg-portable-source.tar.gz > release.sha256)
 printf '%s\n' "macos-v$version" > "$release/tag"
 git rev-parse HEAD > "$release/commit"

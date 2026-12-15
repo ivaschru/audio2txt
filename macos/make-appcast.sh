@@ -12,7 +12,7 @@ min_os="$(/usr/libexec/PlistBuddy -c 'Print LSMinimumSystemVersion' "$metadata")
 # Label the image with the actual slices so an Intel build is not advertised
 # as Apple Silicon (or the reverse) by the updater and download links.
 case "$(lipo -archs "$bundle/Contents/MacOS/Audio2TXT")" in
-    "arm64 x86_64"|"x86_64 arm64") target_arch=universal ;;
+    *" "*) printf 'Use a single-architecture installer from package.sh.\n' >&2; exit 1 ;;
     arm64) target_arch=arm64 ;;
     x86_64) target_arch=x86_64 ;;
     *) printf 'Unsupported Audio2TXT architectures.\n' >&2; exit 1 ;;
@@ -28,7 +28,12 @@ fi
 # The two delivery routes carry identically signed packages. The XML
 # differs because each route serves its own enclosure and must be signed
 # independently as the final bytes the updater will read.
-feed_url="${1:-https://audio2txt.ru/audio/assets/macos/appcast.xml}"
+feed_url="${1:-https://audio2txt.ru/audio/assets/macos/appcast-$target_arch.xml}"
+# Never stage the legacy feed or pair an Intel download with the ARM feed.
+if [[ "${feed_url##*/}" != "appcast-$target_arch.xml" ]]; then
+    printf 'Expected appcast-%s.xml for this installer.\n' "$target_arch" >&2
+    exit 1
+fi
 asset_origin="${2:-${feed_url%/*}}"
 target="${3:-$PWD/dist/updates}"
 feed="$target/${feed_url##*/}"
