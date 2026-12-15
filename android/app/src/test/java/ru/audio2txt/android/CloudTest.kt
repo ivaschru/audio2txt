@@ -173,7 +173,7 @@ class CloudTest {
                 throw IOException("Нет звука")
             }, { false })
             try {
-                Sync(db,api,missing).transcribe(user,row,true,null) { _,_ -> }
+                Sync(db,api,missing).transcribe(user,row,true) { _,_ -> }
                 fail("Ожидалась ошибка извлечения")
             } catch (e: IOException) { assertEquals("Нет звука",e.message) }
             assertEquals(0,server.requestCount)
@@ -188,8 +188,17 @@ class CloudTest {
             server.enqueue(MockResponse().setBody("""{"offset":51}"""))
             server.enqueue(MockResponse().setBody("""{"jobId":"job"}"""))
             server.enqueue(MockResponse().setBody("""{"state":"priced","priceKopecks":125}"""))
-            val quote = Sync(db,api,audio).transcribe(user,row,true,null) { _,_ -> }
-            assertEquals(Price(row.id,"a","job",125),quote)
+            // Потеря ответа на start не должна повторить ни POST, ни извлечение звука.
+            server.enqueue(MockResponse().setResponseCode(502))
+            val sync = Sync(db,api,audio)
+            try {
+                sync.transcribe(user,row,true) { _,_ -> }
+                fail("Ожидалась ошибка сети")
+            } catch (e: CloudError) { assertEquals(502,e.status) }
+            server.enqueue(MockResponse().setBody("""{"state":"priced","price_kopecks":0}"""))
+            val restored = Library(temp.root).apply { load() }
+            assertEquals("job",Sync(restored,api,audio).transcribe(user,restored.require(row.id),true) { _,_ -> })
+            assertEquals(6,server.requestCount)
             val upload = JSONObject(server.takeRequest().body.readUtf8())
             assertEquals("Видео.wav",upload.getString("name"))
             assertEquals(extracted.size,upload.getInt("size"))
@@ -234,7 +243,7 @@ class CloudTest {
 
     /** Exercise the app's HTTP requests using synthetic data on an ephemeral
      * loopback port. No account or production call is needed for this test. */
-    @Test fun resumedUploadAndPriceChanges() = runBlocking {
+    @Test fun resumedUploadStartsOnceWithOriginalDictionary() = runBlocking {
         val server = MockWebServer()
         val starts = AtomicInteger()
         val uploads = AtomicInteger()
@@ -283,18 +292,8 @@ class CloudTest {
         try {
             val api = Api(server.url("/").toString().trimEnd('/'))
             val client = Sync(db,api,rawAudio)
-            val initial = client.transcribe(account,row,true,null,dictionary) { _,_ -> }
-            assertEquals(Price(row.id,"a","job",125),initial)
+            assertNull(client.transcribe(account,row,true,dictionary) { _,_ -> })
             assertEquals(listOf("3","8"),offsets)
-            assertEquals(0,starts.get())
-            val stored = Library(temp.root).apply { load() }.require(row.id)
-            assertEquals("job",stored.jobs["a"])
-            price.set(150)
-            val revised = client.transcribe(account,stored,true,initial,dictionary) { _,_ -> }
-            assertEquals(150L,revised!!.kopecks)
-            assertEquals(0,starts.get())
-            assertTrue(sent.isEmpty())
-            assertNull(client.transcribe(account,stored,true,revised,dictionary) { _,_ -> })
             val (path, payload) = sent.single()
             assertEquals("/api/v1/macos/jobs/job/start", path)
             assertEquals("Фиппо\nFippo", payload.getString("hints"))

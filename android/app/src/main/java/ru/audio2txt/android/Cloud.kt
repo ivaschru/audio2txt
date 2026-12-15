@@ -258,8 +258,6 @@ class Api(private val origin: String = ORIGIN) {
     }
 }
 
-data class Price(val row: String, val account: String, val job: String, val kopecks: Long)
-
 /** Разные записи могут загружаться одновременно. Обновляем свежую
  * строку в Library при каждом сохранении, чтобы не потерять другие
  * изменения во время сетевого запроса. */
@@ -339,6 +337,7 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
             trashAccount=if (entry.has("trashedAt")) null else trashAccount,
             initial=if (sent != null) null else initial,
             cabinet=cabinet + (account to next),suppressed=suppressed - account,
+            cloudStarts=if (jobs[account] == remote.id) cloudStarts - account else cloudStarts,
             jobs=if (jobs[account] == remote.id) jobs - account else jobs,
             saved=saved ?: System.currentTimeMillis().takeIf { remote.text.cues.isNotEmpty() })
     }
@@ -485,6 +484,7 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
                     if (unchanged == null) live.receive(account,entry,copy)
                     else live.withRecordedAt(entry).copy(
                         cabinet=live.cabinet + (account to (live.cloud(account) ?: copy).copy(audio=copy.audio)),
+                        cloudStarts=if (live.jobs[account] == id) live.cloudStarts - account else live.cloudStarts,
                         jobs=if (live.jobs[account] == id) live.jobs - account else live.jobs)
                 }
             }
@@ -568,51 +568,53 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
         db.change(row.id) { it.copy(file=name) }
     }
 
-    internal suspend fun transcribe(user: Account, row: Recording, speakers: Boolean, approved: Price?,
+    // Возвращаем ID, только если для старого задания нужна новая команда
+    // «В облаке». Проверка состояния не создаёт разрешение сама по себе.
+    internal suspend fun transcribe(user: Account, row: Recording, speakers: Boolean,
                                     dictionary: DictationDictionary = DictationDictionary("", ""),
-                                    report: Progress): Price? {
+                                    resume: String? = null, activeAccount: () -> Boolean = { true },
+                                    report: Progress): String? {
         val existing = row.jobs[user.id]
-        if (approved != null) check(approved.account == user.id && approved.job == existing && approved.row == row.id) {
-            "Задание изменилось. Снова проверьте стоимость."
-        }
-        // Проверка цены и повторный опрос уже созданного задания не требуют
-        // повторного чтения файла или извлечения звука.
         val id = existing ?: audio.withAudio(checkNotNull(db.audio(row)), report) { file ->
             api.upload(user, row, file, speakers, report)
-        }.also { job ->
-            // Persist first, before any status read, charge or cancellation.
-            db.change(row.id) { it.copy(jobs=it.jobs + (user.id to job),
-                localOwner=if (it.owner == null) user.id else it.localOwner) }
         }
-        var consent = approved
+        if (existing == null || resume == id) {
+            val request = CloudStart(id,dictionary.hints,dictionary.spelling,dictionary.builtinsEnabled)
+            db.change(row.id) {
+                it.copy(jobs=it.jobs + (user.id to id),cloudStarts=it.cloudStarts + (user.id to request),
+                    localOwner=if (it.owner == null) user.id else it.localOwner)
+            }
+        }
+        fun finish() {
+            db.change(row.id) { r -> r.copy(jobs=r.jobs - user.id,cloudStarts=r.cloudStarts - user.id) }
+        }
         repeat(90) {
             currentCoroutineContext().ensureActive()
             val state = try { api.job(user,id) } catch (e: CloudError) {
-                if (e.status == 404 && consent == null && existing != null)
-                    db.change(row.id) { r -> r.copy(jobs=r.jobs - user.id) }
+                if (e.status == 404) finish()
                 throw e
             }
             when (state.getString("state")) {
                 "done" -> {
                     accept(user,api.get(user,id),row.id)
-                    db.change(row.id) { r -> r.copy(jobs=r.jobs - user.id) }
+                    finish()
                     return null
                 }
                 "priced" -> {
-                    val amount = state.longOrNull("priceKopecks") ?: throw IOException("Не удалось получить стоимость.")
-                    val current = Price(row.id,user.id,id,amount)
-                    if (consent != current) return current
-                    // A stale price, account or job always needs its own click.
-                    // Even a lost response must not trigger a second POST.
+                    if (state.longOrNull("priceKopecks") == null && state.longOrNull("price_kopecks") == null)
+                        throw IOException("Задание ещё не готово. Проверьте статус позже.")
                     currentCoroutineContext().ensureActive()
-                    consent = null
-                    // Сервер сохраняет готовый текст с заменами. При получении
-                    // и синхронизации его повторно через словарь не пропускаем.
-                    api.start(user,id,dictionary)
+                    val live = db.require(row.id)
+                    if (!activeAccount() || live.deleted != null || live.jobs[user.id] != id) return null
+                    val intent = live.cloudStarts[user.id]?.takeIf { it.job == id } ?: return id
+                    // Запись зарезервирована службой. До POST атомарно снимаем
+                    // разрешение, сохраняя ID для GET даже при потере ответа.
+                    db.change(row.id) { it.copy(cloudStarts=it.cloudStarts - user.id) }
+                    api.start(user,id,intent.dictionary())
                     report("Расшифровка в облаке",-1)
                 }
                 "failed","cancelled" -> {
-                    db.change(row.id) { r -> r.copy(jobs=r.jobs - user.id) }
+                    finish()
                     throw IOException(state.getString("message"))
                 }
                 else -> report(state.optString("message","Обработка в облаке"),-1)

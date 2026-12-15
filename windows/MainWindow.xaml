@@ -108,7 +108,6 @@
                                 <WrapPanel>
                                     <Button x:Name="LocalButton" Style="{StaticResource Primary}" Click="LocalClick">На этом ПК</Button>
                                     <Button x:Name="CloudButton" Click="CloudClick">В облаке</Button>
-                                    <Button x:Name="QuoteButton" Visibility="Collapsed" Click="ConfirmQuoteClick"/>
                                 </WrapPanel>
                                 <TextBlock Text="{Binding SelectedItem.CloudStatus, ElementName=Recordings}"
                                            Foreground="{DynamicResource Secondary}" FontSize="{DynamicResource SmallSize}"

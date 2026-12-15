@@ -54,7 +54,6 @@ function call(action, fields, label, style = "secondary", symbol) {
 }
 
 const displayDate = new Intl.DateTimeFormat("ru-RU",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"});
-const money = new Intl.NumberFormat("ru-RU",{style:"currency",currency:"RUB"});
 // Same empty-state waveform proportions as the iPhone app.
 const bars = [.26,.48,.32,.76,.57,.93,.61,.38,.70,.48,.26,.38,.22,.48,.34,.70,.95,.56,.74,.45,.31,.50,.26,.38,.20]
     .map(value => value*40);
@@ -99,7 +98,6 @@ function dismiss() {
     // На медленном соединении до следующего события могут пройти минуты.
     // Сразу переносим прогресс из закрытых настроек на основной экран.
     if (kind === "settings" && state.work && !state.work.row) repaint();
-    if (kind === "price") native("clearPrice",{id:state.quote.row,token:state.quote.token});
     if (kind === "dictation") native("clearDictation");
     drawAlert();
 }
@@ -183,7 +181,6 @@ function rowButton(row) {
     const meta = [clock(row.duration),displayDate.format(new Date(row.created))];
     const job = state.cloudJobs?.[row.id];
     if (job) meta.push(progressLabel(job));
-    else if (row.awaitingPrice) meta.push("Подтвердите стоимость");
     else if (row.job) meta.push("В облаке");
     if (row.conflicts?.length) meta.push("Разные версии");
     item.append(el("span","item-icon",icon(row.text?"check":"wave")),
@@ -412,7 +409,7 @@ function actionPanel(row) {
         else show("settings");
     });
     local.disabled = !!running || hasCloudJobs() || !row.audio;
-    const remote = btn(row.job?"Проверить задание":"В облаке","secondary fill",()=>{
+    const remote = btn(row.job && !row.readyToStart?"Проверить задание":"В облаке","secondary fill",()=>{
         if (state.account) native("cloud",{id:row.id,speakers});
         else show("settings");
     },"cloud");
@@ -590,6 +587,7 @@ function drawSheet(force = false) {
                     el("small","muted","Потяните список записей вниз, чтобы синхронизировать данные с личным кабинетом."),
                     check("Автосинхронизация",state.auto,value=>setting("auto",value)),
                     el("small","muted","Синхронизируются тексты, названия, правки, словарь и общие настройки. Аудио остаётся на устройстве. Корзина общая и при ручной синхронизации."),
+                    link("Сменить аккаунт",()=>native("login"),"cloud"),
                     link("Выйти",()=>native("logout"),null,true)
                 ] : [link("Войти в Audio2TXT",()=>native("login"),"cloud")]),
                 group(link("Словарь",()=>show("dictionary"),"text")),
@@ -673,17 +671,6 @@ function drawSheet(force = false) {
             content=[el("p",null,data.row.title),btn("Удалить","secondary danger",
                 close(()=>{native("erase",{id:data.row.id}); show("trash");}),"trash")];
             break;
-        case "price": {
-            title="Расшифровка в облаке";
-            done="Отмена";
-            const price = state.quote;
-            if (!price) return;
-            const confirm = btn("Расшифровать","primary",()=>{
-                sheet=null; dialog.close(); native("pay",{id:price.row,token:price.token,speakers});
-            });
-            content=[el("p",null,"Стоимость "+money.format(price.kopecks/100)+"."),confirm];
-            break;
-        }
         case "dictation":
             title="Диктовка";
             content=[el("p",null,state.dictation),
@@ -751,11 +738,8 @@ window.updateNative = value => {
                 alternative = !!state.selected?.preferCloud;
         }
         repaint();
-        // Во время подтверждения прогресс другой записи не пересоздаёт
-        // диалог. При изменении цены серверу нужна отдельная команда.
-        if (state.quote && state.quote.token !== previous.quote?.token) show("price");
-        else if (state.dictation && !previous.dictation) show("dictation");
-        else if ((!state.dictation && sheet?.kind === "dictation") || (!state.quote && sheet?.kind === "price")) {
+        if (state.dictation && !previous.dictation) show("dictation");
+        else if (!state.dictation && sheet?.kind === "dictation") {
             sheet=null; dialog.close();
         } else drawSheet();
         if (state.alert!==previous.alert || !sheet) drawAlert();

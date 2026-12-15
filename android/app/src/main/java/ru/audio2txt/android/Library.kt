@@ -114,6 +114,17 @@ data class InitialSync(val title: String, val text: Transcript, val deleted: Lon
     }
 }
 
+// Отдельный снимок для каждого задания. Старый индекс с одним jobs
+// можно открыть как раньше, без разрешения на автоматическое списание.
+data class CloudStart(val job: String, val hints: String, val spelling: String, val builtins: Boolean) {
+    internal fun dictionary() = DictationDictionary(hints,spelling,builtins)
+    fun json() = dictionary().json().put("job",job)
+    companion object {
+        fun read(o: JSONObject) = CloudStart(o.getString("job"),o.getString("hints"),
+            o.getString("spelling"),o.getBoolean("builtinsEnabled"))
+    }
+}
+
 data class Recording(
     val title: String,
     val id: String = UUID.randomUUID().toString(),
@@ -140,7 +151,8 @@ data class Recording(
     // пользователем, чтобы не выгрузить старую локальную корзину при обновлении.
     val trashAccount: String? = null,
     val localOwner: String? = null,
-    val initial: InitialSync? = null
+    val initial: InitialSync? = null,
+    val cloudStarts: Map<String,CloudStart> = emptyMap()
 ) {
     // Гостевой оригинал закрепляем за профилем до отправки, включая
     // случай, когда соединение оборвалось до первого ответа.
@@ -259,7 +271,8 @@ data class Recording(
         "owner" to owner, "cabinet" to JSONObject(cabinet.mapValues { it.value.json() }),
         "jobs" to JSONObject(jobs), "suppressed" to JSONArray(suppressed), "cloudRecordedAt" to cloudRecordedAt,
         "localEdited" to localEdited, "trashAccount" to trashAccount,
-        "localOwner" to localOwner, "initial" to initial?.json())
+        "localOwner" to localOwner, "initial" to initial?.json(),
+        "cloudStarts" to JSONObject(cloudStarts.mapValues { it.value.json() }))
 
     companion object {
         fun read(o: JSONObject): Recording {
@@ -271,7 +284,8 @@ data class Recording(
                 o.optJSONObject("jobs")?.mapValues { v,k -> v.getString(k) }.orEmpty(),
                 skipped.list { skipped.getString(it) }.toSet(),
                 if (o.isNull("cloudRecordedAt")) null else o.getDouble("cloudRecordedAt"), o.optBoolean("localEdited"), o.stringOrNull("trashAccount"),
-                o.stringOrNull("localOwner"),o.optJSONObject("initial")?.let(InitialSync::read))
+                o.stringOrNull("localOwner"),o.optJSONObject("initial")?.let(InitialSync::read),
+                o.optJSONObject("cloudStarts")?.mapValues { v,k -> CloudStart.read(v.getJSONObject(k)) }.orEmpty())
         }
     }
 }

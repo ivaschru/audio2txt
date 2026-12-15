@@ -130,6 +130,9 @@ enum IntegrationSmoke {
             Recording(id: UUID(), title: "both", created: .now, duration: 1, cabinet: ["b":copy, "a":copy]),
             Recording(id: UUID(), title: "audio", created: .now, duration: 1, audioFile: "test.m4a", jobs: ["a":"job"])
         ]
+        precondition(rows[0].visible(to: "a") && !rows[0].visible(to: "b"))
+        precondition(!rows[1].visible(to: "b") && rows[2].visible(to: "b"))
+        precondition(guest.visible(to: "b"))
         Recording.clearCabinet("a", from: &rows)
         Recording.clearCabinet("a", from: &rows)
         let saved = try! JSONDecoder().decode([Recording].self, from: JSONEncoder().encode(rows))
@@ -141,7 +144,7 @@ enum IntegrationSmoke {
 
     @MainActor
     static func checkPendingCloudJobs() {
-        // Пока две записи ожидают подтверждения, синхронизация приносит
+        // Пока две записи обрабатываются, синхронизация приносит
         // предыдущую расшифровку первой. После чтения индекса должны
         // остаться обе ссылки на новые задания и ссылка второго аккаунта.
         var rows = [
@@ -150,14 +153,20 @@ enum IntegrationSmoke {
             Recording(id: UUID(), title: "Вторая", created: .now, duration: 1, audioFile: "two.m4a",
                       jobs: ["a": "pending-2"])
         ]
+        rows[0].requestStart("pending-1", owner: "a", dictionary: .empty)
         let expected = rows.map(\.jobs)
         let old = CloudEntry(id: "old", title: "Первая", duration: 1000, created: 1,
                              recordedAt: nil, needsRecordedAt: nil, version: 3, audio: false,
                              localId: rows[0].id, documentVersion: 1)
         let text = Transcript(speakers: [:], cues: [.init(start: 0, end: 100, speaker: nil, text: "Ранее")])
         Library.apply(CloudDocument(entry: old, document: text), to: &rows[0], owner: "a")
-        let restored = try! JSONDecoder().decode([Recording].self, from: JSONEncoder().encode(rows))
+        var restored = try! JSONDecoder().decode([Recording].self, from: JSONEncoder().encode(rows))
         precondition(restored[0].cabinet["a"]?.id == old.id && restored.map(\.jobs) == expected)
+        precondition(restored[1].takeStart("pending-2", owner: "a") == nil)
+        precondition(restored[0].takeStart("other", owner: "b") == nil)
+        precondition(restored[0].takeStart("obsolete", owner: "a") == nil)
+        precondition(restored[0].takeStart("pending-1", owner: "a") == .empty)
+        precondition(restored[0].takeStart("pending-1", owner: "a") == nil)
     }
 
     @MainActor

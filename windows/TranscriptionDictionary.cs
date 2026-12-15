@@ -6,30 +6,45 @@ namespace Audio2TXT;
 // Сохраняем те же ключи настроек, которые уже читает диктовка. Каждый запуск
 // видит неизменный снимок, даже если пользователь редактирует словарь, пока
 // загружается модель или обрабатываются следующие фрагменты длинной записи.
-internal sealed class TranscriptionDictionary(Settings settings)
+internal sealed class TranscriptionDictionary
 {
-    private readonly string hints = settings.ActiveDictionary.Hints.ReplaceLineEndings("\n");
-    private readonly string spelling = settings.ActiveDictionary.Spelling.ReplaceLineEndings("\n");
+    // Тот же неизменный снимок читается из индекса после перезапуска.
+    // В StartPayload остаются имена полей действующего API.
+    public string Hints { get; }
+    public string Spelling { get; }
+    public bool BuiltinsEnabled { get; }
 
-    private readonly bool builtinsEnabled = settings.ActiveDictionary.BuiltinsEnabled;
+    [System.Text.Json.Serialization.JsonConstructor]
+    public TranscriptionDictionary(string hints, string spelling, bool builtinsEnabled)
+    {
+        Hints = hints;
+        Spelling = spelling;
+        BuiltinsEnabled = builtinsEnabled;
+    }
+
+    internal TranscriptionDictionary(Settings settings) : this(
+        settings.ActiveDictionary.Hints.ReplaceLineEndings("\n"),
+        settings.ActiveDictionary.Spelling.ReplaceLineEndings("\n"),
+        settings.ActiveDictionary.BuiltinsEnabled) { }
+
     private const string BuiltinSpelling = "фипо = Fippo";
 
     // Личные правила идут первыми. При совпадении источника и диктовка,
     // и локальная расшифровка применяют первое правило за один проход.
     // Заводские строки никогда не попадают в личный редактор и синхронизацию.
-    internal string EffectiveSpelling => !builtinsEnabled ? spelling :
-        spelling.Length == 0 ? BuiltinSpelling : spelling + "\n" + BuiltinSpelling;
+    internal string EffectiveSpelling => !BuiltinsEnabled ? Spelling :
+        Spelling.Length == 0 ? BuiltinSpelling : Spelling + "\n" + BuiltinSpelling;
 
     // Пустой снимок тоже важен. Без тела /start возьмёт настройки кабинета,
     // которые могут отличаться от выбранных для этой расшифровки на ПК.
-    internal object StartPayload() => new { dictionary = new { hints, spelling, builtinsEnabled } };
+    internal object StartPayload() => new { dictionary = new { hints = Hints, spelling = Spelling, builtinsEnabled = BuiltinsEnabled } };
 
     private static string Words(string phrase) =>
         string.Join(" ", phrase.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
 
     // В формате Sherpa двоеточие задаёт вес. Как и в воркере диктовки,
     // оставляем только текст и задаём единый вес в настройках модели.
-    internal string Hotwords => string.Join("\n", hints.ToLowerInvariant()
+    internal string Hotwords => string.Join("\n", Hints.ToLowerInvariant()
         .Replace(':', ' ').Replace('\0', ' ').Split('\n').Select(Words)
         .Where(x => x.Length != 0).Distinct(StringComparer.Ordinal));
 

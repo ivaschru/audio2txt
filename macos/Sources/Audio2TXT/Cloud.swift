@@ -65,6 +65,7 @@ final class Cloud {
     }
 
     func forget() throws {
+        pendingLogin = nil
         let status = SecItemDelete(keychain as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw AppError.message("Не удалось удалить сеанс из Связки ключей (\(status)).")

@@ -91,31 +91,8 @@ class ProcessingQueueTest {
         assertFalse(queue.start(ticket("one")))
     }
 
-    @Test fun pendingPricesBelongToOneAccountJobAndAttempt() {
-        val queue = ProcessingQueue()
-        val first = Recording("Первая",jobs=mapOf("a" to "job1"))
-        val second = Recording("Вторая",jobs=mapOf("a" to "job2"))
-        val price = Price(first.id,"a","job1",123)
-        queue.offer(price)
-        val original = queue.price(first,"a")!!
-        queue.offer(Price(second.id,"a","job2",456))
-        assertNull(queue.price(first,"b"))
-        assertNull(queue.price(first.copy(jobs=mapOf("a" to "new")),"a"))
-        queue.offer(price.copy(kopecks=125))
-        queue.dismiss(first.id,original.token)
-        val revised = queue.price(first,"a")!!
-        assertNotEquals(original.token,revised.token)
-        assertEquals(125,revised.price.kopecks)
-        queue.dismiss(first.id,revised.token)
-        assertNull(queue.price(first,"a"))
-        assertEquals(456,queue.price(second,"a")!!.price.kopecks)
-        queue.clearPrices()
-        assertNull(queue.price(second,"a"))
-    }
-
-    /** Ответ о цене первой записи задержался. Вторая должна успеть
-     * отправить свой звук, получить цену и сохранить ID задания. Затем
-     * проверяем оба задания заново без повторной загрузки и без оплаты. */
+    // Два ответа приходят в обратном порядке. После запуска сервер
+    // ещё раз отдаёт priced. Обрабатываем повтор как GET без второго POST.
     @Test fun twoUploadsCanFinishInReverseOrderAndResumeWithoutStartingAgain() = runBlocking {
         val db = Library(temp.root).apply { load() }
         val account = Account("a","test@example.invalid","test-only",Long.MAX_VALUE)
@@ -129,6 +106,7 @@ class ProcessingQueueTest {
         val waiting = CountDownLatch(1)
         val release = CountDownLatch(1)
         MockWebServer().use { server ->
+            val starts = java.util.concurrent.CopyOnWriteArrayList<String>()
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     val route = request.path.orEmpty()
@@ -144,6 +122,10 @@ class ProcessingQueueTest {
                         }
                         "/api/v1/uploads/one/finish" -> obj("jobId" to "one")
                         "/api/v1/uploads/two/finish" -> obj("jobId" to "two")
+                        "/api/v1/macos/jobs/one/start", "/api/v1/macos/jobs/two/start" -> {
+                            starts += route.split("/")[5]
+                            obj("ok" to true)
+                        }
                         "/api/v1/jobs/one" -> {
                             waiting.countDown()
                             release.await(10,TimeUnit.SECONDS)
@@ -157,20 +139,21 @@ class ProcessingQueueTest {
             }
             val api = Api(server.url("/").toString().trimEnd('/'))
             val sync = Sync(db,api,UploadAudio(temp.root,{ _,_,_ -> error("Не видео") },{ true }))
-            suspend fun quote(row: Recording) = sync.transcribe(account,row,true,null) { _,_ -> }
-            val slow = async(Dispatchers.IO) { quote(first) }
+            suspend fun process(row: Recording) = sync.transcribe(account,row,true) { _,_ -> }
+            val slow = async(Dispatchers.IO) { process(first) }
             try {
                 assertTrue(waiting.await(5,TimeUnit.SECONDS))
-                assertEquals(Price(second.id,"a","two",456),quote(second))
+                assertEquals("two",process(second))
                 assertFalse(slow.isCompleted)
             } finally { release.countDown() }
-            assertEquals(Price(first.id,"a","one",125),slow.await())
-            assertEquals(8,server.requestCount)
-            repeat(8) { server.takeRequest() }
+            assertEquals("one",slow.await())
+            assertEquals(listOf("two","one"),starts)
+            assertEquals(12,server.requestCount)
+            repeat(12) { server.takeRequest() }
             val restored = Library(temp.root).apply { load() }
-            assertEquals(Price(first.id,"a","one",125),quote(restored.require(first.id)))
-            assertEquals(Price(second.id,"a","two",456),quote(restored.require(second.id)))
-            assertEquals(10,server.requestCount)
+            assertEquals("one",process(restored.require(first.id)))
+            assertEquals("two",process(restored.require(second.id)))
+            assertEquals(14,server.requestCount)
             repeat(2) { assertEquals("GET",server.takeRequest().method) }
         }
     }

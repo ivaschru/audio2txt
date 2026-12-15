@@ -86,6 +86,30 @@ struct Recording: Codable, Identifiable {
     // change must not expose another account's transcript or send it again.
     var cabinet: [String: CabinetCopy] = [:]
     var jobs: [String: String] = [:]
+    // В старом индексе есть только ID. Само наличие задания ещё не означает,
+    // что можно списать деньги. Словарь фиксируем в момент выбора «В облаке».
+    struct CloudStart: Codable {
+        let job: String
+        let dictionary: TranscriptionDictionary
+    }
+    var cloudStarts: [String: CloudStart]?
+
+    mutating func requestStart(_ job: String, owner: String, dictionary: TranscriptionDictionary) {
+        jobs[owner] = job
+        if cloudStarts == nil { cloudStarts = [:] }
+        cloudStarts?[owner] = CloudStart(job: job, dictionary: dictionary)
+    }
+
+    mutating func takeStart(_ job: String, owner: String) -> TranscriptionDictionary? {
+        guard jobs[owner] == job, cloudStarts?[owner]?.job == job else { return nil }
+        return cloudStarts?.removeValue(forKey: owner)?.dictionary
+    }
+
+    mutating func clearJob(_ owner: String) {
+        jobs[owner] = nil
+        cloudStarts?[owner] = nil
+    }
+
     var suppressedCabinet: Set<String> = []
 
     struct CabinetCopy: Codable {
@@ -102,7 +126,8 @@ struct Recording: Codable, Identifiable {
         items = items.compactMap { original in
             var row = original
             let copy = row.cabinet.removeValue(forKey: id)
-            let job = row.jobs.removeValue(forKey: id)
+            let job = row.jobs[id]
+            row.clearJob(id)
             row.suppressedCabinet.remove(id)
             row.pendingEdits?[id] = nil
             if row.sharedTrashOwner == id { row.sharedTrashOwner = nil }
@@ -120,6 +145,16 @@ struct Recording: Codable, Identifiable {
             }
             return row
         }
+    }
+
+    // Полученная из кабинета запись сохраняет название и иногда аудио.
+    // Вместе с текстом скрываем их в другом профиле. Локальные оригиналы
+    // без привязки и записи, уже доступные обоим профилям, сохраняются.
+    func visible(to owner: String?) -> Bool {
+        guard let owner else { return true }
+        if cabinet[owner] != nil || jobs[owner] != nil { return true }
+        if let source = automaticSyncAccountID, !source.isEmpty { return source == owner }
+        return recordedAt != nil || localText != nil || cabinet.isEmpty
     }
 
     var hasText: Bool { localText != nil || !cabinet.isEmpty }
@@ -182,30 +217,21 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         var level = 0.0
         var paused = false
     }
-    struct Quote: Equatable {
-        let id: UUID
-        let accountID: String
-        let job: String
-        let price: Int
-        let dictionary: TranscriptionDictionary
-    }
-
     enum CloudStatus {
-        case priced(Quote)
+        case ready(String)
         case message(String)
 
         var summary: String {
             switch self {
-            case .priced: "Ожидает подтверждения"
+            case .ready: "Можно запустить в облаке"
             case .message(let text): text
             }
         }
     }
 
-    func dismissQuote(_ quote: Quote) {
-        // Отмена закрывает только эту цену. Сохранённый jobs[accountID]
-        // позволит снова запросить её без повторной передачи звука.
-        if case .priced(quote) = cloudStatus[quote.id] { cloudStatus[quote.id] = nil }
+    func readyJob(_ id: UUID, owner: String) -> String? {
+        guard case .ready(let job) = cloudStatus[id], item(id)?.jobs[owner] == job else { return nil }
+        return job
     }
 
     override init() {
@@ -261,9 +287,10 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         }
     }
 
-    var visible: [Recording] { items.filter { $0.deletedAt == nil }.sorted { $0.created > $1.created } }
-    var trash: [Recording] { items.filter { $0.deletedAt != nil }.sorted { $0.created > $1.created } }
-    func item(_ id: UUID) -> Recording? { items.first { $0.id == id } }
+    private var scopedItems: [Recording] { items.filter { $0.visible(to: account?.accountId) } }
+    var visible: [Recording] { scopedItems.filter { $0.deletedAt == nil }.sorted { $0.created > $1.created } }
+    var trash: [Recording] { scopedItems.filter { $0.deletedAt != nil }.sorted { $0.created > $1.created } }
+    func item(_ id: UUID) -> Recording? { items.first { $0.id == id && $0.visible(to: account?.accountId) } }
     func text(for item: Recording, preferCabinet: Bool = false) -> Transcript? {
         let remote = cachedCopy(item).map { $0.text.withCabinetVersion($0.documentVersion ?? $0.version) }
         return preferCabinet ? remote ?? item.localText : item.localText ?? remote
@@ -945,7 +972,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
     // на сайте, а приложение получает один код и проверяет его вместе с PKCE.
     // Держим сессию до callback, чтобы при закрытии настроек вход не оборвался.
     private var loginSession: ASWebAuthenticationSession?
-    func signIn() {
+    func signIn(switchAccount: Bool = false) {
         report {
             let url = try cloud.beginSignIn()
             let session = ASWebAuthenticationSession(url: url, callbackURLScheme: "ru.audio2txt.ios") { [weak self] url, error in
@@ -962,6 +989,9 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
                     }
                 }
             }
+            // Вход с другой почтой начинается без cookies Safari. До успешного
+            // обмена кода отмена окна сохраняет текущую учётную запись.
+            session.prefersEphemeralWebBrowserSession = switchAccount
             session.presentationContextProvider = self
             loginSession = session
             if !session.start() {
@@ -974,11 +1004,16 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
     func handleCallback(_ url: URL) async {
         do {
             if let result = try await cloud.finishSignIn(url) {
+                let previous = account
+                if previous?.accountId != result.accountId { closePlayer() }
                 account = result
                 cloud.selectDictionary(dictionary, account: result, legacy: .empty)
                 selectPreferences(account?.accountId)
                 cloudStatus.removeAll()
                 restartAutomaticSync()
+                if let previous, previous.accessToken != result.accessToken {
+                    try? await cloud.revoke(previous)
+                }
             }
         } catch { self.error = error.localizedDescription }
     }
@@ -1149,8 +1184,8 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         }
     }
 
-    // У записи может оставаться предыдущий документ, пока пользователь
-    // решает, запускать ли новое задание. Обновляем только копию документа.
+    // У записи может оставаться предыдущий документ, пока новое задание
+    // обрабатывается. Обновляем только копию документа.
     // Ссылка jobs[owner] живёт до завершения самого задания.
     static func apply(_ result: CloudDocument, to row: inout Recording, owner: String) {
         row.applyDate(result.entry)
@@ -1194,29 +1229,26 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         } catch { self.error = error.localizedDescription }
     }
 
-    // Only the explicit upload button supplies uploadWithSpeakers. Checking a
-    // job or confirming a quote cannot silently upload a second file if the
-    // stored job vanishes, or if the account changed while the price was shown.
-    func cloudTranscribe(_ item: Recording, for accountID: String,
-                         uploadWithSpeakers: Bool? = nil, confirmed: Quote? = nil) async {
+    // Проверка статуса может продолжить ранее заказанный запуск. Создать
+    // новое задание или возобновить старое без намерения может только «В облаке».
+    func cloudTranscribe(_ item: Recording, for accountID: String, speakers: Bool?,
+                         resume: String?) async {
         guard let account, account.accountId == accountID, running[item.id] == nil,
               let item = self.item(item.id), item.deletedAt == nil else { return }
-        // При двух быстрых нажатиях второе не должно запустить уже
-        // обработанную запись, даже если первый запрос успел завершиться.
-        // Проверяем именно ту цену, которую видел пользователь, и снимаем
-        // её до первого await. Повторный запуск потребует новой цены.
-        if let confirmed {
-            guard confirmed.accountID == accountID, case .priced(confirmed) = cloudStatus[item.id],
-                  item.jobs[accountID] == confirmed.job else { return }
-        }
+        let snapshot = dictionary.value
+        if let resume, readyJob(item.id, owner: accountID) != resume { return }
         cloudStatus[item.id] = nil
         running[item.id] = "Проверка задания"
         defer { running[item.id] = nil }
         do {
             let id: String
-            if let existing = item.jobs[accountID] { id = existing }
-            else {
-                guard let speakers = uploadWithSpeakers, let file = audioURL(item) else { return }
+            if let existing = item.jobs[accountID] {
+                id = existing
+                if resume == id {
+                    try change(item.id) { $0.requestStart(id, owner: accountID, dictionary: snapshot) }
+                }
+            } else {
+                guard let speakers, let file = audioURL(item) else { return }
                 running[item.id] = "Подготовка звука"
                 id = try await AudioImport.withUploadAudio(from: file) { audio in
                     guard self.account?.accessToken == account.accessToken else { throw CancellationError() }
@@ -1226,36 +1258,39 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
                     }
                 }
                 guard self.account?.accessToken == account.accessToken else { return }
-                try change(item.id) { $0.jobs[account.accountId] = id }
+                try change(item.id) { $0.requestStart(id, owner: accountID, dictionary: snapshot) }
             }
-            if let confirmed {
-                try await cloud.start(id, account: account, dictionary: confirmed.dictionary)
-            }
-            // Save the job before the first status request. A reconnect
-            // continues polling the same job and preserves its quote.
             for _ in 0..<90 {
                 guard self.account?.accessToken == account.accessToken else { return }
                 let job = try await cloud.job(id, account: account)
                 guard self.account?.accessToken == account.accessToken,
-                      self.item(item.id)?.jobs[accountID] == id else { return }
+                      self.item(item.id)?.jobs[accountID] == id, job.jobId == id else { return }
                 switch job.state {
                 case "done":
                     let result = try await cloud.document(id, account: account)
                     guard self.account?.accessToken == account.accessToken else { return }
                     try accept(result, account: account, match: item.id)
-                    try change(item.id) { $0.jobs.removeValue(forKey: account.accountId) }
+                    try change(item.id) { $0.clearJob(accountID) }
                     return
                 case "priced":
-                    // A missing price is not a free job. Keep its ID so the
-                    // user can refresh this recording without another upload.
-                    guard let price = job.priceKopecks else {
-                        throw AppError.message("Не удалось получить стоимость. Обновите статус записи.")
+                    guard job.priceKopecks != nil else {
+                        throw AppError.message("Задание ещё не готово. Проверьте статус позже.")
                     }
-                    cloudStatus[item.id] = .priced(Quote(id: item.id, accountID: accountID, job: id,
-                                                         price: price, dictionary: dictionary.value))
-                    return
+                    // Удаляем разрешение в том же атомарном индексе ДО POST.
+                    // Если пропал ответ или приложение закрыто, повторный GET
+                    // не запустит задание второй раз. Нулевая цена допустима.
+                    var requested: TranscriptionDictionary?
+                    try change(item.id) { row in
+                        if row.deletedAt == nil { requested = row.takeStart(id, owner: accountID) }
+                    }
+                    guard let requested else {
+                        cloudStatus[item.id] = .ready(id)
+                        return
+                    }
+                    running[item.id] = "Запускаем расшифровку…"
+                    try await cloud.start(id, account: account, dictionary: requested)
                 case "failed", "cancelled":
-                    try change(item.id) { $0.jobs.removeValue(forKey: account.accountId) }
+                    try change(item.id) { $0.clearJob(accountID) }
                     throw AppError.message(job.message)
                 default:
                     running[item.id] = job.message
@@ -1268,10 +1303,9 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         } catch {
             guard self.account?.accessToken == account.accessToken else { return }
             if let failure = error as? HTTPFailure, failure.status == 404,
-               confirmed == nil, item.jobs[account.accountId] != nil {
+               item.jobs[account.accountId] != nil {
                 // A stale local job is cleared after the server disowns it.
-                // A confirmation failure never causes a second upload.
-                report { try change(item.id) { $0.jobs.removeValue(forKey: account.accountId) } }
+                report { try change(item.id) { $0.clearJob(accountID) } }
             }
             cloudStatus[item.id] = .message(error.localizedDescription)
         }
