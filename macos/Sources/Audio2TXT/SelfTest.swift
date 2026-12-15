@@ -39,6 +39,25 @@ enum SelfTest {
               libraryWindowFrame(clipped, in: builtIn, center: false).origin == builtIn.origin else {
             throw AppError.message("Окно библиотеки осталось за пределами выбранного экрана.")
         }
+
+        let suite = "Audio2TXT.WindowRestoreTest." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settingsWindow = UpdateWindowState(showsSettings: true, wasActive: false)
+        UpdateWindowState.save(settingsWindow, beforeExiting: "38", to: defaults)
+        guard UpdateWindowState.take(afterInstalling: "39", from: defaults) == settingsWindow,
+              UpdateWindowState.take(afterInstalling: "39", from: defaults) == nil else {
+            throw AppError.message("Окно после обновления должно открываться один раз.")
+        }
+        UpdateWindowState.save(settingsWindow, beforeExiting: "39", to: defaults)
+        guard UpdateWindowState.take(afterInstalling: "39", from: defaults) == nil else {
+            throw AppError.message("Обычный перезапуск не должен открывать библиотеку.")
+        }
+        UpdateWindowState.save(settingsWindow, beforeExiting: "39", to: defaults)
+        UpdateWindowState.save(nil, beforeExiting: "39", to: defaults)
+        guard UpdateWindowState.take(afterInstalling: "40", from: defaults) == nil else {
+            throw AppError.message("Закрытое окно не должно появляться после обновления.")
+        }
     }
 
     static func run() throws {

@@ -121,9 +121,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             Task { @MainActor in self?.updateIcon() }
         }
         let defaults = UserDefaults.standard
-        // Existing users can launch into the menu bar as before. Recording
-        // permissions are requested when they choose to record or configure it.
-        if !defaults.bool(forKey: "openedLibrary") { showLibrary() }
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        if let build, let window = UpdateWindowState.take(afterInstalling: build, from: defaults) {
+            mainNavigation.showsSettings = window.showsSettings
+            showMain(takingFocus: window.wasActive)
+        } else if !defaults.bool(forKey: "openedLibrary") {
+            // Existing users can launch into the menu bar as before.
+            // Recording permissions are requested when they choose to record or configure it.
+            showLibrary()
+        }
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -181,6 +187,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         if model.isRecording { showCapture() }
         return .terminateCancel
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        guard let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String else { return }
+        // Sparkle normally asks AppKit to terminate. Save here so this also
+        // covers the “install on quit” action and a manual DMG replacement.
+        // An ordinary quit and launch with the same build stays in the menu bar.
+        // The Dock policy follows opening and closing the main window, even
+        // when macOS hides or minimizes it, or displays another Space.
+        let window = NSApp.activationPolicy() == .regular ?
+            UpdateWindowState(showsSettings: mainNavigation.showsSettings, wasActive: NSApp.isActive) : nil
+        UpdateWindowState.save(window, beforeExiting: build, to: .standard)
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -396,7 +414,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main
     }
 
-    private func showMain(on requestedScreen: NSScreen? = nil) {
+    private func showMain(on requestedScreen: NSScreen? = nil, takingFocus: Bool = true) {
         if main == nil {
             let frame = NSRect(x: 0, y: 0, width: 1100, height: 690)
             let window = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .resizable, .miniaturizable],
@@ -433,7 +451,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let frame = libraryWindowFrame(main.frame, in: screen.visibleFrame, center: main.screen != screen)
             if frame != main.frame { main.setFrame(frame, display: false) }
         }
-        bringForward(main)
+        if takingFocus {
+            bringForward(main)
+        } else {
+            // A background update should restore the window without
+            // making the user's current app lose keyboard focus.
+            main.orderFrontRegardless()
+        }
         // Настройки встроены в то же окно, поэтому при переходе между
         // страницами AppKit может не сообщить об изменении видимости.
         updateLibraryVisibility()
