@@ -24,7 +24,10 @@ for channel in github mirror; do
         previous="$release/previous/$channel-$feed"
         curl -fsSL --retry 2 --max-time 25 "$origin/$feed" -o "$previous"
         old_build=$(xmllint --xpath 'string(//*[local-name()="version"][1])' "$previous")
-        if [[ ! "$old_build" =~ ^[1-9][0-9]*$ || "$build" -le "$old_build" ]]; then
+        # The rehearsal uses the same signing path with the current version.
+        # GitHub never runs the publish job for a rehearsal.
+        if [[ ! "$old_build" =~ ^[1-9][0-9]*$ ]] ||
+           [[ "${AUDIO2TXT_VERIFY_SIGNING:-false}" != true && "$build" -le "$old_build" ]]; then
             printf '%s %s already serves build %s. Increase CFBundleVersion before release.\n' "$channel" "$feed" "$old_build" >&2
             exit 1
         fi
