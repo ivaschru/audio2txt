@@ -433,9 +433,10 @@ function populateCues(root,row,doc) {
         const name = doc.speakers[speaker] || "";
         if (filter && !(name+" "+text).toLocaleLowerCase("ru").includes(filter)) continue;
         count++;
-        // В режиме чтения один таймкод ведёт к началу всего абзаца.
+        // У всей реплики один таймкод. Без аудио он служит только подписью.
         const stamp = row.audio ? btn(clock(start),"stamp numeric",
             ()=>native("play",{id:row.id,position:start})) : el("span","numeric",clock(start));
+        if (row.audio) stamp.title = "Слушать с начала реплики";
         fragment.append(el("div","cue",el("div","row cue-meta",stamp,
             name ? el("b",null,name) : null),el("p",null,text)));
     }
@@ -446,7 +447,7 @@ function documentPanel(row) {
     if (!row.document) return null;
     const doc = alternative && row.alternative ? row.alternative : row.document;
     const cues = el("div","transcript");
-    // Поиск по готовому абзацу находит и фразы на стыке двух реплик.
+    // Поиск по целой реплике находит фразы на стыке исходных фрагментов.
     populateCues(cues,row,doc);
     const exportBtn = btn("Экспорт","circle",()=>show("export",{row}),"share",true);
     const panel = el("section","stack",el("div","row spread",el("h2",null,"Расшифровка"),exportBtn));

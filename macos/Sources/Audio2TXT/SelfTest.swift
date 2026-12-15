@@ -1020,7 +1020,7 @@ enum SelfTest {
               rows.flatMap(\.cues) == document.cues,
               rows[0].cues.map(\.start) == [0, 15_021],
               rows[2].cues.map(\.start) == [19_000, 23_000] else {
-            throw AppError.message("Неверные границы абзацев или потеряны таймкоды.")
+            throw AppError.message("Неверные границы реплик или потеряны таймкоды.")
         }
 
         // У ручной версии должны сохраниться оба интервала даже при

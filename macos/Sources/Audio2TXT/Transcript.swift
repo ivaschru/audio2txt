@@ -41,7 +41,7 @@ extension Transcript {
     struct ReadingParagraph {
         let cues: ArraySlice<Cue>
         let text: String
-        // Каждый абзац создаётся из непустого среза, а начало первого
+        // Каждая реплика создаётся из непустого среза, а начало первого
         // фрагмента — общая точка перехода в плеере и экспорте.
         var start: Int { cues[cues.startIndex].start }
         var speaker: String? { cues.first?.speaker }
@@ -105,7 +105,7 @@ extension Transcript {
                 }
             }
             // Срез удерживает исходные метки. Соединяем строки ровно один
-            // раз на абзац, даже если монолог длинный и без пунктуации.
+            // раз на реплику, даже если монолог длинный и без пунктуации.
             let parts = cues[first...index]
             result.append(ReadingParagraph(cues: parts, text: parts.map {
                 $0.text.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -482,6 +482,7 @@ private struct TranscriptReadingView: View {
                                 Button { library.play(item, from: seconds) } label: {
                                     Text(clock(seconds)).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                                 }.font(.caption.monospacedDigit().weight(.semibold))
+                                    .accessibilityHint("Слушать с начала реплики")
                             } else {
                                 Text(clock(seconds)).font(.caption.monospacedDigit())
                             }
@@ -492,7 +493,7 @@ private struct TranscriptReadingView: View {
                 }
             }
         }
-        // Плеер обновляется чаще документа. Строим абзацы при замене текста,
+        // Плеер обновляется чаще документа. Собираем реплики при замене текста,
         // включая переключение между локальной и облачной версиями.
         .onChange(of: transcript, initial: true) { _, value in
             paragraphs = value.readingParagraphs

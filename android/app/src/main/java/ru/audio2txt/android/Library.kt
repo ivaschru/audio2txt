@@ -28,7 +28,7 @@ private fun <T> JSONArray.list(read: (Int) -> T): List<T> = List(length(), read)
 data class Transcript(val speakers: Map<String, String>, val cues: List<Cue>) {
     fun json() = obj("speakers" to JSONObject(speakers), "cues" to JSONArray(cues.map { it.json() }))
     // Одинаковая проекция для карточки, поиска, буфера и всех экспортов.
-    // Сравниваем соседние исходные интервалы, а не конец всего абзаца.
+    // Для паузы важны границы соседних фрагментов. Конец всей реплики может быть позже.
     // При вложенных репликах конец субтитра должен покрывать их все.
     fun paragraphs(): Transcript {
         // Даже если два соседа имеют одну метку, в диалоге короткое

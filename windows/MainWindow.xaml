@@ -137,7 +137,7 @@
                         </WrapPanel>
                     </StackPanel>
                     <ListBox x:Name="TranscriptRows" Background="{DynamicResource Paper}" MouseDoubleClick="CueClick"
-                             KeyDown="CueKey" AutomationProperties.Name="Абзацы расшифровки"
+                             KeyDown="CueKey" AutomationProperties.Name="Реплики расшифровки"
                              ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                         <ListBox.ItemTemplate>
                             <DataTemplate>
@@ -148,7 +148,7 @@
                                         <Button DataContext="{Binding Segment}" Content="{Binding Time}" Click="TimeClick"
                                                 Padding="6,3" Margin="6,0,0,0" HorizontalAlignment="Left"
                                                 FontSize="{DynamicResource SmallSize}" Foreground="{DynamicResource Accent}"
-                                                ToolTip="Воспроизвести с начала абзаца"/>
+                                                ToolTip="Слушать с начала реплики"/>
                                     </DockPanel>
                                     <TextBlock Text="{Binding Text}" TextWrapping="Wrap"/>
                                 </StackPanel>

@@ -229,7 +229,7 @@ internal static class SelfTest
         if (rows.Length != 8 || rows[0].Speaker != "Иван" || rows[0].Text != "Говорил с ним вчера." ||
             !rows.Select(row => row.Segment.Start).SequenceEqual(before.Take(1).Concat(before.Skip(3)).Select(c => c.Start)) ||
             !document.Cues.SequenceEqual(before))
-            throw new InvalidDataException("Границы абзацев или исходные таймкоды не сохранились.");
+            throw new InvalidDataException("Границы реплик или исходные таймкоды не сохранились.");
 
         // Старая машинная расшифровка может содержать имена, которые ни
         // разу не встречаются в репликах. Учитываем только реальные метки.
@@ -277,7 +277,7 @@ internal static class SelfTest
         ]);
         if (TranscriptExport.Plain(doc, true, true) != "[00:00:00.500] Иван: Говорил с ним.\n" ||
             ReadingParagraph.From(doc, true).Count() != 2)
-            throw new InvalidDataException("Абзацы не совпали с буфером обмена или ручным делением.");
+            throw new InvalidDataException("Реплики не совпали с буфером обмена или ручным делением.");
 
         foreach (var edited in new[] { false, true })
         {
@@ -296,7 +296,7 @@ internal static class SelfTest
                 }
                 else if (output.Contains("00:00:15") != edited || output.Contains("Говорил с ним.") == edited ||
                     ext != "txt" && !output.Contains("00:00:16" + (ext == "srt" ? "," : ".") + "500"))
-                    throw new InvalidDataException("Неверные границы абзаца " + ext);
+                    throw new InvalidDataException("Неверные границы реплики " + ext);
             }
         }
         if (doc.Cues.Count != 2) throw new InvalidDataException("Экспорт изменил исходную разметку.");
@@ -346,7 +346,7 @@ internal static class SelfTest
                 json.RootElement.GetProperty("cues")[0].GetProperty("speaker").ValueKind != JsonValueKind.Null ||
                 json.RootElement.GetProperty("cues")[119].GetProperty("start_ms").GetInt32() != 142800)
                 throw new InvalidDataException("JSON неверно учитывает настройки экспорта.");
-            if (report is not null) File.WriteAllText(report, "Перемотка, абзацы, библиотека и экспорт 120 реплик прошли проверку.");
+            if (report is not null) File.WriteAllText(report, "Проверены перемотка, границы реплик, библиотека и экспорт 120 реплик.");
         }
         finally
         {

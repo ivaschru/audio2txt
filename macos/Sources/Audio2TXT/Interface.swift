@@ -693,7 +693,7 @@ private struct CabinetStatusMark: View {
 private enum TextTab { case local, cabinet }
 
 // Плеер обновляет библиотеку десять раз в секунду. Панель не наблюдает
-// за позицией плеера, поэтому пересобирает абзацы только при изменении
+// за позицией плеера, поэтому пересобирает реплики только при изменении
 // своих входных данных. При смене версии текст и его метки меняются вместе.
 private struct TranscriptPanel: View {
     let model: Library
@@ -710,7 +710,7 @@ private struct TranscriptPanel: View {
             HStack {
                 Text("Расшифровка").audioFont(.section, weight: .semibold)
                     .accessibilityAddTraits(.isHeader)
-                Text("· Абзацев: \(paragraphs.count)").audioFont(.callout).foregroundStyle(secondary)
+                Text("· Реплик: \(paragraphs.count)").audioFont(.callout).foregroundStyle(secondary)
                 Spacer()
                 exportMenu(text, item: item)
             }
@@ -772,12 +772,12 @@ private struct TranscriptParagraphRow: View {
                         .audioFont(.caption, weight: .semibold).foregroundStyle(positive)
                         .lineLimit(1)
                 }
-                // В заголовке показываем только начало абзаца. При переходе
+                // В заголовке показываем только начало реплики. При переходе
                 // используем точное время, даже если на экране целые секунды.
                 let time = Double(paragraph.start) / 1000
                 if hasAudio {
                     Button(clockLabel(time)) { seek(time) }
-                        .buttonStyle(ActionButtonStyle(.timestamp)).help("Слушать с начала абзаца")
+                        .buttonStyle(ActionButtonStyle(.timestamp)).help("Слушать с начала реплики")
                         .monospacedDigit().fixedSize()
                 } else {
                     Text(clockLabel(time)).audioFont(.callout).foregroundStyle(secondary)

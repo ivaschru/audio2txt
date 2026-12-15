@@ -297,8 +297,8 @@ async function main() {
         assert.equal(await page.locator("img").count(),0);
         await button("00:02").click();
         assert.equal(await page.evaluate(()=>commands.at(-1).position),2300);
-        // Объединение реплик на стороне Kotlin проверяет LibraryTest.
-        // WebView получает уже готовые абзацы, как при экспорте.
+        // Объединение фрагментов на стороне Kotlin проверяет LibraryTest.
+        // WebView получает уже готовые реплики, как при экспорте.
         const joined = {speakers:{a:"Анна"},cues:[
             {start:0,end:21000,speaker:"a",text:"Говорили с ним вчера."}
         ]};
@@ -310,6 +310,7 @@ async function main() {
         await findText.fill("С НИМ");
         assert.equal(await blocks.count(),1);
         assert.deepEqual(await page.locator(".cue-meta button").allTextContents(),["00:00"]);
+        assert.equal(await button("00:00").getAttribute("title"),"Слушать с начала реплики");
         await button("00:00").click();
         assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"play",id:row.id,position:0});
         await button("Из кабинета").click();
