@@ -40,6 +40,7 @@ public partial class MainWindow : Window
     private CaptureWindow? captureWindow;
     private Recording? playing;
     private Transcript? displayedDocument;
+    private ReadingParagraph? sounding;
     private bool isPlaying;
     private bool changingPlayer;
     private bool rendering;
@@ -275,6 +276,20 @@ public partial class MainWindow : Window
         if (ReferenceEquals(displayedDocument, document)) return;
         displayedDocument = document;
         TranscriptRows.ItemsSource = document is null ? null : ReadingParagraph.From(document, Edited).ToArray();
+        HighlightPlayback(player.Position);
+    }
+
+    private void HighlightPlayback(TimeSpan position)
+    {
+        // Пока открывается файл или ползунок захвачен, звук приостановлен.
+        // Не меняем SelectedItem и фокус при смене звучащей реплики.
+        var next = isPlaying && !scrub.Dragging && !scrub.Pending.HasValue &&
+                   TranscriptRows.ItemsSource is ReadingParagraph[] rows
+            ? ReadingParagraph.PlayingAt(rows, position.TotalMilliseconds) : null;
+        if (ReferenceEquals(sounding, next)) return;
+        sounding?.SetPlaying(false);
+        sounding = next;
+        sounding?.SetPlaying(true);
     }
 
     private void TextModeChanged(object sender, SelectionChangedEventArgs e)
@@ -405,6 +420,7 @@ public partial class MainWindow : Window
         Seek.Value = position.TotalSeconds;
         changingPlayer = false;
         PlayTime.Text = Clock(position) + " / " + Clock(duration);
+        HighlightPlayback(position);
     }
 
     private static string Clock(TimeSpan time) => time.TotalHours < 1 ? time.ToString(@"mm\:ss")
@@ -431,6 +447,7 @@ public partial class MainWindow : Window
         if (isPlaying) player.Pause(); else PlayWhenReady();
         isPlaying = !isPlaying;
         PlayButton.Content = isPlaying ? "Пауза" : "Воспроизвести";
+        HighlightPlayback(player.Position);
     }
 
     private void PlayWhenReady()
@@ -448,7 +465,11 @@ public partial class MainWindow : Window
         scrub.Change(position);
     }
 
-    private void SeekStarted(object sender, DragStartedEventArgs e) => scrub.Begin(isPlaying);
+    private void SeekStarted(object sender, DragStartedEventArgs e)
+    {
+        scrub.Begin(isPlaying);
+        HighlightPlayback(player.Position);
+    }
 
     private void SeekCompleted(object sender, DragCompletedEventArgs e)
     {
@@ -465,6 +486,7 @@ public partial class MainWindow : Window
         if (playing is null && !OpenPlayer()) return;
         if (player.NaturalDuration.HasTimeSpan) player.Position = position;
         else scrub.Pending = position;
+        HighlightPlayback(position);
     }
     private void TimeClick(object sender, RoutedEventArgs e)
     {
@@ -495,6 +517,7 @@ public partial class MainWindow : Window
             PlayWhenReady();
             isPlaying = true;
             PlayButton.Content = "Пауза";
+            HighlightPlayback(TimeSpan.FromMilliseconds(cue.Start));
         }
     }
 

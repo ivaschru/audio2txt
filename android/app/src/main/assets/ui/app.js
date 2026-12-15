@@ -347,6 +347,7 @@ function drawMeters() {
     }
     if (state.selected) {
         const p = state.player?.id === state.selected.id ? state.player : null;
+        $("transcript")?.showPosition(p?.playing ? p.position : null);
         const slider = $("seek");
         if (slider && !drag) {
             slider.max = p?.duration || state.selected.duration || 1;
@@ -429,7 +430,10 @@ function populateCues(root,row,doc) {
     const filter = transcriptQuery.trim().toLocaleLowerCase("ru");
     let count = 0;
     const fragment = document.createDocumentFragment();
-    for (const {speaker,start,text} of doc.cues) {
+    // Индексы исходного документа сохраняются после поиска. Если нужная
+    // строка скрыта, не подсвечиваем соседнюю даже при наложении реплик.
+    const rows = [];
+    for (const [index,{speaker,start,text}] of doc.cues.entries()) {
         const name = doc.speakers[speaker] || "";
         if (filter && !(name+" "+text).toLocaleLowerCase("ru").includes(filter)) continue;
         count++;
@@ -437,16 +441,36 @@ function populateCues(root,row,doc) {
         const stamp = row.audio ? btn(clock(start),"stamp numeric",
             ()=>native("play",{id:row.id,position:start})) : el("span","numeric",clock(start));
         if (row.audio) stamp.title = "Слушать с начала реплики";
-        fragment.append(el("div","cue",el("div","row cue-meta",stamp,
-            name ? el("b",null,name) : null),el("p",null,text)));
+        rows[index] = el("div","cue",el("div","row cue-meta",stamp,
+            name ? el("b",null,name) : null),el("p",null,text));
+        fragment.append(rows[index]);
     }
     if (!count) fragment.append(el("p","muted","Ничего не найдено"));
     root.replaceChildren(fragment);
+    // WebView получает время в миллисекундах. На тиках плеера меняем
+    // только класс двух строк, не трогая поиск, выделение и прокрутку.
+    let current;
+    root.showPosition = time => {
+        let next;
+        if (time != null) {
+            for (let i = doc.cues.length - 1; i >= 0; --i) {
+                const cue = doc.cues[i];
+                if (cue.start <= time && time < cue.end) { next = rows[i]; break; }
+            }
+        }
+        if (current === next) return;
+        current?.classList.remove("playing");
+        next?.classList.add("playing");
+        current = next;
+    };
+    const p = state.player;
+    root.showPosition(p?.id === row.id && p.playing ? p.position : null);
 }
 function documentPanel(row) {
     if (!row.document) return null;
     const doc = alternative && row.alternative ? row.alternative : row.document;
     const cues = el("div","transcript");
+    cues.id = "transcript";
     // Поиск по целой реплике находит фразы на стыке исходных фрагментов.
     populateCues(cues,row,doc);
     const exportBtn = btn("Экспорт","circle",()=>show("export",{row}),"share",true);

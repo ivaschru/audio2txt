@@ -335,6 +335,24 @@ async function main() {
             {start:0,end:15000,speaker:"a",text:"Говорили с"},
             {start:15040,end:21000,speaker:"a",text:"ним вчера."}
         ]};
+        await render({...empty,rows:[row],selected:{...full,document:manual},player:playback});
+        const current = page.locator(".cue.playing p");
+        assert.deepEqual(await current.allTextContents(),["Говорили с"]);
+        await tick({...playback,position:15000});
+        assert.equal(await current.count(),0);
+        await tick({...playback,position:15040});
+        assert.deepEqual(await current.allTextContents(),["ним вчера."]);
+        await findText.fill("вчера");
+        assert.deepEqual(await current.allTextContents(),["ним вчера."]);
+        await tick(playback);
+        assert.equal(await current.count(),0);
+        assert.ok(await findText.evaluate(el=>document.activeElement===el));
+        await findText.fill("");
+        assert.deepEqual(await current.allTextContents(),["Говорили с"]);
+        await tick({...playback,playing:false});
+        assert.equal(await current.count(),0);
+        await tick({...playback,id:"other"});
+        assert.equal(await current.count(),0);
         await render({...empty,rows:[row],selected:{...cloudOnly,document:manual}});
         assert.deepEqual(await blocks.allTextContents(),["Говорили с","ним вчера."]);
         assert.equal(await page.locator(".cue-meta button").count(),0);

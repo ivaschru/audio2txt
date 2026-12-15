@@ -27,6 +27,16 @@ struct Transcript: Codable, Equatable, Sendable {
     }
 }
 
+extension Array where Element == Transcript.Cue {
+    // Время плеера задано в секундах. Переводим в них границы, чтобы при
+    // нажатии на таймкод сравнивать те же значения без округления позиции.
+    // В местах наложения берём последнюю подходящую реплику документа.
+    func playingIndex(at seconds: Double?) -> Int? {
+        guard let seconds else { return nil }
+        return lastIndex { Double($0.start) / 1000 <= seconds && seconds < Double($0.end) / 1000 }
+    }
+}
+
 // Оба приложения Apple читают один документ. Для чтения и экспорта объединяем
 // части одной фразы, оставляя исходные интервалы в хранилище и синхронизации.
 extension Transcript {

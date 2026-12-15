@@ -1,10 +1,28 @@
+using System.ComponentModel;
+
 namespace Audio2TXT;
 
 // Для чтения, копирования и экспорта строим одни и те же интервалы.
 // В библиотеке и протоколе синхронизации остаётся исходный документ.
-internal sealed record ReadingParagraph(string Speaker, Cue Segment)
+internal sealed class ReadingParagraph(string speaker, Cue segment) : INotifyPropertyChanged
 {
+    public string Speaker { get; } = speaker;
+    public Cue Segment { get; } = segment;
     public string Text => Segment.Text;
+
+    // Подсветка принадлежит строке представления. При повторном создании
+    // контейнера WPF увидит актуальное состояние, даже если реплика звучала
+    // вне экрана. В документ, экспорт и синхронизацию этот признак не попадает.
+    public event PropertyChangedEventHandler? PropertyChanged;
+    public bool IsPlaying { get; private set; }
+    public void SetPlaying(bool value)
+    {
+        IsPlaying = value;
+        PropertyChanged?.Invoke(this, new(nameof(IsPlaying)));
+    }
+
+    public static ReadingParagraph? PlayingAt(ReadingParagraph[] rows, double milliseconds) =>
+        Array.FindLast(rows, row => row.Segment.Start <= milliseconds && milliseconds < row.Segment.End);
 
     public static IEnumerable<ReadingParagraph> From(Transcript document, bool edited = false) =>
         Segments(document, edited).Select(cue => new ReadingParagraph(document.SpeakerName(cue), cue));

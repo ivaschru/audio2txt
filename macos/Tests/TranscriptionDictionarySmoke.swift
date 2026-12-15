@@ -18,6 +18,16 @@ struct TranscriptionDictionarySmoke {
         let sample = phrase()
         let joined = Transcript.Cue(start: 1680, end: 4760, speaker: "a", text: "Поставь задачу в Fippo.")
         precondition(sample.joinedCues == [joined])
+        // После объединения фраз таймкоды относятся к целой реплике.
+        // В ручной разбивке прежний зазор между фрагментами сохраняется.
+        precondition(sample.joinedCues.playingIndex(at: 3) == 0)
+        precondition(sample.withCabinetVersion(1).joinedCues.playingIndex(at: 3) == nil)
+        let rows = [joined, Transcript.Cue(start: 4001, end: 4400, speaker: "b", text: "Да")]
+        precondition(rows.playingIndex(at: 4.001) == 1)
+        precondition(rows.playingIndex(at: 4.4) == 0)
+        precondition(rows.playingIndex(at: 4.76) == nil)
+        precondition(rows.playingIndex(at: 1.68) == 0)
+        precondition(rows.playingIndex(at: nil) == nil)
         precondition(sample.withCabinetVersion(0).joinedCues == [joined])
         precondition(sample.readingParagraphs.flatMap(\.cues) == sample.cues)
         precondition(phrase(" ЧЕРЕЗ ", right: 5960).readingParagraphs.map(\.text) == ["Поставь задачу ЧЕРЕЗ Fippo."])

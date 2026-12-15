@@ -226,6 +226,11 @@ internal static class SelfTest
         ]);
         var before = document.Cues.ToArray();
         var rows = ReadingParagraph.From(document).ToArray();
+        if (ReadingParagraph.PlayingAt(rows, 15000) != rows[0] ||
+            ReadingParagraph.PlayingAt(rows, 21000) != rows[1] ||
+            ReadingParagraph.PlayingAt(rows, 22000) != null ||
+            ReadingParagraph.PlayingAt(rows, 0) != rows[0])
+            throw new InvalidOperationException("Нарушены границы подсветки при воспроизведении.");
         if (rows.Length != 8 || rows[0].Speaker != "Иван" || rows[0].Text != "Говорил с ним вчера." ||
             !rows.Select(row => row.Segment.Start).SequenceEqual(before.Take(1).Concat(before.Skip(3)).Select(c => c.Start)) ||
             !document.Cues.SequenceEqual(before))

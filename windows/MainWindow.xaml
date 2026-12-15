@@ -141,17 +141,25 @@
                              ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                         <ListBox.ItemTemplate>
                             <DataTemplate>
-                                <StackPanel Margin="0,4,0,6">
-                                    <DockPanel Margin="0,0,0,5">
-                                        <TextBlock Text="{Binding Speaker}" FontWeight="SemiBold" Opacity="0.8"
-                                                   MaxWidth="180" TextWrapping="Wrap" VerticalAlignment="Center"/>
-                                        <Button DataContext="{Binding Segment}" Content="{Binding Time}" Click="TimeClick"
-                                                Padding="6,3" Margin="6,0,0,0" HorizontalAlignment="Left"
-                                                FontSize="{DynamicResource SmallSize}" Foreground="{DynamicResource Accent}"
-                                                ToolTip="Слушать с начала реплики"/>
-                                    </DockPanel>
-                                    <TextBlock Text="{Binding Text}" TextWrapping="Wrap"/>
-                                </StackPanel>
+                                <Border x:Name="Playback" BorderThickness="3,0,0,0" Padding="8,4,8,6" Margin="-9,0">
+                                    <StackPanel>
+                                        <DockPanel Margin="0,0,0,5">
+                                            <TextBlock Text="{Binding Speaker}" FontWeight="SemiBold" Opacity="0.8"
+                                                       MaxWidth="180" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                                            <Button DataContext="{Binding Segment}" Content="{Binding Time}" Click="TimeClick"
+                                                    Padding="6,3" Margin="6,0,0,0" HorizontalAlignment="Left"
+                                                    FontSize="{DynamicResource SmallSize}" Foreground="{DynamicResource Accent}"
+                                                    ToolTip="Слушать с начала реплики"/>
+                                        </DockPanel>
+                                        <TextBlock Text="{Binding Text}" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </Border>
+                                <DataTemplate.Triggers>
+                                    <DataTrigger Binding="{Binding IsPlaying}" Value="True">
+                                        <Setter TargetName="Playback" Property="Background" Value="{DynamicResource Selection}"/>
+                                        <Setter TargetName="Playback" Property="BorderBrush" Value="{DynamicResource Accent}"/>
+                                    </DataTrigger>
+                                </DataTemplate.Triggers>
                             </DataTemplate>
                         </ListBox.ItemTemplate>
                     </ListBox>

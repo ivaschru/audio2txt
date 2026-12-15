@@ -8,6 +8,7 @@ struct TranscriptPanel: View {
     let text: Transcript
     let owner: String
     let renaming: Bool
+    @State private var playing: Int?
     @AppStorage("exportSpeakers") var exportSpeakers = true
     @AppStorage("exportTimes") var exportTimes = false
     @State private var editing = false
@@ -85,7 +86,12 @@ struct TranscriptPanel: View {
                                 }
                             }
                             Divider().padding(.horizontal, 19).opacity(0.75)
-                        }.id(i)
+                        }
+                        .background(playing == i ? accent.opacity(0.12) : Color.clear)
+                        .overlay(alignment: .leading) {
+                            if playing == i { accent.frame(width: 3).allowsHitTesting(false) }
+                        }
+                        .id(i)
                     }
                 }
             }
@@ -98,7 +104,14 @@ struct TranscriptPanel: View {
         }
         .background(TranscriptShortcuts(find: renaming ? nil : openSearch,
                                         undo: undo.isEmpty || searchFocus || renaming ? nil : undoEdit))
+        // На каждом тике работаем с уже собранными репликами. Меняем
+        // только индекс подсветки, не трогая фокус редактора и прокрутку.
+        .onReceive(model.$position.combineLatest(model.$playing)) { time, running in
+            playing = doc.cues.playingIndex(at: running ? time : nil)
+        }
         .onChange(of: doc) {
+            // После слияния или удаления реплики прежний индекс устаревает.
+            playing = doc.cues.playingIndex(at: model.playing ? model.position : nil)
             // An undo snapshot before a pull could otherwise revert somebody
             // else's change. Keep the stack only across our own edits/echoes.
             if !doc.matches(lastChange) && !doc.matches(lastChange?.submitted) {

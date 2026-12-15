@@ -414,10 +414,8 @@ struct LibraryView: View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 14) {
                 let renaming = edited?.id == item.id
-                // The original title keeps its line count and the player stays
-                // in place while editing. Match the rounded field’s vertical
-                // inset in the label and let its leading inset extend into
-                // the margin, so focus never moves the title down or right.
+                // Сохраняем высоту исходного заголовка, в том числе у двух
+                // строк. Плеер не должен двигаться при вводе нового названия.
                 HStack(spacing: 10) {
                     Text(item.title).audioFont(.title, weight: .semibold).lineLimit(2)
                         .padding(.vertical, 4)
@@ -442,8 +440,18 @@ struct LibraryView: View {
                                 if edited?.id == item.id { edited?.title = $0 }
                             }))
                             .audioFont(.title, weight: .semibold)
-                            .textFieldStyle(.roundedBorder)
-                            .padding(.leading, -6)
+                            // Системный roundedBorder в сборке с SDK 15.5
+                            // срезает нижнюю часть крупного текста. Фон рисуем
+                            // за пределами строки, сохраняя отступы заголовка.
+                            .textFieldStyle(.plain)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.vertical, 4)
+                            .background {
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(panel)
+                                    .strokeBorder(focusedRenameID == item.id ? accent : stroke)
+                                    .padding(.horizontal, -6)
+                            }
                             .focused($focusedRenameID, equals: item.id)
                             .task(id: item.id) { focusedRenameID = item.id }
                             .onSubmit { rename(item) }

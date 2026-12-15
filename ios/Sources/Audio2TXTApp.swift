@@ -466,9 +466,11 @@ private struct TranscriptReadingView: View {
     let search: String
     let item: Recording
     let library: Library
-    @State private var paragraphs: [Transcript.ReadingParagraph] = []
+    @State private var paragraphs: [Transcript.Cue] = []
 
     var body: some View {
+        // Выбор до фильтра сохраняет исходные таймкоды при поиске.
+        let playing = paragraphs.playingIndex(at: library.playing == item.id ? library.playbackClock : nil)
         LazyVStack(alignment: .leading, spacing: 0) {
             ForEach(paragraphs.indices, id: \.self) { index in
                 let paragraph = paragraphs[index]
@@ -491,7 +493,16 @@ private struct TranscriptReadingView: View {
                             }
                         }
                         Text(paragraph.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                    }.padding(.vertical, 7)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 7)
+                    .background {
+                        if playing == index {
+                            Palette.accent.opacity(0.12)
+                                .overlay(alignment: .leading) { Palette.accent.frame(width: 3) }
+                                .padding(.horizontal, -10)
+                        }
+                    }
                     Divider().overlay(Palette.stroke)
                 }
             }
@@ -499,7 +510,7 @@ private struct TranscriptReadingView: View {
         // Плеер обновляется чаще документа. Собираем реплики при замене текста,
         // включая переключение между локальной и облачной версиями.
         .onChange(of: transcript, initial: true) { _, value in
-            paragraphs = value.readingParagraphs
+            paragraphs = value.joinedCues
         }
     }
 }
