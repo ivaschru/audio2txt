@@ -436,14 +436,10 @@ struct LibraryView: View {
                 .overlay(alignment: .topLeading) {
                     if renaming {
                         HStack(spacing: 10) {
-                            TextField("Название записи", text: Binding(get: { edited?.title ?? "" }, set: {
+                            RenameField(title: Binding(get: { edited?.title ?? "" }, set: {
                                 if edited?.id == item.id { edited?.title = $0 }
-                            }))
-                            .audioFont(.title, weight: .semibold)
-                            // Системный roundedBorder в сборке с SDK 15.5
-                            // срезает нижнюю часть крупного текста. Фон рисуем
-                            // за пределами строки, сохраняя отступы заголовка.
-                            .textFieldStyle(.plain)
+                            }), save: { rename(item) }, cancel: cancelRename)
+                            .frame(maxWidth: .infinity)
                             .fixedSize(horizontal: false, vertical: true)
                             .padding(.vertical, 4)
                             .background {
@@ -452,10 +448,9 @@ struct LibraryView: View {
                                     .strokeBorder(focusedRenameID == item.id ? accent : stroke)
                                     .padding(.horizontal, -6)
                             }
+                            .id(item.id)
                             .focused($focusedRenameID, equals: item.id)
                             .task(id: item.id) { focusedRenameID = item.id }
-                            .onSubmit { rename(item) }
-                            .onExitCommand(perform: cancelRename)
                             Button("Сохранить") { rename(item) }
                                 .buttonStyle(ActionButtonStyle(.primary)).keyboardShortcut(.return)
                             Button(action: cancelRename) { Image(systemName: "xmark") }

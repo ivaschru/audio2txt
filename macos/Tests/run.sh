@@ -13,7 +13,7 @@ xcrun swiftc -parse-as-library Sources/Audio2TXT/LibrarySync.swift Tests/Library
     -o .build/smoke/LibrarySyncSmoke
 .build/smoke/LibrarySyncSmoke
 xcrun swiftc -parse-as-library Sources/Audio2TXT/ApplicationMenu.swift Sources/Audio2TXT/NativeActionMenu.swift \
-    Tests/MenuSmoke.swift \
+    Sources/Audio2TXT/{Preferences,RenameField}.swift Tests/MenuSmoke.swift \
     -o .build/smoke/MenuSmoke
 .build/smoke/MenuSmoke
 xcrun swiftc -parse-as-library Sources/Audio2TXT/AudioImport.swift Tests/ImportSmoke.swift \

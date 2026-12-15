@@ -29,6 +29,7 @@ struct MenuSmoke {
                 try await run()
                 try await checkRowMenus()
                 try await checkAppShortcuts()
+                try await checkRenameField()
                 print("Native menu smoke passed.")
                 exit(0)
             } catch {
@@ -55,6 +56,49 @@ struct MenuSmoke {
         guard first !== second,
               !second.items.contains(where: { $0.title == "Первый пункт" }) else {
             throw Failure("Native menu kept a previous SwiftUI snapshot.")
+        }
+    }
+
+    // В коротком поле видна вся высота шрифта даже при выделении текста
+    // длиннее окна. Проверяем реальные размеры редактора, а не только
+    // высоту внешней рамки, которая раньше скрывала нижние части букв.
+    @MainActor
+    private static func checkRenameField() async throws {
+        let name = "Друзья_запись с длинным названием для проверки прокрутки"
+        for scale in AudioTextScale.allCases {
+            let field = RenameField(title: .constant(name), save: {}, cancel: {})
+                .environment(\.audioTextScale, scale)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, 4)
+            let host = NSHostingView(rootView: field)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 280, height: 80),
+                                  styleMask: [.titled], backing: .buffered, defer: false)
+            window.contentView = host
+            window.orderFront(nil)
+            defer { window.orderOut(nil) }
+
+            func findEditor(_ view: NSView) -> NSTextView? {
+                if let text = view as? NSTextView { return text }
+                return view.subviews.lazy.compactMap { findEditor($0) }.first
+            }
+            host.layoutSubtreeIfNeeded()
+            guard let editor = findEditor(host), let layout = editor.layoutManager,
+                  let container = editor.textContainer else { throw Failure("Поле названия не открыто.") }
+            window.makeFirstResponder(editor)
+            editor.selectAll(nil)
+            layout.ensureLayout(for: container)
+            let line = layout.usedRect(for: container)
+            guard line.width > editor.visibleRect.width, editor.visibleRect.minX == 0,
+                  editor.visibleRect.height >= line.height,
+                  editor.font?.pointSize == scale.size(CGFloat(AudioTextRole.title.rawValue)) else {
+                throw Failure("Положение или высота выделенного названия изменились при масштабе \(scale).")
+            }
+            editor.moveToEndOfDocument(nil)
+            editor.insertText("_конец", replacementRange: editor.selectedRange())
+            try await Task.sleep(for: .milliseconds(80))
+            guard editor.visibleRect.minX > 0, editor.string.hasSuffix("_конец") else {
+                throw Failure("При вводе поле не прокрутилось к концу названия.")
+            }
         }
     }
 
