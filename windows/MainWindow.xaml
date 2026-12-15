@@ -169,6 +169,8 @@
         <ContentControl Grid.RowSpan="2" x:Name="SettingsView" Visibility="Collapsed"
                         HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"/>
         <DockPanel Grid.Row="2" Margin="16,6,16,9">
+            <Button x:Name="CancelModelDownload" DockPanel.Dock="Right" Visibility="Collapsed"
+                    Content="Отменить загрузку" Margin="10,0,0,0" Padding="10,4"/>
             <ProgressBar x:Name="JobProgress" Visibility="Collapsed" Width="110" Height="6" Maximum="100"
                          Foreground="{DynamicResource Accent}" Margin="0,0,10,0"/>
             <TextBlock x:Name="StatusText" MinHeight="19" Foreground="{DynamicResource Secondary}" FontSize="{DynamicResource SmallSize}"

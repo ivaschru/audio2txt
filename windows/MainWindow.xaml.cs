@@ -81,6 +81,17 @@ public partial class MainWindow : Window
         PreviewMouseDown += CloseOutsideSwipe;
         Activated += (_, _) => { if (library.Preferences.Theme == "Системная") App.Theme(library.Preferences); };
         SizeChanged += (_, _) => { if (Tour.IsVisible) DrawHint(); };
+        CancelModelDownload.Click += (_, _) =>
+        {
+            CancelModelDownload.IsEnabled = false;
+            engine.CancelModelDownload();
+        };
+        engine.ModelDownloadChanged += active =>
+        {
+            CancelModelDownload.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+            CancelModelDownload.IsEnabled = active;
+            if (!active) JobProgress.Visibility = Visibility.Collapsed;
+        };
         engine.Changed += progress =>
         {
             JobProgress.Visibility = progress.Percent >= 100 ? Visibility.Collapsed : Visibility.Visible;

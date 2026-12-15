@@ -5,16 +5,23 @@ import java.io.IOException
 import java.io.RandomAccessFile
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import okhttp3.Call
+import okhttp3.Response
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
-fun File.sha256(): String {
+fun File.sha256(checkActive: () -> Unit = {}): String {
     val digest = MessageDigest.getInstance("SHA-256")
     inputStream().buffered().use { input ->
         val buffer = ByteArray(256 * 1024)
         while (true) {
+            checkActive()
             val n = input.read(buffer)
             if (n == -1) break
             digest.update(buffer,0,n)
@@ -40,7 +47,8 @@ internal fun modelDownloadProgress(bytes: Long, total: Long): Work {
 /** Files are published into a private, versioned directory by atomic rename
  * only after the actual digest matches. The runtime cannot request a generic
  * path. A changed model release gets a different directory and checksum. */
-class Models(private val root: File) {
+class Models(private val root: File,
+             private val http: Call.Factory = OkHttpClient.Builder().readTimeout(90,TimeUnit.SECONDS).build()) {
     private data class Weight(val path: String, val size: Long, val sha: String)
     private val giga = "gigaam-weight-only-27/"
     private val nemo = "nemotron-353b6f8/"
@@ -58,12 +66,31 @@ class Models(private val root: File) {
         Weight("convtasnet-da50e0f/convtasnet_16k.onnx",20154131,"22185d8e13bf5251c0eeab09e52099ac76c063cd9a5e5df1f5c242f535f6f151")
     )
     private val all = recognition + voices
-    private val http = OkHttpClient.Builder().readTimeout(90,TimeUnit.SECONDS).build()
     private fun present(w: Weight) = File(root,w.path).length() == w.size
     fun ready(speakers: Boolean) = (if (speakers) all else recognition).all(::present)
     internal fun speechModel(name: String): File =
         asset(giga + name) ?: throw IOException("Файл локальной модели GigaAM недоступен.")
     fun asset(path: String): File? = all.firstOrNull { it.path == path && present(it) }?.let { File(root,it.path) }
+
+    // execute и read блокируют поток ввода-вывода даже после отмены Job.
+    // Подписываемся до первого чтения. Дочерняя корутина закрывает именно
+    // этот запрос, а служба дождётся выхода из use перед повторной загрузкой.
+    private suspend fun Call.readModel(consume: (Response) -> Unit) = coroutineScope {
+        val call = this@readModel
+        val watcher = launch(start = CoroutineStart.UNDISPATCHED) {
+            try { awaitCancellation() } finally { call.cancel() }
+        }
+        try {
+            call.execute().use(consume)
+        } catch (failure: IOException) {
+            // OkHttp сообщает о закрытом сокете как об ошибке ввода-вывода.
+            // Отмена пользователем не должна показывать сетевую ошибку.
+            ensureActive()
+            throw failure
+        } finally {
+            watcher.cancel()
+        }
+    }
 
     /** Resume incomplete downloads after cancellation, including when a CDN
      * ignores Range and returns the full object. Never append a 200 response.
@@ -94,7 +121,7 @@ class Models(private val root: File) {
                     .header("Accept-Encoding","identity").apply {
                         if (offset > 0) header("Range","bytes=$offset-")
                     }.build()
-                http.newCall(request).execute().use { response ->
+                http.newCall(request).readModel { response ->
                     if (!response.isSuccessful) throw IOException("Не удалось скачать модель. Код HTTP " + response.code)
                     val from = if (response.code == 206) offset else 0L
                     if (response.code == 206 && response.header("Content-Range")?.startsWith("bytes $from-") != true)
@@ -115,14 +142,17 @@ class Models(private val root: File) {
                     }
                 }
             }
+            context.ensureActive()
             if (temp.length() < weight.size) throw IOException("Загрузка прервалась. Продолжите её в настройках.")
-            if (temp.sha256() != weight.sha) {
+            if (temp.sha256 { context.ensureActive() } != weight.sha) {
                 temp.delete()
                 throw IOException("Модель не прошла проверку. Скачайте её снова.")
             }
+            context.ensureActive()
             dest.replaceWith(temp)
             done += weight.size
         }
+        context.ensureActive()
         report("Модели готовы", 100)
     }
 }

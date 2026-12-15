@@ -117,6 +117,7 @@ struct ModelStore: Sendable {
         defer { session.finishTasksAndInvalidate() }
 
         for (index, (weight, size)) in plan.enumerated() {
+            try Task.checkCancellation()
             let fileNumber = "\(index + 1) из \(weights.count)"
             let path = location(weight)
             try manager.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -139,6 +140,7 @@ struct ModelStore: Sendable {
             }
             for (attempt, source) in urls.enumerated() {
                 do {
+                    try Task.checkCancellation()
                     let url = URL(string: source)!
                     let start = ModelActivity(receivedBytes: done, totalBytes: total,
                         detail: attempt == 0 ? nil : "Повторная загрузка файла \(fileNumber)")
@@ -155,6 +157,7 @@ struct ModelStore: Sendable {
                     guard try Self.hash(file) == weight.sha256 else {
                         throw AppError.message("Контрольная сумма \(weight.file) не совпала.")
                     }
+                    try Task.checkCancellation()
                     // A marker is written only after an intact model is moved
                     // into place. A failed transfer cannot masquerade as offline readiness.
                     if manager.fileExists(atPath: path.path) { _ = try manager.replaceItemAt(path, withItemAt: file) }
@@ -174,7 +177,10 @@ struct ModelStore: Sendable {
         let source = try FileHandle(forReadingFrom: file)
         defer { try? source.close() }
         var digest = SHA256()
-        while let block = try source.read(upToCount: 1 << 20), !block.isEmpty { digest.update(data: block) }
+        while let block = try source.read(upToCount: 1 << 20), !block.isEmpty {
+            try Task.checkCancellation()
+            digest.update(data: block)
+        }
         return digest.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }

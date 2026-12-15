@@ -502,7 +502,7 @@ function progressCard(work) {
     if (work.percent >= 0) p.value=work.percent;
     const text = progressLabel(work);
     return el("div","panel",el("small","muted",text),p,
-        work.cancel ? call("cancelWork",{ticket:work.ticket},"Остановить","quiet small-row") : null);
+        work.cancel ? call("cancelWork",{ticket:work.ticket},work.cancelLabel ?? "Остановить","quiet small-row") : null);
 }
 function conflictPanel(row) {
     if (!row.conflicts?.length) return null;
@@ -543,7 +543,7 @@ function repaint() {
     main.replaceChildren(row ? detail(row) : home());
     // Android снимает work при завершении, отмене или ошибке. Загрузка
     // моделей и синхронизация из настроек сохраняют свои карточки прогресса.
-    if (!state.work || row || state.work.row) syncIndicator = null;
+    if (!state.work || row || state.work.row || state.work.modelDownload) syncIndicator = null;
     if (state.work && !state.work.row && sheet?.kind !== "settings") {
         main.prepend(syncIndicator ?? progressCard(state.work));
     }
@@ -579,7 +579,7 @@ function drawSheet(force = false) {
             title="Настройки";
             content=[
                 el("h3",null,"На устройстве"),
-                group(state.models ? el("div","row check",icon("check"),"Модели готовы")
+                group(state.work?.modelDownload ? null : state.models ? el("div","row check",icon("check"),"Модели готовы")
                     : link("Скачать локальные модели",()=>native("models"),"download"),
                     state.work ? progressCard(state.work) : null),
                 el("h3",null,"Кабинет Audio2TXT"),

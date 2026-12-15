@@ -194,6 +194,7 @@ final class Library: ObservableObject {
     var canStartCloud: Bool { !exchangingLibrary && !authBusy }
     @Published private(set) var authBusy = false
     @Published private(set) var installingModels = false
+    private var modelDownload: Task<Void, Error>?
     @Published private(set) var modelSetupProgress: ModelActivity?
     @Published var notice: String? {
         didSet {
@@ -1016,26 +1017,42 @@ final class Library: ObservableObject {
         playing = false
     }
 
-    func setupModels() async {
-        guard !installingModels else { return }
+    func cancelModelDownload() {
+        modelDownload?.cancel()
+    }
+
+    @discardableResult
+    func setupModels() async -> Bool {
+        guard !installingModels else { return false }
         installingModels = true
         defer {
+            modelDownload = nil
             modelSetupProgress = nil
             installingModels = false
         }
-        do {
+        let download = Task { [models] in
             try await Offline.setup(models: models) { [weak self] progress in
                 self?.modelSetupProgress = progress
             }
-            modelsReady = true
-            notice = "Локальные модели готовы."
-        } catch { failure = error.localizedDescription }
+        }
+        modelDownload = download
+        let result = await download.result
+        // Установщик мог успеть записать маркер прямо перед отменой. Сохраняем
+        // готовый комплект, но не запускаем отложенное распознавание записи.
+        modelsReady = FileManager.default.fileExists(atPath: models.appendingPathComponent(Offline.modelMarker).path)
+        guard !download.isCancelled else { return false }
+        if case .failure(let error) = result {
+            failure = error.localizedDescription
+            return false
+        }
+        notice = "Локальные модели готовы."
+        return modelsReady
     }
 
     func transcribe(_ item: Item) async {
         guard let file = audio(item), working[item.id] == nil else { return }
         let speakers = distinguishSpeakers
-        if !modelsReady { await setupModels() }
+        if !modelsReady, !(await setupModels()) { return }
         guard modelsReady, working[item.id] == nil, visibleItems.contains(where: { $0.id == item.id }) else { return }
         localRecognition.insert(item.id)
         working[item.id] = "Распознаём на Mac"
@@ -1678,14 +1695,15 @@ enum Offline {
 
     private static func launch(_ executable: String, _ arguments: [String],
                                onProgress: (@MainActor @Sendable (ModelActivity) -> Void)? = nil) async throws {
-        try await Task.detached(priority: .userInitiated) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = arguments
-            let pipe = Pipe()
-            process.standardOutput = onProgress == nil ? FileHandle.nullDevice : pipe
-            process.standardError = pipe
-            try process.run()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        let pipe = Pipe()
+        process.standardOutput = onProgress == nil ? FileHandle.nullDevice : pipe
+        process.standardError = pipe
+        try Task.checkCancellation()
+        try process.run()
+        let output = Task.detached(priority: .userInitiated) {
             // Drain while the child runs, off the main actor. Setup writes
             // newline-delimited progress and diagnostics to the same pipe.
             // A read may split one record, so keep its tail for the next chunk.
@@ -1714,6 +1732,15 @@ enum Offline {
                 if !pending.isEmpty { diagnostic = String(decoding: pending, as: UTF8.self) }
                 throw AppError.message(diagnostic ?? "Локальный движок завершился с ошибкой.")
             }
-        }.value
+        }
+        // Регистрируем обработчик после run(), когда уже есть процесс.
+        // Если отменили во время запуска, Swift сразу вызовет onCancel.
+        // На macOS interrupt отправляет SIGINT всей группе установщика,
+        // включая uv и curl. Python успевает убрать временную папку.
+        try await withTaskCancellationHandler {
+            try await output.value
+        } onCancel: {
+            if onProgress != nil && process.isRunning { process.interrupt() }
+        }
     }
 }

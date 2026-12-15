@@ -2,9 +2,11 @@ package ru.audio2txt.android
 
 import java.util.UUID
 
-data class Work(val label: String, val row: String? = null, val percent: Int = -1) {
+data class Work(val label: String, val row: String? = null, val percent: Int = -1,
+                val modelDownload: Boolean = false) {
+    val cancelLabel get() = if (modelDownload) "Отменить загрузку" else "Остановить"
     fun json(ticket: String? = null) = obj("label" to label,"percent" to percent,"row" to row,
-        "cancel" to (ticket != null),"ticket" to ticket)
+        "cancel" to (ticket != null),"cancelLabel" to cancelLabel,"modelDownload" to modelDownload,"ticket" to ticket)
 }
 
 internal class Ticket(var work: Work, val inference: Boolean, val quiet: Boolean,

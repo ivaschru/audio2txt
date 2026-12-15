@@ -21,18 +21,59 @@ internal sealed class LocalEngine(string root)
 
     private IProgress<EngineProgress> Progress() => new Progress<EngineProgress>(p => Changed?.Invoke(p));
 
-    public Task EnsureReadyAsync(bool recheck = false) => models.EnsureAsync(Progress(), recheck);
+    // Окно, карточки и диктовка работают на одном диспетчере WPF. Повторный
+    // запрос ждёт уже начатую загрузку. Остановка завершает всех ожидающих
+    // и не запускает следующую загрузку из очереди за спиной пользователя.
+    private Task? modelDownload;
+    private CancellationTokenSource? modelCancellation;
+    public event Action<bool>? ModelDownloadChanged;
+    public void CancelModelDownload() => modelCancellation?.Cancel();
+
+    public Task EnsureReadyAsync(bool recheck = false)
+    {
+        if (modelDownload is { IsCompleted: false }) return modelDownload;
+        if (!recheck && IsReady) return Task.CompletedTask;
+        return modelDownload = DownloadModelsAsync(recheck);
+    }
+
+    private async Task DownloadModelsAsync(bool recheck)
+    {
+        using var attempt = new CancellationTokenSource();
+        modelCancellation = attempt;
+        ModelDownloadChanged?.Invoke(true);
+        try
+        {
+            var progress = new Progress<EngineProgress>(p =>
+            {
+                // Progress отправляет события асинхронно. Не возвращаем
+                // полосу на экран после отмены или начала другой попытки.
+                if (attempt == modelCancellation && !attempt.IsCancellationRequested) Changed?.Invoke(p);
+            });
+            await models.EnsureAsync(progress, recheck, attempt.Token);
+            attempt.Token.ThrowIfCancellationRequested();
+        }
+        catch (Exception ex) when (attempt.IsCancellationRequested)
+        {
+            // Все три места вызова показывают текст исключения в строке статуса.
+            throw new OperationCanceledException("Загрузка моделей отменена.", ex, attempt.Token);
+        }
+        finally
+        {
+            modelCancellation = null;
+            ModelDownloadChanged?.Invoke(false);
+        }
+    }
 
     // Only the resident dictation process needs Python. A Windows user
     // transcribing recordings can work without a Python or uv installation.
 
     public async Task EnsureDictationAsync()
     {
+        await EnsureReadyAsync();
         await setup.WaitAsync();
         try
         {
             if (DictationReady) return;
-            await EnsureReadyAsync();
             Changed?.Invoke(new("Подготовка диктовки…", 0));
             Directory.CreateDirectory(root);
             var uv = await PrepareUvAsync();

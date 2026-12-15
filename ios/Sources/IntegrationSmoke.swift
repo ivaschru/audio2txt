@@ -83,7 +83,21 @@ enum IntegrationSmoke {
     }
 
     @MainActor
-    static func runAccountDeletion() {
+    static func runAccountDeletion(library: Library) async {
+        // Имитируем зависший ответ без внешней сети. Отмена из другого экрана
+        // должна прервать ожидание и освободить загрузчик для следующего запуска.
+        let first = Task {
+            await library.installModels { updates in
+                updates.yield(ModelActivity(receivedBytes: 1, totalBytes: 3))
+                try await Task.sleep(for: .seconds(30))
+            }
+        }
+        while library.modelActivity?.receivedBytes != 1 { await Task.yield() }
+        library.cancelModelDownload()
+        let cancelled = await first.value
+        precondition(!cancelled && library.modelActivity == nil && library.error == nil)
+        let retried = await library.installModels { _ in try Task.checkCancellation() }
+        precondition(retried && library.modelActivity == nil)
         checkPendingCloudJobs()
         // Проверяем в том числе наличие манифеста в собранном приложении.
         let sizes = try! ModelStore.modelSizes()

@@ -4,6 +4,11 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.withTimeout
+import okhttp3.Call
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.SocketPolicy
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -27,6 +32,36 @@ class ProcessingQueueTest {
         assertEquals("Загрузка моделей · 235 из 500 МБ", current.label)
         assertEquals(99,modelDownloadProgress(623,623).percent)
         assertEquals("Загрузка моделей · 623 из 623 Б",modelDownloadProgress(623,623).label)
+    }
+
+    @Test fun cancelStalledModelAndRetry() = runBlocking {
+        val work = Work("Загрузка моделей",modelDownload=true).copy(percent=47)
+        assertEquals("Отменить загрузку",work.json("test").getString("cancelLabel"))
+        assertEquals("Остановить",Work("Синхронизация").cancelLabel)
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+            server.start()
+            val client = OkHttpClient()
+            val root = temp.newFolder()
+            val models = Models(root, Call.Factory { request ->
+                client.newCall(request.newBuilder().url(server.url("/weight")).build())
+            })
+            val partial = root.resolve("gigaam-weight-only-27/encoder.int8.onnx.part")
+            partial.parentFile!!.mkdirs()
+            partial.writeText("abc")
+            repeat(2) {
+                val job = async(Dispatchers.IO) {
+                    models.download(false) { _, percent -> assertTrue(percent < 100) }
+                }
+                val request = server.takeRequest(5,TimeUnit.SECONDS)
+                withTimeout(5_000) { job.cancelAndJoin() }
+                assertEquals("bytes=3-",request?.getHeader("Range"))
+                assertEquals("abc",partial.readText())
+                assertFalse(models.ready(false))
+            }
+            assertEquals(2,server.requestCount)
+        }
     }
 
     @Test fun separateProgressCancellationAndRetry() {

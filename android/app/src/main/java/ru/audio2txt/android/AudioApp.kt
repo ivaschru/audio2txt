@@ -414,7 +414,7 @@ class AudioApp : Application() {
         update()
     }
 
-    fun getModels() = work(Work("Загрузка моделей")) { report ->
+    fun getModels() = work(Work("Загрузка моделей",modelDownload=true)) { report ->
         withContext(Dispatchers.IO) { models.download(true,report) }
     }
     fun transcribe(id: String, speakers: Boolean, dictated: Boolean = false) {

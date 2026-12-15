@@ -47,8 +47,9 @@ internal sealed class ModelStore(string resources, string root)
     // invalidates it. A user can also re-verify the cache in Settings.
     public bool IsReady => File.Exists(Marker) && models.All(m => File.Exists(Path.Combine(root, m.File)));
 
-    internal static async Task<bool> MatchesAsync(string path, string digest)
+    internal static async Task<bool> MatchesAsync(string path, string digest, CancellationToken cancellation = default)
     {
+        cancellation.ThrowIfCancellationRequested();
         if (!File.Exists(path)) return false;
         await using var stream = File.OpenRead(path);
         if (digest.Length == 40)
@@ -59,16 +60,17 @@ internal sealed class ModelStore(string resources, string root)
             hash.AppendData(Encoding.ASCII.GetBytes($"blob {stream.Length}\0"));
             var data = new byte[8192];
             int n;
-            while ((n = await stream.ReadAsync(data).ConfigureAwait(false)) > 0) hash.AppendData(data, 0, n);
+            while ((n = await stream.ReadAsync(data, cancellation).ConfigureAwait(false)) > 0) hash.AppendData(data, 0, n);
             return Convert.ToHexStringLower(hash.GetHashAndReset()) == digest;
         }
-        var actual = await SHA256.HashDataAsync(stream).ConfigureAwait(false);
+        var actual = await SHA256.HashDataAsync(stream, cancellation).ConfigureAwait(false);
         return Convert.ToHexStringLower(actual) == digest;
     }
 
-    public async Task EnsureAsync(IProgress<EngineProgress>? progress, bool recheck = false)
+    public async Task EnsureAsync(IProgress<EngineProgress>? progress, bool recheck = false,
+                                  CancellationToken cancellation = default)
     {
-        await setup.WaitAsync().ConfigureAwait(false);
+        await setup.WaitAsync(cancellation).ConfigureAwait(false);
         try
         {
             if (!recheck && IsReady) return;
@@ -78,8 +80,13 @@ internal sealed class ModelStore(string resources, string root)
             progress?.Report(new("Проверка моделей", 0));
             var missing = new List<ModelFile>();
             foreach (var file in models)
-                if (!await MatchesAsync(Path.Combine(root, file.File), file.Digest).ConfigureAwait(false))
+                if (!await MatchesAsync(Path.Combine(root, file.File), file.Digest, cancellation).ConfigureAwait(false))
+                {
+                    // Если отменить повторную проверку до первого запроса,
+                    // старый маркер не должен скрыть уже найденную порчу.
+                    File.Delete(Marker);
                     missing.Add(file);
+                }
 
             long done = 0, total = missing.Sum(file => file.Size);
             foreach (var model in missing)
@@ -89,36 +96,42 @@ internal sealed class ModelStore(string resources, string root)
                 // пока файл не проверен и не перенесён на постоянное место.
                 void Report(long received) => progress?.Report(
                     EngineProgress.Download(done + Math.Min(received, model.Size), total));
-                File.Delete(Marker);
+                cancellation.ThrowIfCancellationRequested();
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);
                 // Replace a cache entry only after a complete, verified
                 // download. A retry reuses every previously verified file.
                 var partial = path + "." + Guid.NewGuid().ToString("N") + ".part";
                 try
                 {
-                    try { await Fetch(model.Primary, partial, model.Digest, Report).ConfigureAwait(false); }
-                    catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException
-                        or InvalidDataException or HttpIOException)
+                    try { await Fetch(model.Primary, partial, model.Digest, Report, cancellation).ConfigureAwait(false); }
+                    // Таймаут соединения допускает зеркало, отмена всей загрузки — нет.
+                    catch (Exception ex) when (!cancellation.IsCancellationRequested &&
+                        ex is HttpRequestException or OperationCanceledException or InvalidDataException or HttpIOException)
                     {
-                        await Fetch(model.Mirror, partial, model.Digest, Report).ConfigureAwait(false);
+                        await Fetch(model.Mirror, partial, model.Digest, Report, cancellation).ConfigureAwait(false);
                     }
+                    cancellation.ThrowIfCancellationRequested();
                     File.Move(partial, path, overwrite: true);
                     done += model.Size;
                 }
                 finally { File.Delete(partial); }
             }
+            cancellation.ThrowIfCancellationRequested();
             File.WriteAllText(Marker, "");
             progress?.Report(new("Модели загружены", 100));
         }
         finally { setup.Release(); }
     }
 
-    private static async Task Fetch(string url, string path, string digest, Action<long> report)
+    private static async Task Fetch(string url, string path, string digest, Action<long> report,
+                                    CancellationToken cancellation)
     {
+        cancellation.ThrowIfCancellationRequested();
         report(0);
         // Timeout inactivity, not total download time. A slow connection can
         // still finish a large encoder, and a stalled primary yields to its mirror.
-        using var idle = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        idle.CancelAfter(TimeSpan.FromSeconds(30));
         using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, idle.Token).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         await using var input = await response.Content.ReadAsStreamAsync(idle.Token).ConfigureAwait(false);
@@ -131,14 +144,14 @@ internal sealed class ModelStore(string resources, string root)
                 idle.CancelAfter(TimeSpan.FromSeconds(30));
                 int n = await input.ReadAsync(buffer, idle.Token).ConfigureAwait(false);
                 if (n == 0) break;
-                await output.WriteAsync(buffer.AsMemory(0, n)).ConfigureAwait(false);
+                await output.WriteAsync(buffer.AsMemory(0, n), cancellation).ConfigureAwait(false);
                 if (Environment.TickCount64 - previous < 250) continue;
                 report(output.Position);
                 previous = Environment.TickCount64;
             }
             report(output.Position);
         }
-        if (!await MatchesAsync(path, digest).ConfigureAwait(false))
+        if (!await MatchesAsync(path, digest, cancellation).ConfigureAwait(false))
             throw new InvalidDataException($"Не совпала контрольная сумма модели {Path.GetFileName(new Uri(url).LocalPath)}.");
     }
 }
