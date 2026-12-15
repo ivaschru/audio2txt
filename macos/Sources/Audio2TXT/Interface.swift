@@ -391,10 +391,14 @@ struct LibraryView: View {
             .scrollContentBackground(.hidden)
             .defaultScrollAnchor(.top)
             if !model.recentlyRemoved.isEmpty {
-                Button("Недавно удалённые", systemImage: "trash") { showRecentlyRemoved = true }
-                    .buttonStyle(ActionButtonStyle(.quiet))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 10)
+                Button { showRecentlyRemoved = true } label: {
+                    // ActionFace draws the hover background and defines the hit
+                    // area around the label. Expand it inside the button.
+                    Label("Недавно удалённые", systemImage: "trash")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(ActionButtonStyle(.quiet))
+                .padding(.horizontal, 10)
             }
             OnboardingQuickStart(onboarding: onboarding)
                 .padding(.horizontal, 10)
@@ -408,6 +412,7 @@ struct LibraryView: View {
                     } label: {
                         Label(model.modelsReady ? "Локальные модели готовы" : "Скачать локальные модели",
                               systemImage: model.modelsReady ? "checkmark.circle" : "arrow.down.circle")
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .disabled(model.modelsReady)
                     .buttonStyle(ActionButtonStyle(.quiet))
@@ -489,8 +494,10 @@ struct LibraryView: View {
     }
 
     private func removeFromMacButton(_ item: Item) -> some View {
-        Button(model.usesSharedTrash(item) ? "В общую корзину" : "Удалить с Mac", systemImage: "trash", role: .destructive) { model.removeFromMac(item.id) }
-            .disabled(!model.canRemoveFromMac(item))
+        Button(model.usesSharedTrash(item) ? "В корзину" : "Удалить с Mac", systemImage: "trash", role: .destructive) {
+            model.removeFromMac(item.id)
+        }
+        .disabled(!model.canRemoveFromMac(item))
     }
 
     @ViewBuilder private func recordingActions(_ item: Item) -> some View {
@@ -1022,6 +1029,9 @@ private struct LaunchAtLoginSetting: View {
 @MainActor
 final class UpdateSchedule: ObservableObject {
     @Published var nextCheck: Date?
+    // The same Sparkle cycle can outlive the settings view or start in
+    // the menu bar. Keep the current phase with the app's shared schedule.
+    @Published var phase: UpdatePhase?
 }
 
 struct SettingsView: View {
@@ -1322,9 +1332,26 @@ private struct UpdatesSettings: View {
             LabeledContent("Последняя проверка", value: lastCheck?.formatted(date: .abbreviated, time: .shortened)
                            ?? "Ещё не проверяли")
             LabeledContent("Следующая автопроверка", value: nextCheckText)
-            Button("Проверить обновления…", action: checkForUpdates)
-                .buttonStyle(ActionButtonStyle(.secondary))
-                .disabled(!canCheck || !canRestart)
+            HStack(spacing: 12) {
+                Button("Проверить обновления…", action: checkForUpdates)
+                    .buttonStyle(ActionButtonStyle(.secondary))
+                    .disabled(!canCheck || !canRestart)
+                    .fixedSize()
+                if let phase = schedule.phase {
+                    HStack(spacing: 6) {
+                        if phase.showsProgress {
+                            ProgressView().controlSize(.small).accessibilityHidden(true)
+                        }
+                        Text(phase.title)
+                            .audioFont(.callout)
+                            .foregroundStyle(secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .help(phase == .ready && automaticChecks && automaticInstallation
+                                  ? "Для автоматической установки переключитесь в другое приложение."
+                                  : phase.title)
+                    }
+                }
+            }
             Divider()
             Toggle("Проверять обновления автоматически", isOn: Binding(get: { automaticChecks }, set: {
                 updater.automaticallyChecksForUpdates = $0

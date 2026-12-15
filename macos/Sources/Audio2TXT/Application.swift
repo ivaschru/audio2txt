@@ -318,9 +318,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func updater(_ updater: SPUUpdater, mayPerform updateCheck: SPUUpdateCheck) throws {
         // A manual or scheduled check supersedes the old planned date.
         updateSchedule.nextCheck = nil
+        updateSchedule.phase = .checking
+    }
+
+    func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
+        updateSchedule.phase = .available(item.displayVersionString)
+    }
+
+    func standardUserDriverWillShowModalAlert() {
+        // Sparkle waits for the user to dismiss its error or "up to date"
+        // alert before finishing the cycle. The check has already stopped.
+        updateSchedule.phase = nil
+    }
+
+    func updater(_ updater: SPUUpdater, willDownloadUpdate item: SUAppcastItem, with request: NSMutableURLRequest) {
+        updateSchedule.phase = .downloading(item.displayVersionString)
+    }
+
+    func updater(_ updater: SPUUpdater, willExtractUpdate item: SUAppcastItem) {
+        // Extraction also runs when Sparkle resumes a previously downloaded
+        // package. Only the installer can tell us when it is ready to restart.
+        updateSchedule.phase = .downloaded(item.displayVersionString)
+    }
+
+    func updater(_ updater: SPUUpdater, willInstallUpdate item: SUAppcastItem) {
+        updateSchedule.phase = .installing
     }
 
     func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
+        // Dismissal, cancellation and errors all end the cycle. A mirror
+        // retry reports its own start through mayPerform just like GitHub.
+        updateSchedule.phase = nil
         automaticInstall = nil
         deferredInstall = nil
         let finishedOnMirror = usingUpdateMirror
@@ -360,6 +388,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         // Check again when Sparkle is actually about to terminate the app.
         guard !canRestartForUpdate else { return false }
         deferredInstall = installHandler
+        updateSchedule.phase = .waitingForWork
         return true
     }
 
@@ -393,6 +422,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             // With a scheduled alert waiting, this API focuses that alert
             // instead of starting another network request.
             updates.updater.checkForUpdates()
+        }
+        // While Settings is in front, an automatic install deliberately
+        // waits for the app to leave the foreground. Keep the reason current
+        // if a recording or another operation starts or finishes meanwhile.
+        if automaticInstall != nil {
+            updateSchedule.phase = canRestartForUpdate ? .ready : .waitingForWork
         }
         guard canRestartForUpdate else { return }
         if let install = deferredInstall {

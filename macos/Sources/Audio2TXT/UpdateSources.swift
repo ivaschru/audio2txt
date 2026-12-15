@@ -1,6 +1,34 @@
 import Foundation
 import Sparkle
 
+// A disabled check button can also mean a recording is in progress.
+// Only Sparkle events provide evidence that an update is underway.
+enum UpdatePhase: Equatable {
+    case checking, available(String), downloading(String), downloaded(String)
+    case ready, waitingForWork, installing
+
+    var title: String {
+        switch self {
+        case .checking: "Проверяем обновления…"
+        case .available(let version): "Доступна версия \(version)"
+        case .downloading(let version): "Скачиваем версию \(version)…"
+        case .downloaded(let version): "Версия \(version) скачана"
+        case .ready: "Готово к установке"
+        case .waitingForWork: "Ждём завершения текущих операций"
+        case .installing: "Устанавливаем обновление…"
+        }
+    }
+
+    // An update can wait indefinitely for a choice or a safe restart.
+    // A spinner during that wait would suggest a stalled download.
+    var showsProgress: Bool {
+        switch self {
+        case .checking, .downloading, .installing: true
+        case .available, .downloaded, .ready, .waitingForWork: false
+        }
+    }
+}
+
 enum UpdateMode {
     case manual, notify, automatic
 
