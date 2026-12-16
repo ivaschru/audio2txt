@@ -226,7 +226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         preferences.keyEquivalent = ","
         let autodetect = add(menu, "Автодетект встреч", #selector(toggleDetection), icon: nil)
         autodetect.state = model.detectionEnabled ? .on : .off
-        if dictation.phase == .listening || dictation.phase == .permission {
+        if dictation.phase.canFinishCapture {
             add(menu, "Завершить диктовку", #selector(finishDictation), icon: nil)
         }
         if !dictation.lastText.isEmpty {
