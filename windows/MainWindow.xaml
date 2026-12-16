@@ -83,7 +83,7 @@
                 <StackPanel x:Name="Empty" HorizontalAlignment="Center" VerticalAlignment="Center">
                     <TextBlock Text="&#xE9D9;" FontFamily="Segoe MDL2 Assets" FontSize="43" HorizontalAlignment="Center" Foreground="{DynamicResource Accent}"/>
                     <TextBlock Text="Пока нет записей" FontSize="{DynamicResource HeadingSize}" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,14,0,6"/>
-                    <TextBlock Text="Запишите звук компьютера и микрофона или добавьте аудиофайл." MaxWidth="340" TextAlignment="Center" TextWrapping="Wrap" Foreground="{DynamicResource Secondary}"/>
+                    <TextBlock Text="Запишите аудио с компьютера и микрофона или добавьте аудиофайл." MaxWidth="340" TextAlignment="Center" TextWrapping="Wrap" Foreground="{DynamicResource Secondary}"/>
                     <Button x:Name="EmptyRecord" Content="Старт записи" HorizontalAlignment="Center" Margin="0,17,0,0" Click="EmptyRecordClick" Style="{StaticResource Primary}"/>
                 </StackPanel>
                 <DockPanel x:Name="Detail" Visibility="Collapsed">

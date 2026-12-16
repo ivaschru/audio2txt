@@ -618,12 +618,12 @@ public partial class MainWindow : Window
         var speakers = SpeakersBox.IsChecked == true;
         await jobs.UploadAsync(item, () => CloudAudio.UploadAsync(audio, wave =>
         {
-            item.CloudStatus = "Извлекаем звуковую дорожку…";
+            item.CloudStatus = "Извлекаем аудио…";
             return engine.ExtractAudioAsync(audio, wave);
         }, path =>
         {
-            item.CloudStatus = "Загрузка записи…";
-            return cloud.UploadAsync(path, item, speakers, current, x => item.CloudStatus = $"Загрузка записи {x:P0}");
+            item.CloudStatus = "Отправляем аудио…";
+            return cloud.UploadAsync(path, item, speakers, current, x => item.CloudStatus = $"{x:P0} · Отправляем аудио");
         }));
     }
 

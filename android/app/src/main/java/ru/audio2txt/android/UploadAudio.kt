@@ -32,7 +32,7 @@ class UploadAudio(
 ) {
     suspend fun <T> withAudio(source: File, report: Progress, send: suspend (File) -> T): T {
         if (isAudioOnly(source)) return send(source)
-        report("Извлечение звука", 0)
+        report("Извлекаем аудио", 0)
         val wav = File.createTempFile("upload-", ".wav", cache)
         try {
             extract(source, wav, report)

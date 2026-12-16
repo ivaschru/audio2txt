@@ -84,8 +84,10 @@ final class CloudUploadTests: XCTestCase {
         XCTAssertEqual(prepares, 2)
         XCTAssertEqual(offsets, ["2", "2", "4", "4", "6"])
         XCTAssertEqual(finishes, 2)
-        XCTAssertTrue(stages.contains("25% · Отправляем звук · повтор 1 из 3"))
-        XCTAssertTrue(stages.contains("50% · Отправляем звук · повтор 1 из 3"))
+        XCTAssertEqual(stages.first, "Начинаем отправку аудио")
+        XCTAssertTrue(stages.contains("25% · Отправляем аудио · повтор 1 из 3"))
+        XCTAssertTrue(stages.contains("50% · Отправляем аудио · повтор 1 из 3"))
+        XCTAssertTrue(stages.contains("100% · Завершаем отправку аудио · повтор 1 из 3"))
     }
 
     func testRetryBudget() async {

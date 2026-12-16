@@ -75,7 +75,7 @@ internal sealed class CaptureWindow : Window
         panel.Children.Add(meters);
         panel.Children.Add(saving);
         AutomationProperties.SetName(microphone, "Уровень микрофона");
-        AutomationProperties.SetName(system, "Уровень системного звука");
+        AutomationProperties.SetName(system, "Уровень системного аудио");
         AutomationProperties.SetName(saving, "Сохранение записи");
         Content = panel;
         SourceInitialized += (_, _) => Corner.Place(this);
@@ -94,7 +94,7 @@ internal sealed class CaptureWindow : Window
         if (now < nextDb) return;
         nextDb = (now / 500 + 1) * 500;
         microphoneText.Text = $"Микрофон · {Decibels(microphone.Value)}";
-        systemText.Text = $"Звук Windows · {Decibels(system.Value)}";
+        systemText.Text = $"Аудио Windows · {Decibels(system.Value)}";
     }
 
     internal void Saving(int percent)

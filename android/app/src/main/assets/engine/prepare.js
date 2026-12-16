@@ -59,13 +59,13 @@ self.onmessage = async ({data}) => {
     try {
       normalize(core, input, bytes => output.write(bytes));
     } catch (e) {
-      if (String(e).includes("Normalization exit")) throw Error("Не удалось прочитать звуковую дорожку файла.");
+      if (String(e).includes("Normalization exit")) throw Error("Не удалось прочитать аудиодорожку файла.");
       throw e;
     } finally {
       output.close();
     }
     const pcm = await output.get();
-    if (!pcm.size) throw Error("В записи нет звука.");
+    if (!pcm.size) throw Error("В записи нет аудио.");
     if (pcm.size > 21600 * 32000) throw Error("Запись длится больше 6 часов.");
     self.postMessage({type:"result",pcm});
   } catch (e) {

@@ -11,8 +11,8 @@ struct AudioImport {
 
         var errorDescription: String? {
             switch self {
-            case .noAudio: "В файле нет звуковой дорожки. Файл не отправлен."
-            case .cannotExport: "Не удалось извлечь звук из видео. Файл не отправлен."
+            case .noAudio: "В файле нет аудиодорожки. Файл не отправлен."
+            case .cannotExport: "Не удалось извлечь аудио из видео. Файл не отправлен."
             }
         }
     }
@@ -32,7 +32,7 @@ struct AudioImport {
             return try await upload(source)
         }
 
-        // В композиции ровно одна звуковая дорожка. Экспорт всего исходного
+        // В композиции ровно одна аудиодорожка. Экспорт всего исходного
         // ассета мог бы смешать несколько языков или дорожку комментариев.
         let composition = AVMutableComposition()
         guard let track = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {

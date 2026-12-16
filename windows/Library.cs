@@ -61,7 +61,7 @@ internal sealed partial class Recording
 
     // Копия из кабинета остаётся копией даже после локальной расшифровки.
     // Имя файла для этого не годится: на исходном ПК тоже можно заново
-    // скачать Cabinet.mp3 после очистки локальной звуковой дорожки.
+    // скачать Cabinet.mp3 после очистки локальной аудиодорожки.
     private bool FromCabinet => AccountScope != null;
     internal double? RecordedAt => FromCabinet ? CabinetRecordedAt : (Created - DateTimeOffset.UnixEpoch)?.TotalSeconds;
     internal double? MissingDate(CloudEntry entry) =>

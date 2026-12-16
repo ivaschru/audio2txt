@@ -49,7 +49,7 @@ final class PhraseBuffer: @unchecked Sendable {
                 return buffer
             }
             if status == .error {
-                failure = error ?? AppError.message("Не удалось обработать звук.")
+                failure = error ?? AppError.message("Не удалось обработать аудио.")
             } else if let channel = output.floatChannelData?[0] {
                 samples.append(UnsafeBufferPointer(start: channel, count: Int(output.frameLength)))
             }

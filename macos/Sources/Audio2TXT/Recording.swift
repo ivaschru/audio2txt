@@ -243,7 +243,7 @@ private final class Track {
             CMAudioFormatDescriptionGetStreamBasicDescription($0)
         }), let format = AVAudioFormat(streamDescription: stream),
               let input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(sample.numSamples)) else {
-            throw AppError.message("Не удалось прочитать формат звуковой дорожки.")
+            throw AppError.message("Не удалось прочитать формат аудиодорожки.")
         }
         input.frameLength = AVAudioFrameCount(sample.numSamples)
         let status = CMSampleBufferCopyPCMDataIntoAudioBufferList(sample, at: 0,
@@ -267,7 +267,7 @@ private final class Track {
             return supplied ? nil : input
         }
         if result == .error {
-            throw error ?? AppError.message("Не удалось преобразовать звук.")
+            throw error ?? AppError.message("Не удалось преобразовать аудио.")
         }
         guard buffer.frameLength > 0 else { return 0 }
         if file == nil {
@@ -312,7 +312,7 @@ enum AudioMixer {
 
     static func mix(tracks: [TrackSnapshot], directory: URL, progress: ((Int) -> Void)? = nil) throws -> Double {
         guard let origin = tracks.map(\.time).min() else {
-            throw AppError.message("Запись не содержит звука.")
+            throw AppError.message("Запись не содержит аудио.")
         }
         let inputs = try tracks.map { snapshot in
             let file = try AVAudioFile(forReading: directory.appendingPathComponent(snapshot.filename))

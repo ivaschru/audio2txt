@@ -1490,7 +1490,7 @@ final class Library: ObservableObject {
         guard let file = audio(item), cloudRequests.begin(item.id) else { return }
         let speakers = distinguishSpeakers
         cloudErrors[item.id] = nil
-        working[item.id] = "Готовим звук"
+        working[item.id] = "Готовим аудио"
         defer {
             working[item.id] = nil
             cloudRequests.finish(item.id)
@@ -1507,7 +1507,7 @@ final class Library: ObservableObject {
                 }
             }
         } catch {
-            cloudErrors[item.id] = .init(error.localizedDescription, title: "Не удалось отправить звук")
+            cloudErrors[item.id] = .init(error.localizedDescription, title: "Не удалось отправить аудио")
             return
         }
         do {

@@ -250,7 +250,7 @@ class Api(private val origin: String = ORIGIN) {
                 val next = call(url,user,"PATCH",block=block,offset=offset).getLong("offset")
                 if (next <= offset || next > size) throw IOException("Кабинет не подтвердил следующий фрагмент.")
                 offset = next
-                report("Отправка аудио", (offset*100/size).toInt())
+                report("Отправляем аудио", (offset*100/size).toInt())
             }
         }
         context.ensureActive()
