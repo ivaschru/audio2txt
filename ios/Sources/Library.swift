@@ -707,14 +707,14 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         do {
             var entry = try JSONDecoder().decode(Recording.self, from: Data(contentsOf: pendingURL))
             entry.duration = try AVAudioPlayer(contentsOf: path).duration
-            guard entry.duration > 0 else { throw AppError.message("Запись не содержит звука.") }
+            guard entry.duration > 0 else { throw AppError.message("Запись не содержит аудио.") }
             try save { $0.append(entry) }
             try? manager.removeItem(at: pendingURL)
         } catch { self.error = error.localizedDescription }
     }
 
     nonisolated func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: (any Error)?) {
-        let message = error?.localizedDescription ?? "Не удалось записать звук."
+        let message = error?.localizedDescription ?? "Не удалось записать аудио."
         Task { @MainActor [weak self] in self?.stopCapture(); self?.error = message }
     }
 
@@ -1279,12 +1279,12 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
                 }
             } else {
                 guard let speakers, let file = audioURL(item) else { return }
-                running[item.id] = "Подготовка звука"
+                running[item.id] = "Готовим аудио"
                 id = try await AudioImport.withUploadAudio(from: file) { audio in
                     guard self.account?.accessToken == account.accessToken else { throw CancellationError() }
                     return try await cloud.upload(audio, title: item.title, recordedAt: item.recordedAt,
                                                   distinguishSpeakers: speakers, account: account) { [weak self] progress in
-                        self?.running[item.id] = "Отправка \(Int(progress * 100))%"
+                        self?.running[item.id] = "\(Int(progress * 100))% · Отправляем аудио"
                     }
                 }
                 guard self.account?.accessToken == account.accessToken else { return }

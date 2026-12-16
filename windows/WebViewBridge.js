@@ -58,8 +58,8 @@
       bridge.postMessage({type: "extracted"});
     } catch (error) {
       const message = error.message.startsWith("Normalization exit")
-        ? "Не удалось извлечь звук. Проверьте, есть ли в файле звуковая дорожка."
-        : "Не удалось извлечь звуковую дорожку. " + error.message;
+        ? "Не удалось извлечь аудио. Проверьте, есть ли в файле аудиодорожка."
+        : "Не удалось извлечь аудио. " + error.message;
       bridge.postMessage({type: "error", message});
     }
   };

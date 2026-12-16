@@ -38,9 +38,9 @@ internal static class CloudJobsCheck
         var slow = jobs.UploadAsync(a, UploadA);
         await jobs.UploadAsync(a, UploadA);
         await jobs.UploadAsync(b, () => Task.FromResult("job-b"));
-        a.CloudStatus = "Загрузка записи 73%";
+        a.CloudStatus = "73% · Отправляем аудио";
         await PollJson(b, """{"job_id":"job-b","state":"priced","price_kopecks":5200}""");
-        Check(busy.SetEquals([a.Id]) && uploads == 1 && a.State == "Загрузка записи 73%" &&
+        Check(busy.SetEquals([a.Id]) && uploads == 1 && a.State == "73% · Отправляем аудио" &&
             started.SequenceEqual(["job-b"]) && b.JobId == "job-b", "independent upload and start");
         upload.SetResult("job-a");
         await slow;

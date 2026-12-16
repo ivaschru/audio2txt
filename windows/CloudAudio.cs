@@ -30,7 +30,7 @@ internal static class CloudAudio
     {
         if (IsAudio(source)) return await upload(source);
 
-        // Декодер отдаёт только первую звуковую дорожку, mono PCM16 16 кГц.
+        // Декодер отдаёт только первую аудиодорожку, mono PCM16 16 кГц.
         // Закрываем WAV до расчёта хеша и отправки, чтобы записать длину.
         var folder = Directory.CreateTempSubdirectory("Audio2TXT-upload-");
         var path = Path.Combine(folder.FullName, "audio.wav");
@@ -39,7 +39,7 @@ internal static class CloudAudio
             using (var wave = new WaveFileWriter(path, new WaveFormat(16000, 16, 1)))
             {
                 await extract(wave);
-                if (wave.Length == 0) throw new InvalidDataException("В записи нет звука.");
+                if (wave.Length == 0) throw new InvalidDataException("В записи нет аудио.");
             }
             return await upload(path);
         }

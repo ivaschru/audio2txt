@@ -98,7 +98,7 @@ async function main() {
         const silent = await run();
         assert.equal(silent.at(-1).type,"error");
         assert(!silent.some(m=>m.type==="pcm"));
-        console.log("Проверены первая аудиодорожка ("+positive+" Гц), передача подсказок и видео без звука");
+        console.log("Проверены первая аудиодорожка ("+positive+" Гц), передача подсказок и видео без аудиодорожки");
     } finally {
         await browser?.close();
         server.close();

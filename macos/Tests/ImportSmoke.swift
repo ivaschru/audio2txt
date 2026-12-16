@@ -89,7 +89,7 @@ struct ImportSmoke {
     }
 
     private static func writeVideo(to url: URL) async throws {
-        // Два синтетических кадра без звука. Генератор использует только
+        // Два синтетических кадра без аудиодорожки. Генератор использует только
         // AVFoundation и одинаково запускается локально и в macOS CI.
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [

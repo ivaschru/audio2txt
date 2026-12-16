@@ -170,12 +170,12 @@ class CloudTest {
             val api = Api(server.url("/").toString().trimEnd('/'))
             val missing = UploadAudio(cache, { _,dest,_ ->
                 dest.writeText("partial")
-                throw IOException("Нет звука")
+                throw IOException("Нет аудио")
             }, { false })
             try {
                 Sync(db,api,missing).transcribe(user,row,true) { _,_ -> }
                 fail("Ожидалась ошибка извлечения")
-            } catch (e: IOException) { assertEquals("Нет звука",e.message) }
+            } catch (e: IOException) { assertEquals("Нет аудио",e.message) }
             assertEquals(0,server.requestCount)
             assertTrue(cache.list()!!.isEmpty())
             val extracted = ByteArray(51) { it.toByte() }

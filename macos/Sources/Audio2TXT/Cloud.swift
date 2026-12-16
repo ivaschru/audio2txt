@@ -285,7 +285,7 @@ final class Cloud {
 
         // Повтор с тем же отпечатком и метаданными возвращает незавершённую
         // передачу и количество уже принятых байтов, в том числе после перезапуска.
-        let upload: Upload = try await transfer("Начинаем отправку звука") {
+        let upload: Upload = try await transfer("Начинаем отправку аудио") {
             try await send("/api/v1/uploads", method: "POST", data: fields, account: account)
         }
         let handle = try FileHandle(forReadingFrom: file)
@@ -304,7 +304,7 @@ final class Cloud {
             // с актуальным смещением. Не меняем ни тело, ни Upload-Offset
             // до подтверждения, иначе можно пропустить или продублировать звук.
             let percent = Int(Double(offset) / Double(size) * 100)
-            let current: Offset = try await transfer("\(percent)% · Отправляем звук") {
+            let current: Offset = try await transfer("\(percent)% · Отправляем аудио") {
                 let (data, response) = try await session.data(for: request)
                 if (response as? HTTPURLResponse)?.statusCode == 409,
                    let server = try? decoder().decode(Offset.self, from: data) {
@@ -320,7 +320,7 @@ final class Cloud {
         }
         // Повтор /finish для того же uploadId возвращает то же задание.
         // Полная передача остаётся на сервере и при ответе queue_full.
-        let finished: Finished = try await transfer("100% · Завершаем отправку звука") {
+        let finished: Finished = try await transfer("100% · Завершаем отправку аудио") {
             try await send("/api/v1/uploads/\(upload.uploadId)/finish", method: "POST", account: account)
         }
         return finished.jobId

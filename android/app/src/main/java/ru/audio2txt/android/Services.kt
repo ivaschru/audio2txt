@@ -202,7 +202,7 @@ class RecorderService : Service() {
                     }
                     app.library.finishCapture(row)
                 }
-                if (seconds == 0L) app.message(failure ?: "Запись не содержит звука.")
+                if (seconds == 0L) app.message(failure ?: "Запись не содержит аудио.")
                 else {
                     if (failure != null) app.message("Сохранил записанную часть. " + failure)
                     app.captured(row.id,initial.dictated)

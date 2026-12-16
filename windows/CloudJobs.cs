@@ -71,7 +71,7 @@ internal sealed class CloudJobs(Library library, HashSet<Guid> busy, Action<Reco
         var snapshot = new TranscriptionDictionary(library.Preferences);
         return RunAsync(item, async () =>
         {
-            item.CloudStatus = "Загрузка записи…";
+            item.CloudStatus = "Отправляем аудио…";
             item.JobId = await upload();
             item.PendingStart = snapshot;
             library.Save();

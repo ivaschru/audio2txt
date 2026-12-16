@@ -203,7 +203,7 @@ struct LibraryView: View {
             ContentUnavailableView {
                 Label("Пока нет записей", systemImage: "waveform")
             } description: {
-                Text("Запишите звук Mac и микрофона или добавьте аудио- или видеофайл.")
+                Text("Запишите аудио с Mac и микрофона или добавьте аудио- или видеофайл.")
             } actions: {
                 Button(model.isRecording ? "Остановить запись" : "Старт записи") {
                     Task {
@@ -816,7 +816,7 @@ private struct RecordingSetupView: View {
             VStack(alignment: .leading, spacing: 7) {
                 Text("Настроить запись").audioFont(.section, weight: .semibold)
                     .accessibilityAddTraits(.isHeader)
-                Text("Дайте Audio2TXT доступ к микрофону и звуку Mac, чтобы записывать обе дорожки.")
+                Text("Дайте Audio2TXT доступ к микрофону и системному аудио Mac, чтобы записывать обе дорожки.")
                     .audioFont(.callout).foregroundStyle(secondary)
             }
             VStack(spacing: 0) {
@@ -838,16 +838,16 @@ private struct RecordingSetupView: View {
                     }
                 }
                 Divider().padding(.horizontal, 14)
-                permissionRow("Звук Mac", icon: "speaker.wave.2", detail: "Звук из других приложений") {
+                permissionRow("Аудио Mac", icon: "speaker.wave.2", detail: "Аудио из других приложений") {
                     if checkingSystemAudio {
-                        ProgressView().controlSize(.small).accessibilityLabel("Проверяем доступ к звуку Mac")
+                        ProgressView().controlSize(.small).accessibilityLabel("Проверяем доступ к аудио Mac")
                     } else if access.systemAudio {
                         permissionGranted
                     } else {
                         Button(access.issue == nil && access.probeFailure == nil ? "Разрешить" : "Проверить снова",
                                action: requestSystemAudio)
                             .buttonStyle(ActionButtonStyle(.secondary))
-                            .accessibilityLabel("Проверить доступ к звуку Mac")
+                            .accessibilityLabel("Проверить доступ к аудио Mac")
                     }
                 }
             }
@@ -858,7 +858,7 @@ private struct RecordingSetupView: View {
             if access.issue != nil {
                 Text(access.issue == .restartRequired
                      ? "macOS показывает, что доступ есть, но не разрешила начать захват. Перезапустите Audio2TXT."
-                     : "macOS не дала Audio2TXT доступ к звуку. Включите приложение в разделе «Запись экрана и системного звука».")
+                     : "macOS не дала Audio2TXT доступ к системному аудио. Включите приложение в разделе «Запись экрана и системного звука».")
                     .audioFont(.callout).foregroundStyle(secondary)
                 Text("Если переключатель уже включён, удалите Audio2TXT из списка разрешений и через «+» добавьте заново ту копию, которую запускаете. Затем перезапустите приложение.")
                     .audioFont(.caption).foregroundStyle(secondary)
@@ -1444,7 +1444,7 @@ struct CaptureView: View {
             VStack(alignment: .leading, spacing: 9) {
                 CaptureMeter(name: "Микрофон", symbol: "mic",
                              barPeak: model.levels.bars.microphone, numberPeak: model.levels.numbers.microphone)
-                CaptureMeter(name: "Звук Mac", symbol: "speaker.wave.2",
+                CaptureMeter(name: "Аудио Mac", symbol: "speaker.wave.2",
                              barPeak: model.levels.bars.system, numberPeak: model.levels.numbers.system)
             }
             .padding(11)

@@ -162,7 +162,7 @@ class LocalEngine(private val app: Context, private val models: Models) {
             out.write(ByteArray(Wave.HEADER))
             execute(file, "window.extractAudio()", report, out) { Unit }
         }
-        if (Wave.finalize(wav) == 0L) throw IOException("В записи нет звука.")
+        if (Wave.finalize(wav) == 0L) throw IOException("В записи нет аудио.")
     }
 
     private suspend fun <T> execute(file: File, script: String, report: Progress,

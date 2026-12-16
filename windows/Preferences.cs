@@ -337,7 +337,7 @@ public partial class MainWindow
         };
         var privacy = new Button { Content = "Доступ к микрофону" };
         privacy.Click += (_, _) => Cloud.Open(new Uri("ms-settings:privacy-microphone"));
-        var sound = new Button { Content = "Устройства звука" };
+        var sound = new Button { Content = "Аудиоустройства" };
         sound.Click += (_, _) => Cloud.Open(new Uri("ms-settings:sound"));
         panel.Children.Add(privacy);
         panel.Children.Add(sound);

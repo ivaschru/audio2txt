@@ -44,7 +44,7 @@ self.onmessage = async ({data}) => {
       output.close();
     }
     await root.removeEntry("source");
-    if (!position) throw new Error("В записи нет звука.");
+    if (!position) throw new Error("В записи нет аудио.");
     if (position / 2 > 6 * 3600 * 16000) throw new Error("Запись длится больше 6 часов.");
     self.postMessage({type: "result", pcm: await entry.getFile()});
   } catch (error) {

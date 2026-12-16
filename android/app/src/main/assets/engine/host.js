@@ -132,7 +132,7 @@ window.extractAudio = async () => {
   let response;
   try {
     const {pcm} = await once("prepare.js",{url:new URL("recording",location.href).href},
-      m => progress("Извлечение звука", 50 * ratio(m)));
+      m => progress("Извлекаем аудио", 50 * ratio(m)));
     const blockSize = 192 * 1024;
     for (let offset = 0; offset < pcm.size; offset += blockSize) {
       const part = pcm.slice(offset, offset + blockSize);
@@ -143,7 +143,7 @@ window.extractAudio = async () => {
         reader.readAsDataURL(part);
       });
       send({type:"pcm",chunk:url.slice(url.indexOf(",")+1)});
-      progress("Извлечение звука", 50 + 50 * (offset + part.size) / pcm.size);
+      progress("Извлекаем аудио", 50 + 50 * (offset + part.size) / pcm.size);
     }
     response = {type:"result"};
   } catch (e) {
