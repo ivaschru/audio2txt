@@ -28,14 +28,27 @@ function fail(job, type, detail = "") {
   reset();
   notify(type, detail);
 }
-function prepare(job, hints) {
-  if (worker && loadedHints === hints) return;
-  worker?.terminate();
-  worker = new Worker("/audio/local-assets/phrase.js");
-  loadedHints = hints;
-  worker.onerror = event => fail(current, "failed", event.message + " " + event.lineno);
-  worker.onmessage = ({data}) => {
-    if (data.type === "failed") fail(current, "failed", data.reason);
+// Начинаем читать веса при появлении панели. Для этого не нужны
+// микрофон, текст редактора или персональные слова. До первого нажатия
+// сбой подготовки не мешает удалять символы и повторить попытку.
+function preload() {
+  if (worker || document.hidden) return;
+  const instance = new Worker("/audio/local-assets/phrase.js");
+  worker = instance;
+  loadedHints = undefined;
+  function failed(reason) {
+    if (worker !== instance) return;
+    if (loadedHints !== undefined && current) {
+      fail(current, "failed", reason);
+    } else {
+      instance.terminate();
+      worker = null;
+    }
+  }
+  instance.onerror = event => failed(event.message + " " + event.lineno);
+  instance.onmessage = ({data}) => {
+    if (worker !== instance) return;
+    if (data.type === "failed") failed(data.reason);
     if (data.type === "result" && current) {
       current = null;
       button.disabled = false;
@@ -43,6 +56,18 @@ function prepare(job, hints) {
       notify("result", data.text);
     }
   };
+}
+function prepare(job, hints) {
+  if (job !== current) return;
+  if (worker && loadedHints === hints) return;
+  // После инициализации словарь зашит в распознаватель. Если он
+  // изменился, старый worker больше не подходит для следующей фразы.
+  if (worker && loadedHints !== undefined) {
+    worker.terminate();
+    worker = null;
+  }
+  preload();
+  loadedHints = hints;
   worker.postMessage({hints});
 }
 async function decode(job, blob) {
@@ -103,7 +128,7 @@ button.onclick = async () => {
   }
 };
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) return;
+  if (!document.hidden) { preload(); return; }
   const interrupted = Boolean(current);
   reset();
   // При кратком перекрытии клавиатуры iOS может сохранить тот же контроллер.
@@ -112,3 +137,4 @@ document.addEventListener("visibilitychange", () => {
 });
 window.addEventListener("pagehide", reset);
 notify("ready");
+preload();

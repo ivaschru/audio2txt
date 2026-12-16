@@ -1,4 +1,7 @@
 import Audio2TXTInference
+#if AUDIO2TXT_KEYBOARD_COREML || AUDIO2TXT_KEYBOARD_BENCH
+import CoreML
+#endif
 import AVFoundation
 import Foundation
 import Observation
@@ -66,10 +69,58 @@ final class PhraseBuffer: @unchecked Sendable {
 /// keyboard cancellation, app UI or the shared-container heartbeat.
 actor PhraseDecoder {
     private let recognizer = A2PhraseRecognizer()
+    #if AUDIO2TXT_KEYBOARD_COREML || AUDIO2TXT_KEYBOARD_BENCH
+    private var accelerated: A2PhraseRecognizer?
+    #if AUDIO2TXT_KEYBOARD_BENCH
+    private(set) var usedCoreML = false
+    #endif
+
+    // Весь набор занимает около 500 МиБ на iPhone 15 Pro. Загружаем
+    // его только в процессе приложения для одной сессии клавиатуры.
+    // Обычному расширению с WebKit эта память не нужна.
+    static var stageURLs: [URL] {
+        let engine = Bundle.main.bundleURL.appending(path: "PortableEngine")
+        return (0..<5).map { engine.appending(path: "Phrase\($0).mlmodelc") }
+    }
+
+    func prepare() async throws {
+        let config = MLModelConfiguration()
+        config.computeUnits = .cpuAndNeuralEngine
+        var stages: [MLModel] = []
+        for url in Self.stageURLs {
+            try Task.checkCancellation()
+            stages.append(try await MLModel.load(contentsOf: url, configuration: config))
+        }
+        try Task.checkCancellation()
+        accelerated = A2PhraseRecognizer(encoderStages: stages)
+    }
+    #endif
+
+    private func recognize(_ pcm: Data, hints: String) throws -> String {
+        let models = ModelStore().root
+        #if AUDIO2TXT_KEYBOARD_BENCH
+        usedCoreML = false
+        #endif
+        #if AUDIO2TXT_KEYBOARD_COREML || AUDIO2TXT_KEYBOARD_BENCH
+        // Форма энкодера фиксирована – 256 кадров по 10 мс. Для длинной
+        // фразы сохраняем исходный контекст целиком, без обрезки и склейки.
+        // Если подготовка ещё идёт, не задерживаем пользователя ради неё.
+        if pcm.count <= 40_000 * MemoryLayout<Float>.size, let accelerated,
+           let text = try? accelerated.recognize(pcm, models: models, hints: hints),
+           !text.isEmpty {
+            #if AUDIO2TXT_KEYBOARD_BENCH
+            usedCoreML = true
+            #endif
+            return text
+        }
+        try Task.checkCancellation()
+        #endif
+        return try recognizer.recognize(pcm, models: models, hints: hints)
+    }
 
     func decode(_ pcm: Data, dictionary: TranscriptionDictionary) throws -> String {
         try Task.checkCancellation()
-        let text = try recognizer.recognize(pcm, models: ModelStore().root, hints: dictionary.hotwords)
+        let text = try recognize(pcm, hints: dictionary.hotwords)
         try Task.checkCancellation()
         let cue = Transcript.Cue(start: 0, end: pcm.count / 64, speaker: nil, text: text)
         let document = dictionary.apply(to: Transcript(speakers: [:], cues: [cue]), distinguishSpeakers: false)
@@ -93,6 +144,9 @@ final class VoiceInput {
     @ObservationIgnored private var timer: Task<Void, Never>?
     @ObservationIgnored private var work: Task<Void, Never>?
     @ObservationIgnored private var decoder: PhraseDecoder?
+    #if AUDIO2TXT_KEYBOARD_COREML
+    @ObservationIgnored private var preparation: Task<Void, Never>?
+    #endif
     @ObservationIgnored private weak var library: Library?
 
     // Clean an unclaimed reply after the process was killed. The new
@@ -128,8 +182,14 @@ final class VoiceInput {
             input.installTap(onBus: 0, bufferSize: 1024, format: format) { data, _ in sink.append(data) }
             try device.start()
             active = true
-            decoder = PhraseDecoder()
+            let decoder = PhraseDecoder()
+            self.decoder = decoder
             if keyboard {
+                #if AUDIO2TXT_KEYBOARD_COREML
+                // Прогреваем модель, пока пользователь возвращается в
+                // редактор. Ошибка загрузки оставляет штатный CPU-путь.
+                preparation = Task { _ = try? await decoder.prepare() }
+                #endif
                 try prepareReturn()
                 timer = Task { [weak self] in
                     while !Task.isCancelled {
@@ -197,6 +257,10 @@ final class VoiceInput {
         guard phase == .listening, let library, let id = state.phrase, let decoder else { return }
         do {
             let pcm = try buffer.finish()
+            #if AUDIO2TXT_KEYBOARD_COREML
+            preparation?.cancel()
+            preparation = nil
+            #endif
             // Finish the single local job under iOS background execution
             // time. Keeping an audio input open to run inference would
             // leave the mic indicator on and compete with screen recording.
@@ -267,6 +331,10 @@ final class VoiceInput {
         }
         channel?.reset()
         channel = nil
+        #if AUDIO2TXT_KEYBOARD_COREML
+        preparation?.cancel()
+        preparation = nil
+        #endif
         decoder = nil
         state.phrase = nil
         phase = .ready
@@ -274,7 +342,7 @@ final class VoiceInput {
     }
 }
 
-#if DEBUG && targetEnvironment(simulator)
+#if AUDIO2TXT_KEYBOARD_BENCH || (DEBUG && targetEnvironment(simulator))
 import WebKit
 
 /// Drive the actual bundled panel, local origin, audio decoder, worker and
@@ -305,22 +373,50 @@ private final class PanelSmoke: NSObject, WKScriptMessageHandlerWithReply {
         let window = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
         window?.addSubview(view)
         view.isUserInteractionEnabled = false
-        defer { view.stopLoading(); view.removeFromSuperview() }
+        defer {
+            view.evaluateJavaScript("reset()")
+            view.stopLoading()
+            view.removeFromSuperview()
+        }
         view.load(URLRequest(url: url))
         for _ in 0..<150 where !loaded { try await Task.sleep(for: .milliseconds(100)) }
         guard loaded else { throw AppError.message("Панель не открылась") }
         let bytes = try Data(contentsOf: wav).base64EncodedString()
-        for hints in ["проверка", ""] {
+        #if AUDIO2TXT_KEYBOARD_BENCH
+        let cases = Array(repeating: "проверка", count: 4)
+        #else
+        let cases = ["проверка", ""]
+        #endif
+        for (index, hints) in cases.enumerated() {
+            #if AUDIO2TXT_KEYBOARD_BENCH
+            // Повторяем одну запись в двух условиях. В обоих случаях
+            // 1451 мс – время самой фразы. В новом варианте веса начинают
+            // читаться за секунду до нажатия на микрофон.
+            _ = try await view.callAsyncJavaScript("""
+                if (index === 0 || index === 1) {
+                    reset();
+                    if (index === 1) {
+                        preload();
+                        await new Promise(resolve => setTimeout(resolve, 1000));
+                    }
+                }
+                prepare(current = {}, hints);
+                await new Promise(resolve => setTimeout(resolve, 1451));
+                """, arguments: ["index": index, "hints": hints], in: nil, contentWorld: .page)
+            let start = ProcessInfo.processInfo.systemUptime
+            #endif
             answer = nil
             _ = try await view.callAsyncJavaScript("""
-                reset();
                 const job = current = {};
                 prepare(job, hints);
                 window.stage = "init";
                 worker.addEventListener("message", event => { window.stage = event.data.label || event.data.type; });
                 await decode(job, new Blob([Uint8Array.from(atob(wav), c => c.charCodeAt(0))], {type:"audio/wav"}));
                 """, arguments: ["wav": bytes, "hints": hints], in: nil, contentWorld: .page)
-            for _ in 0..<1500 where answer == nil { try await Task.sleep(for: .milliseconds(100)) }
+            for _ in 0..<30000 where answer == nil { try await Task.sleep(for: .milliseconds(5)) }
+            #if AUDIO2TXT_KEYBOARD_BENCH
+            KeyboardBenchmark.log("web \(index) \(KeyboardBenchmark.ms(start)) ms")
+            #endif
             guard answer?.lowercased().contains("проверка") == true else {
                 let stage = try await view.evaluateJavaScript("window.stage") as? String
                 throw AppError.message("GigaAM в панели " + hints + " – " + (answer ?? stage ?? "нет ответа"))
@@ -329,6 +425,8 @@ private final class PanelSmoke: NSObject, WKScriptMessageHandlerWithReply {
     }
 }
 
+#endif
+#if DEBUG && targetEnvironment(simulator)
 extension VoiceInput {
     // Проверяем видимую кнопку и настоящее удаление в поле UIKit. Когда
     // приходит результат, повторные смены режима не должны накапливать
@@ -463,6 +561,112 @@ extension VoiceInput {
         } catch {
             try? error.localizedDescription.write(to: report, atomically: true, encoding: .utf8)
         }
+    }
+}
+#endif
+
+#if AUDIO2TXT_KEYBOARD_BENCH
+
+
+/// Режим запуска только для измерений Dev. Файл для проверки входит
+/// в тестовую сборку. В измерениях нет доступа к микрофону, редактору
+/// пользователя, синхронизации и списку записей.
+enum KeyboardBenchmark {
+    static let engine = Bundle.main.bundleURL.appending(path: "PortableEngine")
+    static var report = ""
+    static func log(_ line: String) {
+        report += line + "\n"
+        try? report.write(to: URL.cachesDirectory.appending(path: "keyboard-benchmark.txt"),
+                          atomically: true, encoding: .utf8)
+    }
+
+    static func memory() -> Int {
+        var info = task_vm_info()
+        var size = mach_msg_type_number_t(MemoryLayout<task_vm_info>.size / 4)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(size)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &size)
+            }
+        }
+        return result == KERN_SUCCESS ? Int(info.phys_footprint / 1048576) : -1
+    }
+
+    static func ms(_ start: Double) -> Int { Int((ProcessInfo.processInfo.systemUptime - start) * 1000) }
+
+    @available(iOS 18, *)
+    static func stats(_ url: URL) async throws -> String {
+        let configuration = MLModelConfiguration()
+        configuration.computeUnits = .cpuAndNeuralEngine
+        let plan = try await MLComputePlan.load(contentsOf: url, configuration: configuration)
+        guard case .program(let program) = plan.modelStructure, let main = program.functions["main"] else { return "no plan" }
+        var total = 0, neural = 0
+        var cost = 0.0
+        for op in main.block.operations {
+            guard let usage = plan.deviceUsage(for: op) else { continue }
+            total += 1
+            if case .neuralEngine = usage.preferred {
+                neural += 1
+                cost += plan.estimatedCost(of: op)?.weight ?? 0
+            }
+        }
+        return "plan \(neural) of \(total), estimated \(cost)"
+    }
+
+    static func native(_ pcm: Data, accelerated: Bool) async throws {
+        let mode = accelerated ? "coreml" : "cpu"
+        let stageURLs = PhraseDecoder.stageURLs
+        let start = ProcessInfo.processInfo.systemUptime
+        let initial = memory()
+        let decoder = PhraseDecoder()
+        if accelerated { try await decoder.prepare() }
+        log("\(mode) init \(ms(start)) ms, \(initial) -> \(memory()) MiB")
+        let dictionary = TranscriptionDictionary(hints: "проверка", spelling: "проверка = ТЕСТ")
+        for i in 0...3 {
+            let t = ProcessInfo.processInfo.systemUptime
+            let result = try await decoder.decode(pcm, dictionary: dictionary)
+            let elapsed = ms(t)
+            guard await decoder.usedCoreML == accelerated, result.contains("ТЕСТ") else {
+                throw AppError.message("Не совпал движок или текст тестовой фразы")
+            }
+            log("\(mode) \(i) \(elapsed) ms, \(memory()) MiB")
+        }
+        // Удвоенная фраза превышает окно модели. Обе части должны
+        // сохраниться в одном результате штатного декодера.
+        if accelerated {
+            let long = try await decoder.decode(pcm + Data(count: 16_000) + pcm, dictionary: dictionary)
+            guard await !decoder.usedCoreML, long.components(separatedBy: "ТЕСТ").count == 3 else {
+                throw AppError.message("Ошибка длинной фразы")
+            }
+            log("long CPU PASS")
+        }
+        if accelerated, #available(iOS 18, *) {
+            for url in stageURLs { log(try await stats(url)) }
+        }
+    }
+
+    @MainActor static func run() async {
+        UIApplication.shared.isIdleTimerDisabled = true
+        defer { UIApplication.shared.isIdleTimerDisabled = false }
+        log("start, thermal \(ProcessInfo.processInfo.thermalState.rawValue)")
+        do {
+            guard let files = DictationChannel.shared else { throw AppError.message("Нет общей папки") }
+            try ModelStore().shareRecognition(with: files)
+            let wav = engine.appending(path: "voice-test.wav")
+            let sample = try AVAudioFile(forReading: wav)
+            let pcm = AVAudioPCMBuffer(pcmFormat: sample.processingFormat, frameCapacity: AVAudioFrameCount(sample.length))!
+            try sample.read(into: pcm)
+            let buffer = PhraseBuffer()
+            try buffer.begin(pcm.format)
+            buffer.append(pcm)
+            let bytes = try buffer.finish()
+            log("\(bytes.count / 64) ms PCM")
+            do { try await native(bytes, accelerated: true) }
+            catch { log("Core ML error \(error.localizedDescription.prefix(140))") }
+            do { try await native(bytes, accelerated: false) }
+            catch { log("CPU error \(error.localizedDescription.prefix(140))") }
+            try await PanelSmoke().run(files, wav: wav)
+            log("done")
+        } catch { log("error \(error.localizedDescription.prefix(140))") }
     }
 }
 #endif

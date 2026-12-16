@@ -19,6 +19,9 @@ void Audio2TXTInstallInferenceForJob(WKUserContentController * _Nonnull controll
 
 // Feed mono Float32 at 16 kHz on one serial executor per session.
 @interface A2PhraseRecognizer : NSObject
+// В экспериментальной сборке для коротких фраз можно заменить только
+// энкодер. Остальные этапы диктовки общие с обычным распознавателем.
+- (instancetype _Nonnull)initWithEncoderStages:(NSArray * _Nonnull)stages;
 - (NSString * _Nullable)recognize:(NSData * _Nonnull)pcm models:(NSURL * _Nonnull)models
                              hints:(NSString * _Nonnull)hints error:(NSError * _Nullable * _Nullable)error;
 @end

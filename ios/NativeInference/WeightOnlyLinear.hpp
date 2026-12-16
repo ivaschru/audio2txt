@@ -12,6 +12,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "PhraseEncoder.hpp"
+
 namespace audio2txt {
 using Tensor = Ort::Custom::Tensor<float>;
 
@@ -54,7 +56,10 @@ struct LinearDomain {
         Ort::Custom::CreateLiteCustomOp("WeightOnlyLinear", "CPUExecutionProvider", linear)
     };
     Ort::CustomOpDomain domain{"ru.audio2txt.apple"};
-    LinearDomain() { domain.Add(op.get()); }
+    std::unique_ptr<Ort::Custom::OrtLiteCustomOp> phrase{
+        Ort::Custom::CreateLiteCustomOp("PhraseEncoder", "CPUExecutionProvider", encodePhrase)
+    };
+    LinearDomain() { domain.Add(op.get()); domain.Add(phrase.get()); }
 };
 }  // namespace audio2txt
 

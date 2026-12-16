@@ -46,7 +46,13 @@ function encodeHints(vocab, tokens, hints) {
   return {tokens: table.join("\n") + "\n", hints: lines.join("\n")};
 }
 
-async function preparePhrase(hints) {
+// Подсказки передаём только после явного запуска микрофона. Если
+// пользователь заговорил до окончания чтения файлов, обещание уже
+// выполнено к моменту обработки последнего файла tokens.txt.
+let provideHints;
+const requestedHints = new Promise(resolve => { provideHints = resolve; });
+async function preparePhrase() {
+  let hints;
   await createRuntime();
   const files = [];
   const install = (name, bytes) => {
@@ -75,6 +81,7 @@ async function preparePhrase(hints) {
   }
   for (const [file, size] of model.files) {
     let bytes = await local(new URL(file, model.directory), size);
+    if (file === "tokens.txt") hints = await requestedHints;
     if (file === "tokens.txt" && hints) {
       const decoder = new TextDecoder();
       const encoded = encodeHints(decoder.decode(await local("./bpe.vocab")), decoder.decode(bytes), hints);
@@ -105,19 +112,20 @@ async function preparePhrase(hints) {
   if (!recognizer.handle) throw Error("GigaAM");
 }
 
-let ready;
+// Инициализация одна на весь срок жизни worker. При отмене и закрытии
+// панели родитель завершает worker вместе с незавершённым чтением весов.
+const ready = preparePhrase();
+const failed = error => self.postMessage({type: "failed", reason: String(error)});
+ready.catch(failed);
 self.onmessage = async ({data}) => {
-  try {
-    if ("hints" in data) {
-      ready = preparePhrase(data.hints);
-      await ready;
-    } else {
-      await ready;
-      progress("decoding");
-      const {document} = await transcribe(data.samples, data.samples.length, false);
-      self.postMessage({type: "result", text: document.cues.map(cue => restore(cue.text)).join(" ").trim()});
-    }
-  } catch (error) {
-    self.postMessage({type: "failed", reason: String(error)});
+  if ("hints" in data) {
+    provideHints(data.hints);
+    return;
   }
+  try {
+    await ready;
+    progress("decoding");
+    const {document} = await transcribe(data.samples, data.samples.length, false);
+    self.postMessage({type: "result", text: document.cues.map(cue => restore(cue.text)).join(" ").trim()});
+  } catch (error) { failed(error); }
 };

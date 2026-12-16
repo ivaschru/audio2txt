@@ -49,6 +49,9 @@ struct LocalGraph {
 // Sherpa owns the transducer weights. A fresh stream per block preserves
 // the same decoder boundary as the WebAssembly implementation.
 struct Speech {
+#ifdef A2_APPLE_LINEAR
+    std::unique_ptr<audio2txt::PhraseEncoder> phrase;
+#endif
     const SherpaOnnxOfflineRecognizer *model = nullptr;
     ~Speech() { if (model) SherpaOnnxDestroyOfflineRecognizer(model); }
     NSString *run(NSURL *root, NSData *samples, NSString *hotwords) {
@@ -67,8 +70,21 @@ struct Speech {
             // Обычные сборки не используют этот экспериментальный граф.
 #ifdef A2_WEIGHT_ONLY
             LocalGraph graph;
-            const auto encoder = graph.open(@"gigaam-weight-only.onnx",
-                                            [root URLByAppendingPathComponent:@"encoder.int8.onnx"]);
+            // Вариант Core ML получает пять готовых частей из подписанного
+            // пакета. У него собственный граф с входами Sherpa без весов.
+            std::string encoder;
+#ifdef A2_APPLE_LINEAR
+            if (phrase) {
+                NSURL *stub = [NSBundle.mainBundle URLForResource:@"phrase-encoder"
+                    withExtension:@"onnx" subdirectory:@"PortableEngine"];
+                if (!stub) throw std::runtime_error("Нет графа диктовки Core ML.");
+                encoder = stub.fileSystemRepresentation;
+            } else
+#endif
+            {
+                encoder = graph.open(@"gigaam-weight-only.onnx",
+                                     [root URLByAppendingPathComponent:@"encoder.int8.onnx"]);
+            }
 #else
             const auto encoder = path(@"encoder.int8.onnx");
 #endif
@@ -80,6 +96,10 @@ struct Speech {
             c.model_config.tokens = tokens.c_str();
             c.model_config.model_type = "nemo_transducer";
             c.model_config.num_threads = 3;
+#ifdef A2_APPLE_LINEAR
+            // В графе Core ML один оператор. Остальные ядра здесь не нужны.
+            if (phrase) c.model_config.num_threads = 1;
+#endif
             c.model_config.provider = "cpu";
             model = audio2txt::createRecognizer(c, hotwords, @"PortableEngine");
             if (!model) throw std::runtime_error("Ошибка загрузки GigaAM.");
@@ -88,7 +108,27 @@ struct Speech {
         if (!stream) throw std::runtime_error("Ошибка потока GigaAM.");
         SherpaOnnxAcceptWaveformOffline(stream, 16000, static_cast<const float *>(samples.bytes),
                                         int32_t(samples.length / sizeof(float)));
-        SherpaOnnxDecodeOfflineStream(model, stream);
+#ifdef A2_APPLE_LINEAR
+        // Привязка действует только внутри синхронного Decode. Не оставляем
+        // указатель на завершённую фразу в потоке после возврата или ошибки.
+        if (phrase) {
+            struct Scope {
+                Scope(audio2txt::PhraseEncoder *encoder) {
+                    encoder->complete = false;
+                    audio2txt::activeEncoder = encoder;
+                }
+                ~Scope() { audio2txt::activeEncoder = nullptr; }
+            } scope(phrase.get());
+            SherpaOnnxDecodeOfflineStream(model, stream);
+            if (!phrase->complete) {
+                SherpaOnnxDestroyOfflineStream(stream);
+                throw std::runtime_error("Не удалось вычислить признаки фразы через Core ML.");
+            }
+        } else
+#endif
+        {
+            SherpaOnnxDecodeOfflineStream(model, stream);
+        }
         const char *json = SherpaOnnxGetOfflineStreamResultAsJson(stream);
         NSString *result = json ? [NSString stringWithUTF8String:json] : nil;
         if (json) SherpaOnnxDestroyOfflineStreamResultJson(json);
@@ -266,6 +306,18 @@ void Audio2TXTInstallInferenceForJob(WKUserContentController *controller, NSURL 
     Speech _speech;
     std::unique_ptr<audio2txt::DictationVAD> _vad;
     NSString *_hints;
+}
+
+- (instancetype)initWithEncoderStages:(NSArray *)stages {
+#ifdef A2_APPLE_LINEAR
+    if ((self = [super init])) {
+        _speech.phrase = std::make_unique<audio2txt::PhraseEncoder>();
+        _speech.phrase->stages = [stages copy];
+    }
+    return self;
+#else
+    return [self init];
+#endif
 }
 
 - (NSString *)recognize:(NSData *)pcm models:(NSURL *)models hints:(NSString *)hints

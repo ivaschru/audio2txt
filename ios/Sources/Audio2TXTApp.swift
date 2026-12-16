@@ -316,6 +316,12 @@ struct Home: View {
                 return
             }
             #endif
+            #if AUDIO2TXT_KEYBOARD_BENCH
+            if ProcessInfo.processInfo.arguments.contains("--audio2txt-keyboard-benchmark") {
+                await KeyboardBenchmark.run()
+                return
+            }
+            #endif
             #if DEBUG
             if isEngineTest {
                 await launchLocalSmokeIfRequested()
@@ -335,6 +341,9 @@ struct Home: View {
             #endif
             #if DEBUG
             if isEngineTest { return }
+            #endif
+            #if AUDIO2TXT_KEYBOARD_BENCH
+            if ProcessInfo.processInfo.arguments.contains("--audio2txt-keyboard-benchmark") { return }
             #endif
             library.setForeground(value == .active)
             if value == .active {
