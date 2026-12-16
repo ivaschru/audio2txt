@@ -277,8 +277,6 @@ struct LibraryView: View {
             Text("Баланс: \(model.balanceTime ?? "—")")
             Divider()
             Button("Перейти в кабинет") { model.openCabinet() }
-            Button("Сменить аккаунт") { model.signIn() }
-                .disabled(model.syncBusy || model.authBusy)
             Button("Выйти из аккаунта") { showSignOutConfirmation = true }
                 .disabled(model.syncBusy || model.authBusy)
         } label: {

@@ -587,7 +587,6 @@ function drawSheet(force = false) {
                     el("small","muted","Потяните список записей вниз, чтобы синхронизировать данные с личным кабинетом."),
                     check("Автосинхронизация",state.auto,value=>setting("auto",value)),
                     el("small","muted","Синхронизируются тексты, названия, правки, словарь и общие настройки. Аудио остаётся на устройстве. Корзина общая и при ручной синхронизации."),
-                    link("Сменить аккаунт",()=>native("login"),"cloud"),
                     link("Выйти",()=>native("logout"),null,true)
                 ] : [link("Войти в Audio2TXT",()=>native("login"),"cloud")]),
                 group(link("Словарь",()=>show("dictionary"),"text")),

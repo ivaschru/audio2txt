@@ -976,15 +976,11 @@ private struct Settings: View {
                         ))
                         Text("При открытии и каждые две минуты, пока приложение активно, синхронизируются тексты, названия, правки, словарь и общие настройки. Корзина общая и при ручной синхронизации. Аудио остаётся на iPhone.")
                             .font(.footnote).foregroundStyle(Palette.secondary)
-                        Button("Сменить аккаунт") { library.signIn(switchAccount: true) }
                         Button("Выйти") { Task { await library.signOut() } }
                         Button("Удалить аккаунт", role: .destructive) {
                             target = Target(id: account.accountId, email: account.email)
                         }
-                    } else {
-                        Button("Войти в Audio2TXT") { library.signIn() }
-                        Button("Войти с другой почтой") { library.signIn(switchAccount: true) }
-                    }
+                    } else { Button("Войти в Audio2TXT") { library.signIn() } }
                     if let deletionResult { Text(deletionResult) }
                 }
                 Section("Приложение") {

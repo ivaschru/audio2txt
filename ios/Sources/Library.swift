@@ -972,7 +972,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
     // на сайте, а приложение получает один код и проверяет его вместе с PKCE.
     // Держим сессию до callback, чтобы при закрытии настроек вход не оборвался.
     private var loginSession: ASWebAuthenticationSession?
-    func signIn(switchAccount: Bool = false) {
+    func signIn() {
         report {
             let url = try cloud.beginSignIn()
             let session = ASWebAuthenticationSession(url: url, callbackURLScheme: "ru.audio2txt.ios") { [weak self] url, error in
@@ -989,9 +989,6 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
                     }
                 }
             }
-            // Вход с другой почтой начинается без cookies Safari. До успешного
-            // обмена кода отмена окна сохраняет текущую учётную запись.
-            session.prefersEphemeralWebBrowserSession = switchAccount
             session.presentationContextProvider = self
             loginSession = session
             if !session.start() {
