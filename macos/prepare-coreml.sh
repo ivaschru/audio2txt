@@ -15,7 +15,7 @@ if ! (
         cd "$staging/$frames"
         uv run --isolated --no-project --python 3.12 \
             --with coremltools==9.0 --with numpy==2.2.6 --with onnx==1.18.0 \
-            --with onnxsim==0.8.1 --with onnxruntime==1.24.4 \
+            --with onnxsim==0.8.1 --with onnxruntime==1.24.4 --with ml-dtypes==0.5.4 \
             python "$converter" "$weights" --graph "$graph" --frames "$frames" --precision "$precision" >&2 || exit 1
         if [[ "$frames" == 256 ]]; then
             mv phrase-encoder.onnx "$staging/"
