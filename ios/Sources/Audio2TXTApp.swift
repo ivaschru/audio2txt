@@ -228,19 +228,19 @@ struct Home: View {
                             // Не закрываем лист, чтобы после возврата из настроек
                             // сразу можно было включить микрофон.
                             let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Audio2TXT"
-                            Text("В настройках откройте «Клавиатуры». Включите \(name) и «Разрешить полный доступ» для обмена с приложением.")
+                            Text("Один раз на iPhone").font(.headline)
+                            Text("Настройки → Основные → Клавиатура → Клавиатуры → Новые клавиатуры")
+                            Text("Выберите \(name). В списке нажмите на неё ещё раз и включите «Разрешить полный доступ» для обмена с приложением.")
+                            Text("Если в настройках приложения есть пункт «Клавиатуры», включить её можно и там.")
+                                .font(.subheadline).foregroundStyle(.secondary)
                             Button {
                                 if let url = URL(string: UIApplication.openSettingsURLString) {
                                     openURL(url)
                                 }
                             } label: {
-                                Label("Открыть настройки iPhone", systemImage: "gearshape")
+                                Label("Настройки \(name)", systemImage: "gearshape")
                                     .font(.headline).frame(maxWidth: .infinity, minHeight: 40)
                             }.buttonStyle(.bordered)
-                            DisclosureGroup("Если пункта «Клавиатуры» нет") {
-                                Text("Откройте «Настройки» → «Основные» → «Клавиатура» → «Клавиатуры» → «Новые клавиатуры». Добавьте \(name), нажмите на неё в списке и разрешите полный доступ.")
-                                    .font(.subheadline).padding(.top, 6)
-                            }
                             Divider()
                             Text("Вернитесь сюда и включите диктовку. В другом приложении удерживайте 🌐 и выберите \(name). Нажмите «Диктовать», скажите фразу и нажмите «Вставить текст».")
                             Text("Микрофон остаётся включённым до 10 минут после последней фразы. В паузах звук отбрасывается. Распознавание идёт на iPhone без сохранения в записях.")
