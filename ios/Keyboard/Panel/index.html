@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; style-src 'unsafe-inline'">
+<style>
+html,body {margin:0;height:100%;background:transparent;overflow:hidden}
+button {appearance:none;box-sizing:border-box;margin:0;padding:0;box-shadow:none;
+        font:600 17px -apple-system;width:100%;height:100%;border:0;border-radius:999px;
+        background:#a43d1d;color:white;display:flex;align-items:center;justify-content:center;gap:10px}
+button:disabled {opacity:.6}
+svg {height:22px;width:22px;fill:currentColor}
+button.active {background:#b72d31}
+button.active svg,#done {display:none}
+button.active #done {display:inline}
+</style>
+<button id="speak"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="1" width="8" height="14" rx="4"/>
+<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M5 10v1a7 7 0 0 0 14 0v-1M12 18v4M9 22h6"/></svg>
+<span id="done" aria-hidden="true">✓</span><span id="label">Диктовать</span></button>
+<script src="/audio/local-assets/panel.js"></script>
+</html>

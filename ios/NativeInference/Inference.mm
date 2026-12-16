@@ -49,6 +49,9 @@ struct LocalGraph {
 // Sherpa owns the transducer weights. A fresh stream per block preserves
 // the same decoder boundary as the WebAssembly implementation.
 struct Speech {
+#ifdef A2_APPLE_LINEAR
+    std::unique_ptr<audio2txt::PhraseEncoder> phrase;
+#endif
     const SherpaOnnxOfflineRecognizer *model = nullptr;
     ~Speech() { if (model) SherpaOnnxDestroyOfflineRecognizer(model); }
     NSString *run(NSURL *root, NSData *samples, NSString *hotwords) {
@@ -67,8 +70,21 @@ struct Speech {
             // Обычные сборки не используют этот экспериментальный граф.
 #ifdef A2_WEIGHT_ONLY
             LocalGraph graph;
-            const auto encoder = graph.open(@"gigaam-weight-only.onnx",
-                                            [root URLByAppendingPathComponent:@"encoder.int8.onnx"]);
+            // Вариант Core ML получает пять готовых частей из подписанного
+            // пакета. У него собственный граф с входами Sherpa без весов.
+            std::string encoder;
+#ifdef A2_APPLE_LINEAR
+            if (phrase) {
+                NSURL *stub = [NSBundle.mainBundle URLForResource:@"phrase-encoder"
+                    withExtension:@"onnx" subdirectory:@"PortableEngine"];
+                if (!stub) throw std::runtime_error("Нет графа диктовки Core ML.");
+                encoder = stub.fileSystemRepresentation;
+            } else
+#endif
+            {
+                encoder = graph.open(@"gigaam-weight-only.onnx",
+                                     [root URLByAppendingPathComponent:@"encoder.int8.onnx"]);
+            }
 #else
             const auto encoder = path(@"encoder.int8.onnx");
 #endif
@@ -80,6 +96,10 @@ struct Speech {
             c.model_config.tokens = tokens.c_str();
             c.model_config.model_type = "nemo_transducer";
             c.model_config.num_threads = 3;
+#ifdef A2_APPLE_LINEAR
+            // В графе Core ML один оператор. Остальные ядра здесь не нужны.
+            if (phrase) c.model_config.num_threads = 1;
+#endif
             c.model_config.provider = "cpu";
             model = audio2txt::createRecognizer(c, hotwords, @"PortableEngine");
             if (!model) throw std::runtime_error("Ошибка загрузки GigaAM.");
@@ -88,7 +108,27 @@ struct Speech {
         if (!stream) throw std::runtime_error("Ошибка потока GigaAM.");
         SherpaOnnxAcceptWaveformOffline(stream, 16000, static_cast<const float *>(samples.bytes),
                                         int32_t(samples.length / sizeof(float)));
-        SherpaOnnxDecodeOfflineStream(model, stream);
+#ifdef A2_APPLE_LINEAR
+        // Привязка действует только внутри синхронного Decode. Не оставляем
+        // указатель на завершённую фразу в потоке после возврата или ошибки.
+        if (phrase) {
+            struct Scope {
+                Scope(audio2txt::PhraseEncoder *encoder) {
+                    encoder->complete = false;
+                    audio2txt::activeEncoder = encoder;
+                }
+                ~Scope() { audio2txt::activeEncoder = nullptr; }
+            } scope(phrase.get());
+            SherpaOnnxDecodeOfflineStream(model, stream);
+            if (!phrase->complete) {
+                SherpaOnnxDestroyOfflineStream(stream);
+                throw std::runtime_error("Не удалось вычислить признаки фразы через Core ML.");
+            }
+        } else
+#endif
+        {
+            SherpaOnnxDecodeOfflineStream(model, stream);
+        }
         const char *json = SherpaOnnxGetOfflineStreamResultAsJson(stream);
         NSString *result = json ? [NSString stringWithUTF8String:json] : nil;
         if (json) SherpaOnnxDestroyOfflineStreamResultJson(json);
@@ -258,3 +298,79 @@ void Audio2TXTInstallInferenceForJob(WKUserContentController *controller, NSURL 
     engine->_modelQueue = dispatch_queue_create("ru.audio2txt.speakers", attr);
     [controller addScriptMessageHandlerWithReply:engine contentWorld:WKContentWorld.pageWorld name:@"inference"];
 }
+
+// The keyboard runs in a memory-constrained extension. The containing app
+// owns both the microphone and the recognizer. Going straight to Sherpa here
+// avoids relying on a WebKit content process while another app is in front.
+@implementation A2PhraseRecognizer {
+    Speech _speech;
+    std::unique_ptr<audio2txt::DictationVAD> _vad;
+    NSString *_hints;
+}
+
+- (instancetype)initWithEncoderStages:(NSArray *)stages {
+#ifdef A2_APPLE_LINEAR
+    if ((self = [super init])) {
+        _speech.phrase = std::make_unique<audio2txt::PhraseEncoder>();
+        _speech.phrase->stages = [stages copy];
+    }
+    return self;
+#else
+    return [self init];
+#endif
+}
+
+- (NSString *)recognize:(NSData *)pcm models:(NSURL *)models hints:(NSString *)hints
+                  error:(NSError **)error {
+    try {
+        if (!_vad) {
+            NSURL *url = [NSBundle.mainBundle URLForResource:@"silero_vad" withExtension:@"onnx"
+                                                subdirectory:@"PortableEngine"];
+            if (!url) throw std::runtime_error("В сборке нет модели Silero.");
+            _vad = std::make_unique<audio2txt::DictationVAD>(url.fileSystemRepresentation);
+        }
+        // Hints live in the model, not in the stream. Reuse the expensive
+        // weights between phrases only until the user edits their dictionary.
+        if (![_hints isEqualToString:hints]) {
+            if (_speech.model) SherpaOnnxDestroyOfflineRecognizer(_speech.model);
+            _speech.model = nullptr;
+            _hints = [hints copy];
+        }
+        const float *samples = static_cast<const float *>(pcm.bytes);
+        const size_t total = pcm.length / sizeof(float);
+        NSMutableArray<NSString *> *parts = [NSMutableArray array];
+        for (size_t start = 0; start < total;) {
+            @autoreleasepool {
+                // Match nextCut in worker-pcm-v3.js. Preserve the tail after
+                // the quietest 20 ms window, including a partial last word.
+                size_t count = total - start;
+                if (count > 22 * 16000) {
+                    float best = INFINITY;
+                    for (size_t offset = 16 * 16000; offset < 22 * 16000; offset += 320) {
+                        float energy = 0;
+                        for (size_t i = 0; i < 320; i++) energy += std::abs(samples[start + offset + i]);
+                        if (energy < best) { best = energy; count = offset + 320; }
+                    }
+                }
+                const float *block = samples + start;
+                start += count;
+                if (!_vad->containsSpeech(block, count)) continue;
+                NSMutableData *input = [NSMutableData dataWithBytes:block length:count * sizeof(float)];
+                if (count < 4000) input.length = 4000 * sizeof(float);
+                NSString *raw = _speech.run(models, input, hints);
+                NSDictionary *result = [NSJSONSerialization JSONObjectWithData:[raw dataUsingEncoding:NSUTF8StringEncoding]
+                                                                        options:0 error:nullptr];
+                if (![result[@"text"] isKindOfClass:NSString.class])
+                    throw std::runtime_error("Не удалось прочитать результат диктовки.");
+                NSString *part = [result[@"text"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if (part.length) [parts addObject:part];
+            }
+        }
+        return [parts componentsJoinedByString:@" "];
+    } catch (const std::exception &e) {
+        if (error) *error = [NSError errorWithDomain:@"Audio2TXT.Dictation" code:1
+                              userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithUTF8String:e.what()]}];
+        return nil;
+    }
+}
+@end

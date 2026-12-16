@@ -32,6 +32,11 @@ struct Audio2TXTApp: App {
                 .onOpenURL { url in
                     Task {
                         if url.isFileURL { await library.importAudio(url) }
+                        else if url.scheme == Bundle.main.bundleIdentifier, url.host == "dictate" {
+                            if DictationChannel.shared?.takeStart() == true {
+                                await library.startVoiceInput(keyboard: true)
+                            }
+                        }
                         else if url.scheme == "ru.audio2txt.ios", url.host == "recording",
                                 let id = UUID(uuidString: url.lastPathComponent) { recordingLink = id }
                         else if url.scheme == "ru.audio2txt.ios" { await library.handleCallback(url) }
@@ -112,6 +117,7 @@ struct Home: View {
     @State private var search = ""
     @State private var settings = false
     @State private var showTrash = false
+    @State private var keyboardSetup = false
     @State private var importing = false
     @State private var renameItem: Recording?
     @State private var renameText = ""
@@ -129,6 +135,9 @@ struct Home: View {
                     BrandMark().frame(width: 26, height: 24)
                     Text("Audio2TXT").font(.title3.weight(.heavy))
                     Spacer()
+                    if library.capture == nil && !library.voice.active {
+                        IconControl(image: "keyboard", label: "Диктовка с клавиатуры") { keyboardSetup = true }
+                    }
                     IconControl(image: "gearshape", label: "Настройки") { settings = true }
                 }
                 .frame(maxWidth: 640)
@@ -213,6 +222,49 @@ struct Home: View {
         }
         .foregroundStyle(Palette.foreground)
         .tint(Palette.accent)
+        .sheet(isPresented: $keyboardSetup) {
+            NavigationStack {
+                VStack(alignment: .leading, spacing: 18) {
+                    Label("Диктовка с клавиатуры", systemImage: "keyboard").font(.title2.bold())
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            // iOS открывает карточку приложения. Выбор клавиатуры
+                            // и разрешение на обмен остаются за пользователем.
+                            // Не закрываем лист, чтобы после возврата из настроек
+                            // сразу можно было включить микрофон.
+                            let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Audio2TXT"
+                            Text("Один раз на iPhone").font(.headline)
+                            Text("Настройки → Основные → Клавиатура → Клавиатуры → Новые клавиатуры")
+                            Text("Выберите \(name). В списке нажмите на неё ещё раз и включите «Разрешить полный доступ» для обмена с приложением.")
+                            Text("Если в настройках приложения есть пункт «Клавиатуры», включить её можно и там.")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                            Button {
+                                if let url = URL(string: UIApplication.openSettingsURLString) {
+                                    openURL(url)
+                                }
+                            } label: {
+                                Label("Настройки \(name)", systemImage: "gearshape")
+                                    .font(.headline).frame(maxWidth: .infinity, minHeight: 40)
+                            }.buttonStyle(.bordered)
+                            Divider()
+                            Text("В другом приложении удерживайте 🌐 и выберите \(name). Нажмите «Диктовать», скажите фразу и нажмите «Вставить текст».")
+                            Text("Если iOS не даёт панели доступ к микрофону, запустите здесь одну фразу и вернитесь к полю ввода. GigaAM работает на iPhone. В записях фраза не сохраняется.")
+                                .foregroundStyle(.secondary)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    Button {
+                        keyboardSetup = false
+                        if library.modelsReady {
+                            Task { await library.startVoiceInput(keyboard: true) }
+                        } else { settings = true }
+                    } label: {
+                        Text(library.modelsReady ? "Продиктовать через приложение" : "Открыть настройки моделей")
+                            .font(.headline).frame(maxWidth: .infinity, minHeight: 44)
+                    }.buttonStyle(.borderedProminent).tint(Color(uiColor: Palette.action)).foregroundStyle(.white)
+                }.padding(22)
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { keyboardSetup = false } } }
+            }.presentationDetents([.fraction(0.75), .large])
+        }
         .sheet(isPresented: $settings) { Settings(library: library) }
         .sheet(isPresented: $showTrash) { trash }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.audio, .movie], allowsMultipleSelection: true) { result in
@@ -264,6 +316,12 @@ struct Home: View {
                 return
             }
             #endif
+            #if AUDIO2TXT_KEYBOARD_BENCH
+            if ProcessInfo.processInfo.arguments.contains("--audio2txt-keyboard-benchmark") {
+                await KeyboardBenchmark.run()
+                return
+            }
+            #endif
             #if DEBUG
             if isEngineTest {
                 await launchLocalSmokeIfRequested()
@@ -274,6 +332,9 @@ struct Home: View {
             await library.openShareInbox()
             await launchLocalSmokeIfRequested()
         }
+        .onChange(of: library.dictionary.value, initial: true) { _, value in
+            try? DictationChannel.shared?.share(value)
+        }
         .onChange(of: phase, initial: true) { _, value in
             #if DEBUG && targetEnvironment(simulator)
             if StorePreview.scene != nil { return }
@@ -281,9 +342,19 @@ struct Home: View {
             #if DEBUG
             if isEngineTest { return }
             #endif
+            #if AUDIO2TXT_KEYBOARD_BENCH
+            if ProcessInfo.processInfo.arguments.contains("--audio2txt-keyboard-benchmark") { return }
+            #endif
             library.setForeground(value == .active)
             if value == .active {
                 library.maintenance(retentionDays: retentionDays)
+                // When the extension cannot open a URL, the user can
+                // switch manually. The same one-shot request covers both.
+                if DictationChannel.shared?.takeStart() == true {
+                    keyboardSetup = false
+                    path = []
+                    Task { await library.startVoiceInput(keyboard: true) }
+                }
                 Task { await library.openShareInbox() }
             }
         }
@@ -361,11 +432,44 @@ struct Home: View {
     private var controls: some View {
         VStack(spacing: 0) {
             Divider()
-            if let capture = library.capture {
+            if library.voice.active {
+                let voice = library.voice
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Image(systemName: voice.keyboard ? "keyboard" : "mic.fill").foregroundStyle(Palette.recording)
+                        switch voice.phase {
+                        case .ready:
+                            Text("Вернитесь к клавиатуре")
+                            Spacer()
+                            Text(timerInterval: Date()...max(Date(), voice.until), countsDown: true)
+                                .monospacedDigit().frame(width: 65)
+                        case .listening: Text("Говорите…")
+                        case .decoding: ProgressView(); Text("Распознаём на iPhone…")
+                        case .result: Text("Текст готов")
+                        case .failed: Text("Повторите фразу")
+                        }
+                    }.font(.headline)
+                    if voice.keyboard && voice.phase == .ready {
+                        Text("Смахните вправо по нижнему краю экрана. Дождитесь надписи «Говорите…» в панели Audio2TXT.")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Button { voice.stop() } label: {
+                            Text(voice.keyboard ? "Выключить диктовку" : "Отмена")
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }.buttonStyle(.bordered)
+                        if !voice.keyboard && voice.phase == .listening {
+                            Button { voice.finish() } label: {
+                                Text("Готово").frame(maxWidth: .infinity, minHeight: 44)
+                            }.buttonStyle(.borderedProminent).tint(Color(uiColor: Palette.action)).foregroundStyle(.white)
+                        }
+                    }
+                }.padding(.horizontal, 20).padding(.vertical, 14).frame(maxWidth: 640)
+            } else if let capture = library.capture {
                 VStack(alignment: .leading, spacing: 14) {
                     HStack(spacing: 10) {
                         Circle().fill(Palette.recording).frame(width: 8, height: 8).accessibilityHidden(true)
-                        Text(capture.paused ? "На паузе" : capture.editingText ? "Диктовка" : "Идёт запись")
+                        Text(capture.paused ? "На паузе" : "Идёт запись")
                             .font(.subheadline.weight(.semibold))
                         Spacer()
                         Text(clock(capture.elapsed)).monospacedDigit().font(.title2.weight(.semibold))
@@ -390,7 +494,7 @@ struct Home: View {
                     }.buttonStyle(.borderedProminent).tint(Color(uiColor: Palette.action)).foregroundStyle(.white)
                     Menu {
                         Button("Импорт из файлов", systemImage: "folder") { importing = true }
-                        Button("Диктовка", systemImage: "text.bubble") { Task { await library.startCapture(dictation: true) } }
+                        Button("Диктовка", systemImage: "text.bubble") { Task { await library.startVoiceInput(keyboard: false) } }
                     } label: {
                         Image(systemName: "plus").font(.system(size: 20, weight: .semibold))
                             .frame(width: 54, height: 54)
@@ -423,7 +527,7 @@ struct Home: View {
     #if DEBUG
     private var isEngineTest: Bool {
         let arguments = ProcessInfo.processInfo.arguments
-        return arguments.contains("--audio2txt-playback-smoke") || arguments.contains("--audio2txt-vad-smoke") || arguments.contains("--audio2txt-overlap-smoke")
+        return arguments.contains("--audio2txt-keyboard-smoke") || arguments.contains("--audio2txt-playback-smoke") || arguments.contains("--audio2txt-vad-smoke") || arguments.contains("--audio2txt-overlap-smoke")
     }
     #endif
 
@@ -433,6 +537,7 @@ struct Home: View {
         if arguments.contains("--audio2txt-overlap-smoke") { await OverlapSmoke.run() }
         if arguments.contains("--audio2txt-vad-smoke") { await DictationSmoke.run() }
         #if targetEnvironment(simulator)
+        if arguments.contains("--audio2txt-keyboard-smoke") { await VoiceInput.smoke(in: library) }
         if arguments.contains("--audio2txt-playback-smoke") { await IntegrationSmoke.runPlayback(library: library) }
         if arguments.contains("--audio2txt-account-smoke") { await IntegrationSmoke.runAccountDeletion(library: library) }
         if arguments.contains("--audio2txt-smoke") { await IntegrationSmoke.run(library: library) }

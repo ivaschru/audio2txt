@@ -28,7 +28,7 @@ enum StorePreview {
     // Render the same controls as during a take, without capturing the Mac's
     // microphone or creating a system Live Activity in the simulator.
     static var capture: Library.Capture {
-        Library.Capture(id: UUID(), date: .now.addingTimeInterval(-138), editingText: false,
+        Library.Capture(id: UUID(), date: .now.addingTimeInterval(-138),
                         elapsed: 138, level: 0.91)
     }
 
