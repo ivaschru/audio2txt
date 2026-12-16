@@ -382,6 +382,62 @@ private final class PanelSmoke: NSObject, WKScriptMessageHandlerWithReply {
         for _ in 0..<150 where !loaded { try await Task.sleep(for: .milliseconds(100)) }
         guard loaded else { throw AppError.message("Панель не открылась") }
         let bytes = try Data(contentsOf: wav).base64EncodedString()
+        #if AUDIO2TXT_KEYBOARD_BENCH && !AUDIO2TXT_KEYBOARD_COREML
+        // Два последовательных запуска одного и того же worker на тех же
+        // PCM и словаре. Не держим вторую копию весов во время измерения.
+        // Длинная запись пересекает границу разбиения по паузам. Считаем
+        // готовые блоки GPU, чтобы переход на CPU был виден в отчёте.
+        for cpu in [false, true] {
+            let report = try await view.callAsyncJavaScript("""
+                reset();
+                const audio = new OfflineAudioContext(1,1,16000);
+                const input = Uint8Array.from(atob(wav), c => c.charCodeAt(0));
+                const samples = (await audio.decodeAudioData(input.buffer)).getChannelData(0);
+                const begin = performance.now();
+                const test = new Worker("/audio/local-assets/phrase.js" + (cpu ? "?cpu" : ""));
+                let blocks = 0;
+                const lines = [];
+                function next(initial = false) {
+                    return new Promise((resolve, reject) => {
+                        test.onerror = e => reject(Error(e.message));
+                        test.onmessage = ({data}) => {
+                            if (data.type === "failed") reject(Error(data.reason));
+                            if (data.label === "gpu-encoded") blocks++;
+                            if (data.label === "gpu-unavailable") lines.push("fallback");
+                            if (data.label === "gpu-ready" || data.label === "created") {
+                                lines.push(data.label + " init " + Math.round(performance.now()-begin) + " ms");
+                                // При потере GPU повторный created относится к текущей
+                                // фразе. Ждём её результат, как и при обычной работе.
+                                if (initial) resolve();
+                            }
+                            if (data.type === "result") resolve(data.text);
+                        };
+                    });
+                }
+                try {
+                    const ready = next(true);
+                    test.postMessage({hints:"проверка"});
+                    await ready;
+                    for (const count of [1, 3, 14, 1]) {
+                        const stride = samples.length + 5000;
+                        const pcm = new Float32Array(stride * count - 5000);
+                        for (let i=0; i<count; i++) pcm.set(samples, i*stride);
+                        const length = Math.round(pcm.length/16);
+                        blocks = 0;
+                        const result = next();
+                        const start = performance.now();
+                        test.postMessage({samples:pcm},[pcm.buffer]);
+                        const text = await result;
+                        const elapsed = Math.round(performance.now()-start);
+                        const hits = (text.toLowerCase().match(/проверка/g) || []).length;
+                        lines.push(length+" ms -> "+elapsed+" ms, GPU "+blocks+", words "+hits+"/"+count);
+                    }
+                    return lines.join("\\n");
+                } finally { test.terminate(); }
+                """, arguments: ["wav": bytes, "cpu": cpu], in: nil, contentWorld: .page)
+            KeyboardBenchmark.log(report as? String ?? "Нет отчёта")
+        }
+        #else
         #if AUDIO2TXT_KEYBOARD_BENCH
         let cases = Array(repeating: "проверка", count: 4)
         #else
@@ -422,6 +478,7 @@ private final class PanelSmoke: NSObject, WKScriptMessageHandlerWithReply {
                 throw AppError.message("GigaAM в панели " + hints + " – " + (answer ?? stage ?? "нет ответа"))
             }
         }
+        #endif
     }
 }
 
@@ -652,6 +709,7 @@ enum KeyboardBenchmark {
             guard let files = DictationChannel.shared else { throw AppError.message("Нет общей папки") }
             try ModelStore().shareRecognition(with: files)
             let wav = engine.appending(path: "voice-test.wav")
+            #if AUDIO2TXT_KEYBOARD_COREML
             let sample = try AVAudioFile(forReading: wav)
             let pcm = AVAudioPCMBuffer(pcmFormat: sample.processingFormat, frameCapacity: AVAudioFrameCount(sample.length))!
             try sample.read(into: pcm)
@@ -664,6 +722,7 @@ enum KeyboardBenchmark {
             catch { log("Core ML error \(error.localizedDescription.prefix(140))") }
             do { try await native(bytes, accelerated: false) }
             catch { log("CPU error \(error.localizedDescription.prefix(140))") }
+            #endif
             try await PanelSmoke().run(files, wav: wav)
             log("done")
         } catch { log("error \(error.localizedDescription.prefix(140))") }

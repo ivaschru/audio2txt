@@ -1,7 +1,7 @@
 "use strict";
 // The bundled Audio2TXT worker owns PCM chunking, pause boundaries and
 // GigaAM decoding. Keep that code unchanged for ordinary transcriptions.
-importScripts("./worker-pcm-v3.js");
+importScripts("./worker-pcm-v3.js", "./giga-gpu.js");
 
 // The native BPE loader creates threads unavailable to the single-thread
 // WebAssembly build. Merge the same vocabulary pairs in score order here.
@@ -53,6 +53,11 @@ let provideHints;
 const requestedHints = new Promise(resolve => { provideHints = resolve; });
 async function preparePhrase() {
   let hints;
+  // Компилируем шейдеры параллельно с чтением файлов. Микрофон
+  // и подсказки пользователя для подготовки GPU не нужны.
+  // Только сравнительный замер Dev открывает worker с ?cpu. Панель
+  // всегда запрашивает WebGPU, если он доступен в этом процессе.
+  const pending = self.location.search === "?cpu" ? Promise.resolve(null) : gigaDevice().catch(() => null);
   await createRuntime();
   const files = [];
   const install = (name, bytes) => {
@@ -79,8 +84,35 @@ async function preparePhrase() {
     if (!response.ok) throw Error("Локальная модель недоступна");
     return new Uint8Array(await response.arrayBuffer());
   }
+  let gpu = null;
+  const encoder = "encoder.int8.onnx";
+  async function accelerate(bytes) {
+    const context = await pending;
+    if (!context) return;
+    try {
+      const description = await local("./gigaam-weight-only.onnx");
+      const graph = gigaGraph(description, bytes);
+      // Ошибка выделения памяти под веса приходит асинхронно. Пока
+      // устройство не подтвердило загрузку, сохраняем исходник для CPU.
+      const {device} = context;
+      device.pushErrorScope("validation");
+      device.pushErrorScope("out-of-memory");
+      const encoder = gigaEncoder(context, graph);
+      const memory = await device.popErrorScope();
+      const validation = await device.popErrorScope();
+      if (memory || validation) throw Error((memory || validation).message);
+      gpu = {device, ...encoder};
+    } catch (error) {
+      context.device.destroy();
+      progress("gpu-unavailable");
+    }
+  }
   for (const [file, size] of model.files) {
     let bytes = await local(new URL(file, model.directory), size);
+    if (file === encoder) {
+      await accelerate(bytes);
+      if (gpu) continue;
+    }
     if (file === "tokens.txt") hints = await requestedHints;
     if (file === "tokens.txt" && hints) {
       const decoder = new TextDecoder();
@@ -106,10 +138,60 @@ async function preparePhrase() {
     Object.assign(config.modelConfig, {modelingUnit: "cjkchar"});
     Object.assign(config, {hotwordsFile: "/hints.txt", hotwordsScore: 1.5, decodingMethod: "modified_beam_search"});
   }
-  recognizer = new OfflineRecognizer(config, Module);
-  progress("created");
-  for (const name of files) Module.FS_unlink("/" + name);
-  if (!recognizer.handle) throw Error("GigaAM");
+  function open() {
+    recognizer = new OfflineRecognizer(config, Module);
+    if (!recognizer.handle) throw Error("GigaAM");
+  }
+  function cpu() {
+    open();
+    for (const name of files) Module.FS_unlink("/" + name);
+    progress("created");
+  }
+  if (!gpu) {
+    cpu();
+    return null;
+  }
+
+  // Порт – штатная точка подключения платформенного распознавания
+  // в transcribe. Не дублируем разбиение по паузам и не задаём предел
+  // для всей фразы. Следующий блок начинается после ответа на предыдущий.
+  const channel = new MessageChannel();
+  const decode = async samples => {
+    if (!gpu) return decodePortable(samples);
+    let output;
+    try {
+      output = await gpu.run(samples);
+    } catch (error) {
+      // WebKit может отозвать устройство под давлением памяти. Повторяем
+      // тот же блок на CPU, сохраняя предыдущие блоки и текущий словарь.
+      gpu.device.destroy();
+      gpu = null;
+      progress("gpu-unavailable");
+      const size = model.files.find(([name]) => name === encoder)[1];
+      install(encoder, await local(new URL(encoder, model.directory), size));
+      cpu();
+      return decodePortable(samples);
+    }
+    // Из GPU забираем только признаки текущего блока. Файл живёт в
+    // памяти WASM, без записи на диск. Сами коэффициенты энкодера
+    // в эту сессию Sherpa не загружаются.
+    Module.FS_createDataFile("/", encoder, gpu.encoded(output), true, false, true);
+    try {
+      open();
+      const result = decodePortable(samples);
+      progress("gpu-encoded");
+      return result;
+    } finally {
+      if (recognizer?.handle) recognizer.free();
+      Module.FS_unlink("/" + encoder);
+    }
+  };
+  channel.port1.onmessage = async ({data}) => {
+    try { channel.port1.postMessage({result: await decode(data.samples)}); }
+    catch (error) { channel.port1.postMessage({error: String(error)}); }
+  };
+  progress("gpu-ready");
+  return channel.port2;
 }
 
 // Инициализация одна на весь срок жизни worker. При отмене и закрытии
@@ -123,9 +205,9 @@ self.onmessage = async ({data}) => {
     return;
   }
   try {
-    await ready;
+    const inference = await ready;
     progress("decoding");
-    const {document} = await transcribe(data.samples, data.samples.length, false);
+    const {document} = await transcribe(data.samples, data.samples.length, false, null, inference);
     self.postMessage({type: "result", text: document.cues.map(cue => restore(cue.text)).join(" ").trim()});
   } catch (error) { failed(error); }
 };

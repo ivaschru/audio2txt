@@ -123,7 +123,10 @@ final class EngineLocalServer: @unchecked Sendable {
             // В компактной сборке WebKit запрашивает тот же URL. Отдаём
             // подписанный gzip из пакета напрямую. Записи и загруженные
             // модели по-прежнему читаются без изменения их байтов.
-            let directory = (relative == "panel.js" || relative == "phrase.js") ? (panel ?? resources) : resources
+            // WebGPU и разбор графа доступны только из подписанной панели.
+            // Веса поступают из той же общей папки, что и для WebAssembly.
+            let scripts = ["panel.js", "phrase.js", "giga-graph.js", "giga-gpu.js", "giga-kernels.js"]
+            let directory = scripts.contains(relative) ? (panel ?? resources) : resources
             let resource = directory.appending(path: relative)
             if relative.hasSuffix(".wasm"),
                FileManager.default.fileExists(atPath: resource.appendingPathExtension("gz").path) {
