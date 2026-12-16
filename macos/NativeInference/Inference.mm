@@ -56,11 +56,14 @@ struct Speech {
     const SherpaOnnxOfflineRecognizer *accelerated = nullptr;
     audio2txt::CoreMLEncoder encoder;
     bool tryCoreML = audio2txt::CoreMLEncoder::available();
+    bool recordingLease = false;
+    bool selectedForRecording = false;
 #endif
     ~Speech() {
         if (model) SherpaOnnxDestroyOfflineRecognizer(model);
 #if defined(__arm64__) && defined(A2_APPLE_LINEAR)
         if (accelerated) SherpaOnnxDestroyOfflineRecognizer(accelerated);
+        if (recordingLease) audio2txt::MetalSpeechCache::process().endRecording();
 #endif
     }
 
@@ -114,29 +117,71 @@ struct Speech {
         return result;
     }
 
+    void prepareRecording(uint64_t samples) {
+#if defined(__arm64__) && defined(A2_APPLE_LINEAR)
+        // A cold GPU launch swamped the savings on short files. Start the
+        // warm-up for long recordings when the exact decoded duration is known.
+        constexpr uint64_t longRecording = 30 * 16000;
+        if (!tryCoreML || recordingLease || samples < longRecording || audio2txt::CoreMLEncoder::forced())
+            return;
+        recordingLease = true;
+        audio2txt::MetalSpeechCache::process().beginRecording();
+#endif
+    }
+
+    void prepareDictation() {
+#if defined(__arm64__) && defined(A2_APPLE_LINEAR)
+        if (tryCoreML && !audio2txt::CoreMLEncoder::forced())
+            audio2txt::MetalSpeechCache::process().startDictation();
+#endif
+    }
+
     NSString *runCoreML(NSURL *root, NSData *samples, NSString *hotwords, int threads) {
 #if defined(__arm64__) && defined(A2_APPLE_LINEAR)
-        if (tryCoreML) {
-            try {
-                if (!accelerated) accelerated = open(root, hotwords, threads,
-                    [audio2txt::CoreMLEncoder::assets() URLByAppendingPathComponent:@"phrase-encoder.onnx"]);
-                audio2txt::CoreMLCall call(encoder);
-                encoder.predicted = false;
-                NSString *result = decode(accelerated, samples);
-                if (encoder.predicted) {
-                    if (report) std::fputs("GigaAM encoder: Core ML\n", stderr);
-                    return result;
-                }
-            } catch (const std::exception &) {
-                // A failed Core ML path must not terminate the recording job.
-                tryCoreML = false;
+        if (!tryCoreML) return nil;
+        try {
+            // The comparison harness may run the GPU deliberately cold. In
+            // automatic mode a missing model set returns without waiting.
+            if (!encoder.models && audio2txt::CoreMLEncoder::forced()) {
+                encoder.models = audio2txt::CoreMLEncoder::loadModels(false);
+                if (!encoder.models) tryCoreML = false;
             }
+            if (!encoder.models) return nil;
+            if (!accelerated) accelerated = open(root, hotwords, threads,
+                [audio2txt::CoreMLEncoder::assets() URLByAppendingPathComponent:@"phrase-encoder.onnx"]);
+            audio2txt::CoreMLCall call(encoder);
+            encoder.predicted = false;
+            NSString *result = decode(accelerated, samples);
+            if (encoder.predicted) {
+                if (report) std::fputs("GigaAM encoder: Metal\n", stderr);
+                return result;
+            }
+        } catch (const std::exception &) {
+            // Retry the original PCM block through the existing CPU engine.
         }
+        encoder.models = {};
+        tryCoreML = false;
 #endif
         return nil;
     }
 
+    NSString *runDictation(NSURL *root, NSData *samples, NSString *hotwords) {
+#if defined(__arm64__) && defined(A2_APPLE_LINEAR)
+        if (tryCoreML && !encoder.models && !audio2txt::CoreMLEncoder::forced())
+            encoder.models = audio2txt::MetalSpeechCache::process().snapshot();
+#endif
+        return runCoreML(root, samples, hotwords, 1);
+    }
+
     NSString *run(NSURL *root, NSData *samples, NSString *hotwords) {
+#if defined(__arm64__) && defined(A2_APPLE_LINEAR)
+        // Pin the decision before the first speech block. A late warm-up
+        // can help the next recording without changing this job's decoder.
+        if (!selectedForRecording) {
+            selectedForRecording = true;
+            if (recordingLease) encoder.models = audio2txt::MetalSpeechCache::process().snapshot();
+        }
+#endif
         if (NSString *result = runCoreML(root, samples, hotwords, 3)) return result;
         if (!model) model = open(root, hotwords, 3);
         if (report) std::fputs("GigaAM encoder: CPU\n", stderr);
@@ -239,12 +284,16 @@ struct Models {
     NSDictionary *body = message.body;
     NSString *kind = body[@"kind"];
     BOOL asr = [kind isEqual:@"speech"];
-    dispatch_async(asr ? _speechQueue : _modelQueue, ^{
+    BOOL prepare = [kind isEqual:@"prepareSpeech"];
+    dispatch_async(asr || prepare ? _speechQueue : _modelQueue, ^{
         @autoreleasepool {
             id value = nil;
             NSString *error = nil;
             try {
-                if (asr) {
+                if (prepare) {
+                    self->_speech.prepareRecording([body[@"sampleCount"] unsignedLongLongValue]);
+                    value = @YES;
+                } else if (asr) {
                     NSData *pcm = [[NSData alloc] initWithBase64EncodedString:body[@"samples"] options:0];
                     if (!pcm.length || pcm.length % 4 || pcm.length > 22 * 16000 * sizeof(float))
                         throw std::runtime_error("Повреждён блок речи.");
@@ -294,12 +343,13 @@ int Audio2TXTRunDictationEncoder(NSURL *models) {
         [NSString stringWithUTF8String:line.c_str()] options:0];
     NSString *hotwords = [[NSString alloc] initWithData:dictionary encoding:NSUTF8StringEncoding];
     if (!hotwords) return 2;
+    speech.prepareDictation();
     while (std::getline(std::cin, line)) {
         @autoreleasepool {
             NSData *pcm = [[NSData alloc] initWithBase64EncodedString:
                 [NSString stringWithUTF8String:line.c_str()] options:0];
             if (!pcm.length || pcm.length % sizeof(float)) return 2;
-            NSString *result = speech.runCoreML(models, pcm, hotwords, 1);
+            NSString *result = speech.runDictation(models, pcm, hotwords);
             // A whole-block retry uses the existing Python CPU recognizer.
             // The caller keeps its VAD, overlap and spelling state across it.
             if (!result) std::cout << "null" << std::endl;

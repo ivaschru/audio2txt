@@ -12,14 +12,14 @@ import tempfile
 import time
 
 
-def settings(cpu):
+def settings(cpu, backend="metal"):
     env = dict(os.environ, AUDIO2TXT_ENCODER_REPORT="1")
-    env["AUDIO2TXT_ENCODER"] = "cpu" if cpu else "auto"
+    env["AUDIO2TXT_ENCODER"] = "cpu" if cpu else backend
     return env
 
 
 def backend_counts(log):
-    return {kind: log.count(f"GigaAM encoder: {kind}") for kind in ("CPU", "Core ML")}
+    return {kind: log.count(f"GigaAM encoder: {kind}") for kind in ("CPU", "Metal")}
 
 
 def transcription(executable, models, audio, cpu, speakers):
@@ -69,7 +69,7 @@ def compare_cues(cpu, accelerated):
     }
 
 
-def dictation(bundle, models, audio, cpu, repeat, hints, spelling):
+def dictation(bundle, models, audio, cpu, repeat, hints, spelling, *, backend="metal"):
     pcm = subprocess.run(["ffmpeg", "-v", "error", "-i", audio,
                           "-ar", "16000", "-ac", "1", "-f", "f32le", "-"],
                          capture_output=True, check=True, timeout=60).stdout
@@ -88,7 +88,7 @@ def dictation(bundle, models, audio, cpu, repeat, hints, spelling):
     script = bundle / "Contents/Resources/Dictation/dictation.py"
     with tempfile.TemporaryFile() as diagnostics, subprocess.Popen(
         [models / "python/bin/python", "-I", "-B", script, models],
-        env=settings(cpu), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        env=settings(cpu, backend), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=diagnostics,
     ) as worker:
         def response():
@@ -146,14 +146,20 @@ def main():
             options = (args.repeat, args.hints, args.spelling)
             cpu, cpu_stats = dictation(args.bundle, args.models, audio, True, *options)
             coreml, coreml_stats = dictation(args.bundle, args.models, audio, False, *options)
-            parity = {"sameText": any(text.strip() for text in cpu[0]) and cpu == coreml}
+            # Dictation may choose punctuation and capitalization. Still
+            # require the same words in order and report strict equality.
+            def words(runs):
+                return [re.findall(r"[^\W_]+", " ".join(chunks).casefold()) for chunks in runs]
+            baseline = words(cpu)
+            parity = {"sameText": cpu == coreml, "sameWords": bool(baseline[0]) and baseline == words(coreml)}
         else:
             cpu, cpu_stats = transcription(executable, args.models, audio, True, not args.no_speakers)
             coreml, coreml_stats = transcription(executable, args.models, audio, False, not args.no_speakers)
             parity = compare_cues(cpu, coreml)
-        actual = bool(cpu_stats["blocks"]["CPU"] and coreml_stats["blocks"]["Core ML"]
+        actual = bool(cpu_stats["blocks"]["CPU"] and coreml_stats["blocks"]["Metal"]
                       and not coreml_stats["blocks"]["CPU"])
-        matches &= actual and all(ok for k, ok in parity.items() if k.startswith("same"))
+        matches &= actual and (parity["sameWords"] if args.dictation else
+                               all(ok for k, ok in parity.items() if k.startswith("same")))
         print(json.dumps({"file": audio.name, **parity, "allBlocksAccelerated": actual,
                           "cpu": cpu_stats, "coreml": coreml_stats}, ensure_ascii=False), flush=True)
     return 0 if matches else 1

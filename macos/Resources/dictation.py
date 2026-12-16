@@ -108,11 +108,13 @@ class Decoder:
         self.hints = ()
         self.cpu = None
         self.child = None
+        self.try_metal = False
         self.configured = False
         self.helper = coreml_helper()
 
     def configure(self, hints):
         if self.configured and hints == self.hints:
+            self.try_metal = self.child is not None
             return
         self.close()
         self.cpu = None
@@ -124,7 +126,10 @@ class Decoder:
                 self.send("\n".join(hints).encode("utf-8"))
             except OSError:
                 self.close()
-        if not self.child:
+        self.try_metal = self.child is not None
+        # Prep the usual CPU model while the native helper builds its Metal
+        # pipelines. The first phrase can finish even if Metal is still cold.
+        if not self.try_metal or os.environ.get("AUDIO2TXT_ENCODER") != "metal":
             self.cpu = configured_recognizer(self.root, hints)
         self.configured = True
 
@@ -145,16 +150,23 @@ class Decoder:
         self.child.stdin.flush()
 
     def decode(self, samples):
-        if self.child:
+        if self.try_metal:
             try:
                 self.send(samples.tobytes())
                 line = self.child.stdout.readline().strip()
                 if line and line != b"null":
-                    return SimpleNamespace(**json.loads(base64.b64decode(line)))
+                    result = SimpleNamespace(**json.loads(base64.b64decode(line)))
+                    # Keep the CPU model only while using it. Both engines
+                    # remain governed by the existing dictation unload timer.
+                    self.cpu = None
+                    return result
                 if not line:
                     self.close()
             except (OSError, ValueError):
                 self.close()
+            # Metal can be reconsidered at the next gesture. A CPU decision
+            # stays in force across every overlapping block of this one.
+            self.try_metal = False
         # Retry only the ASR part on CPU. VAD and overlap handling have not
         # consumed the block yet, so a failed acceleration cannot duplicate it.
         if self.cpu is None:
