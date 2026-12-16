@@ -7,9 +7,11 @@ import WebKit
 /// If capture is unavailable the containing app can handle a single phrase.
 final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWithReply, WKNavigationDelegate, WKUIDelegate {
     private let status = UILabel()
+    private let globe = UIButton(type: .system)
     private let cancel = UIButton(type: .system)
     private let button = UIButton(type: .system)
     private let center = UIView()
+    private let buttonHeight: CGFloat = 50
     private var channel: DictationChannel?
     private var page: WKWebView?
     private var panelURL: URL?
@@ -20,20 +22,34 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
     private var timer: Timer?
     private var appName: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Audio2TXT" }
 
+    // При уходе из поля iOS ещё может вызвать textDidChange, хотя прокси
+    // уже вернул nil вместо заявленного в SDK NSUUID. Прямое чтение
+    // documentIdentifier в Swift падает до любой проверки. Вызываем тот
+    // же публичный getter как Objective-C и разрешаем отсутствие поля.
+    private var currentField: UUID? {
+        let getter = #selector(getter: UITextDocumentProxy.documentIdentifier)
+        return textDocumentProxy.perform(getter)?.takeUnretainedValue() as? UUID
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
-        hasDictationKey = true
-        let globe = UIButton(type: .system)
         globe.setImage(UIImage(systemName: "globe"), for: .normal)
         globe.accessibilityLabel = "Следующая клавиатура"
         globe.addTarget(self, action: #selector(handleInputModeList(from:with:)), for: .allTouchEvents)
         cancel.setImage(UIImage(systemName: "xmark"), for: .normal)
         cancel.accessibilityLabel = "Отменить фразу"
         cancel.addAction(UIAction { [weak self] _ in self?.cancelPhrase() }, for: .touchUpInside)
-        [globe, cancel].forEach {
-            $0.tintColor = .label
-            $0.widthAnchor.constraint(equalToConstant: 48).isActive = true
-        }
+        globe.tintColor = .label
+        cancel.tintColor = .label
+        // Боковые поля остаются симметричными и без кнопок. При начале
+        // записи крестик не сдвигает кнопку под пальцем.
+        let leading = UIView()
+        leading.addSubview(globe)
+        globe.translatesAutoresizingMaskIntoConstraints = false
+        // Слой WebKit может рисовать за скруглённым фоном HTML-кнопки.
+        // Ограничиваем всю поверхность тем же контуром, что и у UIKit.
+        center.clipsToBounds = true
+        center.layer.cornerRadius = buttonHeight / 2
         var style = UIButton.Configuration.filled()
         style.cornerStyle = .capsule
         style.baseBackgroundColor = UIColor(red: 0.64, green: 0.24, blue: 0.11, alpha: 1)
@@ -46,7 +62,7 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
         status.textAlignment = .center
         status.numberOfLines = 2
         status.adjustsFontSizeToFitWidth = true
-        let row = UIStackView(arrangedSubviews: [globe, center, cancel])
+        let row = UIStackView(arrangedSubviews: [leading, center, cancel])
         let stack = UIStackView(arrangedSubviews: [status, row])
         stack.axis = .vertical
         stack.spacing = 6
@@ -55,12 +71,32 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
         let height = view.heightAnchor.constraint(equalToConstant: 106)
         height.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            height, row.heightAnchor.constraint(equalToConstant: 50),
+            height, row.heightAnchor.constraint(equalToConstant: buttonHeight),
+            leading.widthAnchor.constraint(equalToConstant: 48),
+            cancel.widthAnchor.constraint(equalTo: leading.widthAnchor),
+            globe.leadingAnchor.constraint(equalTo: leading.leadingAnchor),
+            globe.trailingAnchor.constraint(equalTo: leading.trailingAnchor),
+            globe.topAnchor.constraint(equalTo: leading.topAnchor),
+            globe.bottomAnchor.constraint(equalTo: leading.bottomAnchor),
             stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 6),
             stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -6),
             stack.topAnchor.constraint(equalTo: view.topAnchor, constant: 4),
             stack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -10)
         ])
+    }
+
+    override func viewWillLayoutSubviews() {
+        super.viewWillLayoutSubviews()
+        // На iPhone с системным глобусом второй переключатель не нужен.
+        // iOS пересчитывает это условие при изменении раскладки.
+        globe.isHidden = !needsInputModeSwitchKey
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        // Сообщаем о собственной кнопке диктовки при подключении к
+        // очередному полю. В viewDidLoad системная панель ещё не подключена.
+        hasDictationKey = true
     }
 
     private func mount(_ control: UIView) {
@@ -84,12 +120,14 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
         // Preserve only an explicit pending move to the containing app.
         // Audio, the WebKit instance and an in-flight reply must not survive.
         abandon()
+        channel = nil
         super.viewWillDisappear(animated)
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
-        if let field, field != textDocumentProxy.documentIdentifier { cancelPhrase() }
+        guard channel != nil, field != currentField else { return }
+        cancelPhrase()
     }
 
     private func display(_ message: String, _ title: String, enabled: Bool = true, cancellable: Bool = false) {
@@ -106,7 +144,13 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
             display("Разрешите полный доступ в настройках клавиатуры.", "Диктовать", enabled: false)
             return
         }
-        field = textDocumentProxy.documentIdentifier
+        guard let id = currentField else {
+            // Не привязываем микрофон к исчезнувшему полю. Следующее
+            // textDidChange с доступным документом снова подготовит панель.
+            display("Выберите поле для ввода", "Диктовать", enabled: false)
+            return
+        }
+        field = id
         if channel.state?.phase == .ready { resumeNative(); return }
         guard FileManager.default.fileExists(atPath: channel.weights.path), channel.dictionary != nil else {
             fallback("Откройте \(appName) для подготовки моделей.")
@@ -134,6 +178,13 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
                     web.isOpaque = false
                     web.backgroundColor = .clear
                     web.scrollView.isScrollEnabled = false
+                    web.scrollView.contentInsetAdjustmentBehavior = .never
+                    if #available(iOS 26.0, *) {
+                        // Панель занимает одну строку, за ней нет текста,
+                        // который нужно размывать при прокрутке.
+                        web.scrollView.topEdgeEffect.isHidden = true
+                        web.scrollView.bottomEdgeEffect.isHidden = true
+                    }
                     self.page = web
                     self.mount(web)
                     web.load(URLRequest(url: url))
@@ -180,7 +231,7 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
                                replyHandler: @escaping (Any?, String?) -> Void) {
         guard let page, page === message.webView, message.frameInfo.isMainFrame,
-              let body = message.body as? [String: String], field == textDocumentProxy.documentIdentifier else {
+              let body = message.body as? [String: String], let field, field == currentField else {
             replyHandler(nil, "Панель закрыта")
             return
         }
@@ -260,7 +311,7 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
 
     private func resumeNative() {
         guard let state = channel?.state, state.phase == .ready else { return }
-        field = textDocumentProxy.documentIdentifier
+        guard let field, field == currentField else { return }
         display("Подключаем микрофон…", "Диктовка", enabled: false, cancellable: true)
         send(.init(session: state.session, phrase: UUID(), action: .record))
         watchNative()
@@ -292,7 +343,7 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
             return
         }
         guard let state = channel.state, state.session == cmd.session,
-              field == textDocumentProxy.documentIdentifier,
+              let field, field == currentField,
               state.phrase == nil || state.phrase == cmd.phrase else { cancelPhrase(); return }
         if state.phrase == cmd.phrase && (state.phase == .result || state.phase == .failed) {
             if let text = channel.take(session: cmd.session, phrase: cmd.phrase) {
