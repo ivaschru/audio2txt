@@ -11,6 +11,7 @@ let package = Package(
             dependencies: [.product(name: "Sparkle", package: "Sparkle")],
             linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])]
         ),
+        .testTarget(name: "CloudTests", dependencies: ["Audio2TXT"], path: "Tests/Cloud"),
     ],
     swiftLanguageModes: [.v5]
 )

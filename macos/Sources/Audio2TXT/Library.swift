@@ -186,7 +186,7 @@ final class Library: ObservableObject {
     private var saveTyping: Task<Void, Never>?
     private var syncTyping: Task<Void, Never>?
     @Published private var exchangingLibrary = false
-    @Published private(set) var cloudErrors: [UUID: String] = [:]
+    @Published private(set) var cloudErrors: [UUID: CloudTranscriptions.Issue] = [:]
     @Published private var cloudRequests = CloudTranscriptions()
     // Sign-out and bulk updates replace account data used by in-flight jobs.
     // Other cloud requests only touch their own row and can run together.
@@ -1450,7 +1450,15 @@ final class Library: ObservableObject {
             && item.cloudStart(for: owner) == nil
     }
 
-    func cloudProgress(for item: Item) -> String? {
+    // После отправки файла working очищается, а задание продолжает работать
+    // на сервере. Список и открытая карточка должны переключаться на него вместе.
+    func transcriptionProgress(for item: Item) -> String? {
+        if let activity = working[item.id] { return activity }
+        guard cloudErrors[item.id] == nil else { return nil }
+        return cloudProgress(for: item)
+    }
+
+    private func cloudProgress(for item: Item) -> String? {
         guard let owner = account?.accountId, item.cloudJobs[owner] != nil, !needsCloudStart(item) else { return nil }
         if cloudRequests.isActive(item.id) { return "Запускаем расшифровку…" }
         if case let .processing(message) = cloudPhase(for: item, owner: owner) { return message }
@@ -1474,7 +1482,7 @@ final class Library: ObservableObject {
             cloudErrors[item.id] = nil
             let card = item.links[owner]?.id
             do { try update(item.id) { $0.authorizeCloudStart(.init(job: job, dictionary: dictionary, cardID: card, preview: item.links[owner]?.hasTranscript != false), for: owner) } }
-            catch { cloudErrors[item.id] = error.localizedDescription }
+            catch { cloudErrors[item.id] = .init(error.localizedDescription) }
             watchCloudJobs(wake: true)
             return
         }
@@ -1488,19 +1496,25 @@ final class Library: ObservableObject {
             cloudRequests.finish(item.id)
             watchCloudJobs(wake: true)
         }
+        let card: String?
+        let job: String
         do {
-            let card = try await recordingCardForCloudJob(item, account: current)
-            let job = try await AudioImport.withUploadAudio(from: file) { audio in
-                working[item.id] = "Отправляем звук"
+            card = try await recordingCardForCloudJob(item, account: current)
+            job = try await AudioImport.withUploadAudio(from: file) { audio in
                 return try await cloud.upload(audio, title: item.title, recordedAt: item.recordedAt,
-                                              distinguishSpeakers: speakers, account: current) { [weak self] fraction in
-                    self?.working[item.id] = "\(Int(fraction * 100))% · Отправляем звук"
+                                              distinguishSpeakers: speakers, account: current) { [weak self] stage in
+                    self?.working[item.id] = stage
                 }
             }
+        } catch {
+            cloudErrors[item.id] = .init(error.localizedDescription, title: "Не удалось отправить звук")
+            return
+        }
+        do {
             try update(item.id) {
                 $0.authorizeCloudStart(.init(job: job, dictionary: dictionary, cardID: card, preview: $0.links[owner]?.hasTranscript != false), for: owner)
             }
-        } catch { cloudErrors[item.id] = error.localizedDescription }
+        } catch { cloudErrors[item.id] = .init(error.localizedDescription) }
     }
 
     private func recordingCardForCloudJob(_ item: Item, account: CloudAccount) async throws -> String? {
@@ -1610,10 +1624,9 @@ final class Library: ObservableObject {
             case "failed", "cancelled":
                 try update(id) { $0.clearCloudJob(for: owner) }
                 cloudRequests.setStatus(nil, for: id)
-                cloudErrors[id] = status.message
+                cloudErrors[id] = .init(status.message)
             default:
-                let message = status.message.isEmpty ? "Расшифровываем в облаке…" : status.message
-                let state = CloudTranscriptions.Status(job: job, phase: .processing(message))
+                let state = CloudTranscriptions.Status(job: job, phase: .processing(status.progressMessage))
                 if cloudRequests.statuses[id] != state { cloudRequests.setStatus(state, for: id) }
                 cloudErrors[id] = nil
             }
@@ -1623,7 +1636,7 @@ final class Library: ObservableObject {
                 report { try update(id) { $0.clearCloudJob(for: owner) } }
                 cloudRequests.setStatus(nil, for: id)
             }
-            cloudErrors[id] = error.localizedDescription
+            cloudErrors[id] = .init(error.localizedDescription, title: "Не удалось проверить статус")
         }
     }
 
@@ -1637,7 +1650,7 @@ final class Library: ObservableObject {
                 try await cloud.linkTranscription(intent.job, to: card, preview: intent.preview == true, account: account)
             } catch let error as HTTPFailure where error.status == 404 || error.status == 409 {
                 try update(id) { $0.cloudStarts?[account.accountId] = nil }
-                cloudErrors[id] = error.localizedDescription
+                cloudErrors[id] = .init(error.localizedDescription)
                 return
             }
         }
@@ -1655,7 +1668,7 @@ final class Library: ObservableObject {
                 // A missing response is resolved by reading the same job.
                 cloudRequests.setStatus(nil, for: id)
             }
-            cloudErrors[id] = error.localizedDescription
+            cloudErrors[id] = .init(error.localizedDescription)
         }
     }
 
