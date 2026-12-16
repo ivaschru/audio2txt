@@ -10,6 +10,9 @@ AUDIO2TXT_PORTABLE_ENGINE="$engine" AUDIO2TXT_SIGN_IDENTITY=- ./build.sh
 
 ./Tests/run.sh "$engine"
 
+# Тесты подставляют ответы HTTP внутри URLSession, без сети и реального аккаунта.
+swift test
+
 # Match the resident dictation worker's Python and ONNX runtime. The smoke
 # needs only the tiny bundled VAD and runs outside release signing.
 uv run --isolated --no-project --python 3.12 \

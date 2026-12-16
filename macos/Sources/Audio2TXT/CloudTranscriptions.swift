@@ -12,6 +12,18 @@ struct CloudStartIntent: Codable, Equatable {
 // Фоновые GET не блокируют библиотеку. Только явная отправка файла и POST
 // запуска занимают запись, чтобы второй клик не повторил платное действие.
 struct CloudTranscriptions {
+    // В списке показываем короткую причину, в карточке — подробности.
+    // Тайм-аут передачи случается ещё до создания задания распознавания.
+    struct Issue {
+        let title: String
+        let detail: String
+
+        init(_ detail: String, title: String = "Ошибка расшифровки в облаке") {
+            self.title = title
+            self.detail = detail
+        }
+    }
+
     enum Phase: Equatable {
         case ready
         case processing(String)

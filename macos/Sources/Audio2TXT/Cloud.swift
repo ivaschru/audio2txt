@@ -21,11 +21,42 @@ struct CloudJob: Decodable {
     let state: String
     let message: String
     let priceKopecks: Int?
+    let queuePosition: Int?
+    let finishSeconds: Double?
+    let durationMs: Int?
+
+    // Сервер оценивает время по скорости предыдущих заданий. До определения
+    // длительности это срок проверки файла. Когда оценка устарела, API
+    // возвращает null. Из этих данных нельзя вычислить процент готового текста.
+    var progressMessage: String {
+        var parts = [message.isEmpty ? "Расшифровываем в облаке…" : message]
+        if state == "queued", let queuePosition { parts.append("место \(queuePosition)") }
+        if let finishSeconds {
+            let target = durationMs == nil ? "до проверки файла" : "до готовности"
+            parts.append("\(target) \(Self.estimate(finishSeconds))")
+        } else if state == "running" || state == "queued" {
+            parts.append(state == "queued" ? "уточняем время ожидания" : "уточняем время обработки")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    // Такое же округление, как в личном кабинете. Даже при частом
+    // обновлении статуса оценка не выглядит точным обратным отсчётом.
+    private static func estimate(_ seconds: Double) -> String {
+        if seconds < 5 { return "меньше 5 с" }
+        if seconds <= 55 { return "около \(Int(ceil(seconds / 5)) * 5) с" }
+        let minutes = Int(ceil(seconds / 60))
+        let hours = minutes / 60
+        let rest = minutes % 60
+        if hours == 0 { return "около \(rest) мин" }
+        return rest == 0 ? "около \(hours) ч" : "около \(hours) ч \(rest) мин"
+    }
 }
 
 struct HTTPFailure: LocalizedError {
     let status: Int
     let message: String
+    let code: String?
     var errorDescription: String? { message }
 }
 
@@ -40,15 +71,14 @@ final class Cloud {
     private let callback = "ru.audio2txt.macos:/oauth/callback"
     private var pendingLogin: (state: String, verifier: String)?
 
-    init() {
+    init(configuration: URLSessionConfiguration = .ephemeral) {
         let local = UserDefaults.standard.string(forKey: "testCloudPort").flatMap(UInt16.init)
         origin = URL(string: local.map { "http://127.0.0.1:\($0)" } ?? Self.defaultOrigin)!
         // The API is bearer-only. Keep its cookies and caches independent from
         // the system browser and disable redirects so credentials stay on this origin.
-        let config = URLSessionConfiguration.ephemeral
-        config.httpShouldSetCookies = false
-        config.timeoutIntervalForRequest = 80
-        session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
+        configuration.httpShouldSetCookies = false
+        configuration.timeoutIntervalForRequest = 80
+        session = URLSession(configuration: configuration, delegate: NoRedirect(), delegateQueue: nil)
     }
 
     private var keychain: [String: Any] {
@@ -195,8 +225,25 @@ final class Cloud {
                                        data: dictionary.cloudStartBody(), account: account)
     }
 
+    // Только протокол передачи поддерживает повтор каждого шага. Общий send
+    // и платный /start не должны повторять запрос при потере ответа.
+    private static func canRetryUpload(_ error: Error) -> Bool {
+        if let http = error as? HTTPFailure {
+            return [408, 500, 502, 503, 504].contains(http.status)
+                || (http.status == 429 && http.code == "queue_full")
+        }
+        guard let url = error as? URLError else { return false }
+        switch url.code {
+        case .timedOut, .networkConnectionLost, .notConnectedToInternet,
+             .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
+            return true
+        default:
+            return false
+        }
+    }
+
     func upload(_ file: URL, title: String, recordedAt: Double?, distinguishSpeakers: Bool,
-                account: CloudAccount, progress: (Double) -> Void) async throws -> String {
+                account: CloudAccount, progress: (String) -> Void) async throws -> String {
         struct Upload: Decodable { let uploadId: String; let offset: Int; let chunkSize: Int }
         struct Offset: Decodable { let offset: Int }
         struct Finished: Decodable { let jobId: String }
@@ -214,7 +261,30 @@ final class Cloud {
         ]
         if let recordedAt { metadata["recordedAt"] = recordedAt }
         let fields = try JSONSerialization.data(withJSONObject: metadata)
-        let upload: Upload = try await send("/api/v1/uploads", method: "POST", data: fields, account: account)
+        // Отсчёт начинается заново для каждого подтверждённого блока. Число
+        // повторов ограничено и при полном обрыве связи, и при занятой очереди.
+        func transfer<T>(_ stage: String, operation: () async throws -> T) async throws -> T {
+            let delays = [1, 2, 4]
+            var retries = 0
+            progress(stage)
+            while true {
+                try Task.checkCancellation()
+                do { return try await operation() }
+                catch {
+                    guard retries < delays.count, Self.canRetryUpload(error) else { throw error }
+                    let delay = delays[retries]
+                    retries += 1
+                    progress("\(stage) · повтор \(retries) из \(delays.count)")
+                    try await Task.sleep(for: .seconds(delay))
+                }
+            }
+        }
+
+        // Повтор с тем же отпечатком и метаданными возвращает незавершённую
+        // передачу и количество уже принятых байтов, в том числе после перезапуска.
+        let upload: Upload = try await transfer("Начинаем отправку звука") {
+            try await send("/api/v1/uploads", method: "POST", data: fields, account: account)
+        }
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
         var offset = upload.offset
@@ -227,21 +297,29 @@ final class Cloud {
             request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
             request.setValue(String(offset), forHTTPHeaderField: "Upload-Offset")
             request.httpBody = block
-            let (data, response) = try await session.data(for: request)
-            let current: Offset
-            if (response as? HTTPURLResponse)?.statusCode == 409, let server = try? decoder().decode(Offset.self, from: data) {
-                current = server
-            } else {
+            // Если ответ потерян после записи байтов, сервер ответит 409
+            // с актуальным смещением. Не меняем ни тело, ни Upload-Offset
+            // до подтверждения, иначе можно пропустить или продублировать звук.
+            let percent = Int(Double(offset) / Double(size) * 100)
+            let current: Offset = try await transfer("\(percent)% · Отправляем звук") {
+                let (data, response) = try await session.data(for: request)
+                if (response as? HTTPURLResponse)?.statusCode == 409,
+                   let server = try? decoder().decode(Offset.self, from: data) {
+                    return server
+                }
                 try check(response, data: data)
-                current = try decoder().decode(Offset.self, from: data)
+                return try decoder().decode(Offset.self, from: data)
             }
             guard current.offset > offset, current.offset <= size else {
                 throw AppError.message("Сервер не подтвердил следующий блок. Повторите отправку.")
             }
             offset = current.offset
-            progress(Double(offset) / Double(size))
         }
-        let finished: Finished = try await send("/api/v1/uploads/\(upload.uploadId)/finish", method: "POST", account: account)
+        // Повтор /finish для того же uploadId возвращает то же задание.
+        // Полная передача остаётся на сервере и при ответе queue_full.
+        let finished: Finished = try await transfer("100% · Завершаем отправку звука") {
+            try await send("/api/v1/uploads/\(upload.uploadId)/finish", method: "POST", account: account)
+        }
         return finished.jobId
     }
 
@@ -281,7 +359,7 @@ final class Cloud {
             case 404: "Запрошенная запись или функция пока недоступна на Audio2TXT."
             default: fields?["error"] as? String ?? "Audio2TXT вернул ошибку \(http.statusCode)."
             }
-            throw HTTPFailure(status: http.statusCode, message: message)
+            throw HTTPFailure(status: http.statusCode, message: message, code: fields?["code"] as? String)
         }
     }
 

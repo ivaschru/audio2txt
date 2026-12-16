@@ -401,12 +401,11 @@ struct LibraryView: View {
     }
 
     private func status(_ item: Item) -> String? {
-        if let message = model.working[item.id] { return message }
-        if model.cloudErrors[item.id] != nil { return "Ошибка расшифровки в облаке" }
+        if let message = model.transcriptionProgress(for: item) { return message }
+        if let issue = model.cloudErrors[item.id] { return issue.title }
         if model.needsCloudStart(item) { return "Можно запустить в облаке" }
         // The cloud icon shows where the transcript is available. The subtitle
         // is reserved for an operation in progress or needing attention.
-        if let progress = model.cloudProgress(for: item) { return progress }
         if item.history(item.editorKey(model.account?.accountId)).conflict == true { return "Сравните правки" }
         return nil
     }
@@ -593,13 +592,13 @@ struct LibraryView: View {
                 ModelProgressView(state: model.modelSetupProgress ?? ModelActivity(),
                                   cancel: model.cancelModelDownload)
             }
-            if let message = model.working[item.id] {
+            if let message = model.transcriptionProgress(for: item) {
                 HStack {
                     ProgressView().controlSize(.small)
                     Text(message).audioFont(.callout).foregroundStyle(secondary)
                 }.accessibilityLabel(message)
             } else if let error = model.cloudErrors[item.id] {
-                Text(error).audioFont(.callout).foregroundStyle(.red)
+                Text("\(error.title). \(error.detail)").audioFont(.callout).foregroundStyle(.red)
             }
         }
         .padding(12)
@@ -615,7 +614,10 @@ struct LibraryView: View {
             Button("На Mac", systemImage: "laptopcomputer") { Task { await model.transcribe(item) } }
                 .disabled(working || model.installingModels).help("Расшифровка на этом Mac")
         }
-        if model.needsCloudStart(item) || (item.audioFile != nil && !model.hasCloudJob(item)) {
+        if item.audioFile != nil || model.hasCloudJob(item) {
+            // Сохраняем кнопку при переходе к серверной обработке. Для
+            // существующего задания разрешён только явный запуск после расчёта.
+            let pending = model.hasCloudJob(item) && !model.needsCloudStart(item)
             Button("В облаке", systemImage: "cloud") {
                 Task {
                     // Sign-in only establishes the account. Upload begins on a
@@ -624,8 +626,9 @@ struct LibraryView: View {
                     else { await model.cloudTranscribe(item) }
                 }
             }
-            .disabled(working || !model.canStartCloud)
-            .help(model.account == nil ? "Войти в Audio2TXT для серверной расшифровки" :
+            .disabled(working || pending || !model.canStartCloud)
+            .help(pending ? "Облачное задание уже создано" :
+                  model.account == nil ? "Войти в Audio2TXT для серверной расшифровки" :
                                          "Запустить облачную расшифровку с оплатой из баланса")
         }
     }
@@ -635,6 +638,9 @@ struct LibraryView: View {
         if let text = item.workingText(key) {
             TranscriptPanel(model: model, item: item, text: text, owner: key, renaming: edited != nil)
                 .id(item.id.uuidString + (model.account?.accountId ?? ""))
+        } else if model.recognizing(item) {
+            // Этап уже виден рядом с кнопками. Не предлагаем повторный запуск.
+            Spacer(minLength: 0)
         } else {
             ContentUnavailableView("Расшифровки пока нет", systemImage: "text.quote",
                 description: Text(item.audioFile == nil && model.remote(item)?.hasTranscript == false
@@ -1421,11 +1427,10 @@ struct CaptureView: View {
                             .audioFont(.caption, weight: .semibold)
                             .foregroundStyle(accent)
                     }
-                    if let stopped = model.recordingStoppedAt {
-                        timer(at: stopped)
-                    } else {
-                        TimelineView(.periodic(from: .now, by: 1)) { timer(at: $0.date) }
-                    }
+                    // При смене TimelineView на Text в скрытой панели macOS
+                    // могла отрисовать цифры перевёрнутыми при её открытии.
+                    // Сохраняем тот же вид. Время уже зафиксировано в recordingElapsed.
+                    TimelineView(.periodic(from: .now, by: 1)) { timer(at: $0.date) }
                 }
                 Spacer(minLength: 0)
                 Button("Стоп", systemImage: "stop.fill") { Task { await model.stopRecording() } }
