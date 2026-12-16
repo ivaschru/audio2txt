@@ -1,16 +1,18 @@
+import AVFAudio
 import UIKit
 import WebKit
 
 /// All speech recognition is local GigaAM. The direct path runs the portable
 /// worker in WebKit, so its inference heap never lives in the keyboard process.
 /// If capture is unavailable the containing app can handle a single phrase.
-final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWithReply, WKNavigationDelegate {
+final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWithReply, WKNavigationDelegate, WKUIDelegate {
     private let status = UILabel()
     private let cancel = UIButton(type: .system)
     private let button = UIButton(type: .system)
     private let center = UIView()
     private var channel: DictationChannel?
     private var page: WKWebView?
+    private var panelURL: URL?
     private var server: EngineLocalServer?
     private var field: UUID?
     private var snapshot: TranscriptionDictionary?
@@ -126,6 +128,8 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
                     config.allowsInlineMediaPlayback = true
                     config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "phrase")
                     let web = WKWebView(frame: .zero, configuration: config)
+                    self.panelURL = url
+                    web.uiDelegate = self
                     web.navigationDelegate = self
                     web.isOpaque = false
                     web.backgroundColor = .clear
@@ -143,6 +147,7 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
     private func closePanel() {
         guard let source = server else { return }
         server = nil
+        panelURL = nil
         source.stop()
         if let web = page {
             page = nil
@@ -153,6 +158,19 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
             web.removeFromSuperview()
         }
         snapshot = nil
+    }
+
+    // WebKit's default .prompt creates a UIAlertController, which aborts
+    // the keyboard extension. The OS microphone permission belongs to the
+    // app. This second decision only authorizes our own visible local page
+    // after a tap. Never show a permission dialog from a keyboard process.
+    func webView(_ webView: WKWebView, decideMediaCapturePermissionsFor origin: WKSecurityOrigin,
+                 initiatedBy frame: WKFrameInfo, type: WKMediaCaptureType) async -> WKPermissionDecision {
+        guard type == .microphone, frame.isMainFrame, let panelURL, page === webView,
+              webView.url == panelURL, webView.window != nil,
+              origin.protocol == panelURL.scheme, origin.host == panelURL.host, origin.port == panelURL.port,
+              AVAudioApplication.shared.recordPermission == .granted else { return .deny }
+        return .grant
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { fallback() }

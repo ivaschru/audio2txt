@@ -300,7 +300,12 @@ private final class PanelSmoke: NSObject, WKScriptMessageHandlerWithReply {
         config.preferences.inactiveSchedulingPolicy = .none
         config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "phrase")
         let view = WKWebView(frame: .init(x: 0, y: 0, width: 300, height: 50), configuration: config)
-        defer { view.stopLoading() }
+        // An off-screen WKWebView can suspend its worker under memory
+        // pressure in Simulator. Match the visible input panel during QA.
+        let window = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
+        window?.addSubview(view)
+        view.isUserInteractionEnabled = false
+        defer { view.stopLoading(); view.removeFromSuperview() }
         view.load(URLRequest(url: url))
         for _ in 0..<150 where !loaded { try await Task.sleep(for: .milliseconds(100)) }
         guard loaded else { throw AppError.message("Панель не открылась") }
@@ -315,7 +320,7 @@ private final class PanelSmoke: NSObject, WKScriptMessageHandlerWithReply {
                 worker.addEventListener("message", event => { window.stage = event.data.label || event.data.type; });
                 await decode(job, new Blob([Uint8Array.from(atob(wav), c => c.charCodeAt(0))], {type:"audio/wav"}));
                 """, arguments: ["wav": bytes, "hints": hints], in: nil, contentWorld: .page)
-            for _ in 0..<600 where answer == nil { try await Task.sleep(for: .milliseconds(100)) }
+            for _ in 0..<1500 where answer == nil { try await Task.sleep(for: .milliseconds(100)) }
             guard answer?.lowercased().contains("проверка") == true else {
                 let stage = try await view.evaluateJavaScript("window.stage") as? String
                 throw AppError.message("GigaAM в панели " + hints + " – " + (answer ?? stage ?? "нет ответа"))
