@@ -2,6 +2,7 @@
 import Audio2TXTInference
 #endif
 import AppKit
+import Darwin
 import WebKit
 
 @MainActor
@@ -90,6 +91,7 @@ final class MacTranscriber: NSObject, WKScriptMessageHandler, WKNavigationDelega
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
         Task {
+            let status: Int32
             do {
                 guard let resources = Offline.portableEngine,
                       arguments.count == 2 || (arguments.count == 3 && arguments[2] == "--no-speakers") else {
@@ -99,15 +101,19 @@ final class MacTranscriber: NSObject, WKScriptMessageHandler, WKNavigationDelega
                     models: URL(fileURLWithPath: arguments[0], isDirectory: true),
                     resources: resources, speakers: arguments.count == 2) { _, _ in }
                 FileHandle.standardOutput.write(result)
-                await cleanUp?.value
-                exit(0)
+                status = 0
             } catch {
-                fputs(error.localizedDescription + "\n", stderr)
-                exit(1)
+                FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
+                status = 1
             }
+            await cleanUp?.value
+            // A failed worker can reject the WebKit job while the sibling
+            // queue is still resolving an ONNX graph. Stop both threads before
+            // the C++ exit handlers can tear down ONNX Runtime's global tables.
+            Darwin._exit(status)
         }
         app.run()
-        exit(1)
+        Darwin._exit(1)
     }
 
     private func load(_ page: URL, models: URL, hotwords: String) async throws -> Data {
