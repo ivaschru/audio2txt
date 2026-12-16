@@ -223,8 +223,26 @@ struct Home: View {
                     Label("Диктовка с клавиатуры", systemImage: "keyboard").font(.title2.bold())
                     ScrollView {
                         VStack(alignment: .leading, spacing: 14) {
-                            Text("В настройках iPhone откройте «Основные» → «Клавиатура» → «Клавиатуры» → «Новые клавиатуры». Добавьте Audio2TXT и разрешите полный доступ для обмена с приложением.")
-                            Text("Включите диктовку здесь. В другом приложении удерживайте 🌐 и выберите Audio2TXT. Нажмите «Диктовать», скажите фразу и нажмите «Вставить текст».")
+                            // iOS открывает карточку приложения. Выбор клавиатуры
+                            // и разрешение на обмен остаются за пользователем.
+                            // Не закрываем лист, чтобы после возврата из настроек
+                            // сразу можно было включить микрофон.
+                            let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Audio2TXT"
+                            Text("В настройках откройте «Клавиатуры». Включите \(name) и «Разрешить полный доступ» для обмена с приложением.")
+                            Button {
+                                if let url = URL(string: UIApplication.openSettingsURLString) {
+                                    openURL(url)
+                                }
+                            } label: {
+                                Label("Открыть настройки iPhone", systemImage: "gearshape")
+                                    .font(.headline).frame(maxWidth: .infinity, minHeight: 40)
+                            }.buttonStyle(.bordered)
+                            DisclosureGroup("Если пункта «Клавиатуры» нет") {
+                                Text("Откройте «Настройки» → «Основные» → «Клавиатура» → «Клавиатуры» → «Новые клавиатуры». Добавьте \(name), нажмите на неё в списке и разрешите полный доступ.")
+                                    .font(.subheadline).padding(.top, 6)
+                            }
+                            Divider()
+                            Text("Вернитесь сюда и включите диктовку. В другом приложении удерживайте 🌐 и выберите \(name). Нажмите «Диктовать», скажите фразу и нажмите «Вставить текст».")
                             Text("Микрофон остаётся включённым до 10 минут после последней фразы. В паузах звук отбрасывается. Распознавание идёт на iPhone без сохранения в записях.")
                                 .foregroundStyle(.secondary)
                         }.frame(maxWidth: .infinity, alignment: .leading)
