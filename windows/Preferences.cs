@@ -290,14 +290,11 @@ public partial class MainWindow
                 };
                 body.Children.Add(input);
             }
-            Toggle("Встроенный словарь", prefs.ActiveDictionary.BuiltinsEnabled,
-                value => prefs.ActiveDictionary.BuiltinsEnabled = value);
-            Line("Заменяет «ФИПО» на «Fippo». Ваши правила точного написания имеют приоритет.", true);
             Editor("Подсказки", "Имена и термины, которые модели стоит искать в речи. По одной подсказке на строку.",
                 prefs.ActiveDictionary.Hints, value => prefs.ActiveDictionary.Hints = value);
             Editor("Точное написание", "Заменяет распознанные слова и фразы. По одной замене на строку, например: пул реквест = pull request.",
                 prefs.ActiveDictionary.Spelling, value => prefs.ActiveDictionary.Spelling = value);
-            Line("Словарь действует при диктовке и расшифровке записей. При включённой автосинхронизации он обновляется вместе с текстами. При запуске облачной расшифровки словарь отправляется на сервер Audio2TXT даже без автосинхронизации.", true);
+
         }
         else
         {

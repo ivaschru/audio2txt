@@ -12,14 +12,29 @@ internal data class DictationDictionary(
             .map { it.trim().split(whitespace).joinToString(" ") }
             .filter { it.isNotEmpty() }.distinct().joinToString("\n")
 
-    fun apply(transcript: Transcript, diarized: Boolean): Transcript {
-        val pairs = spelling.lineSequence().mapNotNull { line ->
+    // Только редактируемый профиль получает явную строку. Снимки уже
+    // начатых заданий сохраняют старый флаг и прежние правила обработки.
+    fun forEditing(): DictationDictionary {
+        if (!builtinsEnabled) return this
+        val custom = rules().any { (source, _) -> source.singleOrNull()?.equals("фипо", ignoreCase = true) == true }
+        val text = when {
+            custom -> spelling
+            spelling.isEmpty() -> "фипо = Fippo"
+            else -> spelling + "\nфипо = Fippo"
+        }
+        return copy(spelling = text, builtinsEnabled = false)
+    }
+
+    private fun rules() = spelling.lineSequence().mapNotNull { line ->
             val separator = line.indexOfAny(charArrayOf('=', '→'))
             if (separator < 0) return@mapNotNull null
             val source = line.substring(0, separator).trim().split(whitespace).filter(String::isNotEmpty)
             val target = line.substring(separator + 1).trim()
             if (source.isEmpty() || target.isEmpty()) null else source to target
-        }.sortedByDescending { (source, _) -> source.joinToString(" ").length }.toMutableList()
+        }
+
+    fun apply(transcript: Transcript, diarized: Boolean): Transcript {
+        val pairs = rules().sortedByDescending { (source, _) -> source.joinToString(" ").length }.toMutableList()
         // Встроенную замену ставим последней в том же шаблоне. Так при
         // совпадении первым сработает личное правило, а его результат
         // не станет входом следующей замены. Подсказки Sherpa не меняем.

@@ -134,32 +134,31 @@ class AccountSyncTest {
         }
     }
 
-    @Test fun dictionarySwitchMigratesAndSyncsIndependentlyOfPersonalRules() {
-        val enabled = DictationDictionary("", "")
-        val disabled = enabled.copy(builtinsEnabled = false)
-        val legacy = obj("revision" to 4, "hints" to "", "spelling" to "")
-        assertEquals(enabled, DictionaryRevision.read(legacy).value)
-        assertEquals(disabled, disabled.merge(enabled, null))
-        assertEquals(disabled, enabled.merge(disabled, null))
-        assertEquals(enabled, enabled.merge(disabled, disabled))
-        assertEquals(enabled, disabled.merge(enabled, disabled))
+    @Test fun starterIsEditableAndClearingItSurvivesSignInAndSync() {
+        val legacy = DictionaryRevision.read(obj("revision" to 4, "hints" to "", "spelling" to "")).value
+        val starter = DictationDictionary("", "фипо = Fippo", false)
+        val deleted = DictationDictionary("", "", false)
+        assertEquals(starter, legacy.forEditing())
+        assertEquals("ФИПО → Своё", legacy.copy(spelling = "ФИПО → Своё").forEditing().spelling)
+        assertEquals(deleted, deleted.merge(legacy, null))
+        assertEquals(deleted, legacy.merge(deleted, null))
 
         val data = mutableMapOf<String,String>()
         val store = DictionaryStore(data::get) { changes ->
             for ((k,v) in changes) if (v == null) data.remove(k) else data[k] = v
         }
-        assertEquals(enabled, store.current(null))
-        store.edit(null,"builtinsEnabled","false")
+        assertEquals(starter, store.current(null))
+        store.edit(null,"dictationSpelling","")
         store.signIn("a")
         store.signIn("b")
-        assertEquals(disabled, store.current("a"))
-        assertEquals(enabled, store.current("b"))
-        // Включение во время синхронизации не теряется при приёме её ответа.
-        store.edit("a","builtinsEnabled","true")
-        val saved = DictionaryRevision(5,disabled.copy(hints = "Вера"))
-        store.accept("a",disabled,saved)
-        assertEquals(saved,store.base("a"))
-        assertEquals(enabled.copy(hints = "Вера"),store.current("a"))
+        assertEquals(deleted, store.current("a"))
+        assertEquals(starter, store.current("b"))
+        // Пока сервер сохранял подсказки, пользователь успел удалить строку.
+        store.edit("b","dictationSpelling","")
+        val saved = DictionaryRevision(5,legacy.copy(hints = "Вера"))
+        store.accept("b",starter,saved)
+        assertEquals(saved,store.base("b"))
+        assertEquals(deleted.copy(hints = "Вера"),store.current("b"))
     }
 
     @Test fun concurrentRulesWithSameSourceKeepCabinetOrderAndApplyFirstMatch() {
@@ -188,7 +187,7 @@ class AccountSyncTest {
         MockWebServer().use { server ->
             server.reply(DictionaryRevision(1,DictationDictionary("Боб","")).json())
             server.reply(DictionaryRevision(2,DictationDictionary("Боб","фипо = Fippo")).json(),409)
-            server.reply(DictionaryRevision(3,DictationDictionary("Боб\nАнна","фипо = Fippo")).json())
+            server.reply(DictionaryRevision(3,DictationDictionary("Боб\nАнна","фипо = Fippo",false)).json())
             val saved = server.api().synchronizeDictionary(user,sent,null)!!
             store.edit("a","dictationHints","Анна\nВера")
             store.accept("a",sent,saved)
@@ -202,7 +201,8 @@ class AccountSyncTest {
             assertEquals(2,last.getInt("revision"))
             assertEquals("Боб\nАнна",last.getString("hints"))
             assertEquals("фипо = Fippo",last.getString("spelling"))
-            val removed = DictationDictionary("Боб","")
+            assertFalse(last.getBoolean("builtinsEnabled"))
+            val removed = DictationDictionary("Боб","",false)
             assertEquals(removed,removed.merge(saved.value,saved.value))
         }
     }

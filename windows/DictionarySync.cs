@@ -19,12 +19,15 @@ internal sealed record DictionaryRevision(long Revision, string Hints, string Sp
             .Union(Lines(local).Where(x => !before.Contains(x))));
     }
 
+    private string Editable => TranscriptionDictionary.EditableSpelling(Spelling, BuiltinsEnabled);
+
+    // Приводим и общую базу, и оба черновика к виду из редактора.
+    // Начальная строка в базе при первом обмене позволяет отличить
+    // удаление этой строки на другом устройстве от нового правила на ПК.
     internal DictionaryRevision Merge(DictionaryRevision? baseline, DictionaryRevision local) =>
         new(Revision, MergeLines(baseline?.Hints ?? "", local.Hints, Hints),
-            MergeLines(baseline?.Spelling ?? "", local.Spelling, Spelling),
-            // При первом обмене выключение с любой стороны важнее заводской
-            // настройки. Потом достаточно сравнить переключатель с общей базой.
-            local.BuiltinsEnabled != (baseline?.BuiltinsEnabled ?? true) ? local.BuiltinsEnabled : BuiltinsEnabled);
+            MergeLines(baseline?.Editable ?? TranscriptionDictionary.EditableSpelling("", true),
+                local.Editable, Editable), false);
 }
 
 internal sealed class DictionaryProfile
@@ -33,6 +36,18 @@ internal sealed class DictionaryProfile
     public string Spelling { get; set; } = "";
     public bool BuiltinsEnabled { get; set; } = true;
     public DictionaryRevision? Baseline { get; set; }
+
+    // Читаем старый флаг только после загрузки всех полей JSON.
+    // Дальнейшие правки, в том числе очистка поля, уже самодостаточны.
+    internal DictionaryProfile ForEditing()
+    {
+        if (BuiltinsEnabled)
+        {
+            Spelling = TranscriptionDictionary.EditableSpelling(Spelling, true);
+            BuiltinsEnabled = false;
+        }
+        return this;
+    }
 
     internal DictionaryRevision Snapshot(long revision) =>
         new(revision, Hints.ReplaceLineEndings("\n"), Spelling.ReplaceLineEndings("\n"), BuiltinsEnabled);
@@ -49,7 +64,7 @@ internal sealed partial class Settings
     public string DictationSpelling { get => guest.Spelling; set => guest.Spelling = value; }
     public bool DictationBuiltinsEnabled { get => guest.BuiltinsEnabled; set => guest.BuiltinsEnabled = value; }
     public Dictionary<string, DictionaryProfile> Dictionaries { get; set; } = [];
-    [JsonIgnore] public DictionaryProfile ActiveDictionary => signedIn ?? guest;
+    [JsonIgnore] public DictionaryProfile ActiveDictionary => (signedIn ?? guest).ForEditing();
 
     internal bool SwitchDictionary(string? owner)
     {

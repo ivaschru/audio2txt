@@ -23,26 +23,25 @@ internal data class DictionaryRevision(val revision: Long, val value: DictationD
  * В дальнейшем учитываем удаление с любой стороны, сравнивая с последним
  * подтверждённым содержимым. Простого номера версии для этого недостаточно. */
 internal fun DictationDictionary.merge(remote: DictationDictionary, base: DictationDictionary?): DictationDictionary {
-    fun combine(local: String, server: String, previous: String?): String {
+    fun combine(local: String, server: String, previous: String): String {
         if (local == server || local == previous) return server
         if (server == previous) return local
-        if (previous == null && local.isBlank()) return server
-        if (previous == null && server.isBlank()) return local
 
         // Сохраняем порядок кабинета для одновременных правок. Дописываем
         // новые локальные строки, не возвращая уже удалённые старые.
         fun lines(text: String) = text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
-        val before = lines(previous.orEmpty())
+        val before = lines(previous)
         val here = lines(local)
         val there = lines(server)
         return (there + here).filter { it !in before || (it in here && it in there) }.joinToString("\n")
     }
-    // До первого обмена общее исходное значение — «включено», поэтому
-    // отключение на любой стороне сохраняется. Затем учитываем изменение
-    // флага относительно базы независимо от правок подсказок и замен.
-    val enabled = if (builtinsEnabled != (base?.builtinsEnabled ?: true)) builtinsEnabled else remote.builtinsEnabled
-    return DictationDictionary(combine(hints, remote.hints, base?.hints),
-        combine(spelling, remote.spelling, base?.spelling), enabled)
+    // Включаем начальную строку в общую базу даже при первом обмене.
+    // Тогда новый телефон не вернёт удалённое на другом устройстве правило.
+    val local = forEditing()
+    val server = remote.forEditing()
+    val before = (base ?: DictationDictionary("", "")).forEditing()
+    return DictationDictionary(combine(local.hints, server.hints, before.hints),
+        combine(local.spelling, server.spelling, before.spelling), false)
 }
 
 /** Ключи без суффикса остаются гостевыми. При входе переносим
@@ -60,13 +59,23 @@ internal class DictionaryStore(
 
     fun current(id: String?) = DictationDictionary(read(key("dictationHints", id)).orEmpty(),
         read(key("dictationSpelling", id)).orEmpty(),
-        read(key("builtinsEnabled", id)) != "false")
+        read(key("builtinsEnabled", id)) != "false").forEditing()
 
-    fun edit(id: String?, name: String, value: String) = write(mapOf(key(name, id) to value))
+    fun edit(id: String?, name: String, value: String) {
+        val profile = current(id)
+        val edited = when (name) {
+            "dictationHints" -> profile.copy(hints = value)
+            "dictationSpelling" -> profile.copy(spelling = value)
+            else -> return
+        }
+        // Сохраняем флаг вместе с полями, иначе очистка последней строки
+        // в старом профиле при следующем чтении вернёт начальное правило.
+        write(fields(id, edited))
+    }
 
     fun signIn(id: String) {
         val guest = current(null)
-        if (guest.hints.isEmpty() && guest.spelling.isEmpty() && guest.builtinsEnabled) return
+        if (guest == DictationDictionary("", "").forEditing()) return
         val merged = guest.merge(current(id), null)
         write(fields(id, merged) + mapOf("dictationHints" to null, "dictationSpelling" to null, "builtinsEnabled" to null))
     }

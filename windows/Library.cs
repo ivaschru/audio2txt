@@ -183,7 +183,7 @@ internal sealed partial class Settings
     public DateTimeOffset? LastUpdateCheck { get; set; }
     public string Theme { get; set; } = "Системная";
     public int TextSize { get; set; } = 15;
-    public int Retention { get; set; }
+    public int Retention { get; set; } = 365;
     public bool MeetingDetection { get; set; } = true;
     public bool Dictation { get; set; }
     public bool HoldToDictate { get; set; } = true;

@@ -33,7 +33,7 @@ async function main() {
         async function last(action) {
             assert.equal(await page.evaluate(()=>commands.at(-1)?.action),action);
         }
-        const empty={ready:true,rows:[],giga:true,models:true,retention:7,theme:"system",dark:false,speakerExport:true};
+        const empty={ready:true,rows:[],giga:true,models:true,retention:365,dictationSpelling:"фипо = Fippo",theme:"system",dark:false,speakerExport:true};
         await render(empty);
         assert.equal(await page.getByRole("heading",{name:"Мои записи"}).count(),1);
         await button("Импорт или диктовка").click();
@@ -63,25 +63,21 @@ async function main() {
         assert.equal(await page.getByText(progressTitle,{exact:true}).filter({visible:true}).count(),0);
         await button("Настройки").click();
         await button("Словарь").click();
-        assert.equal(await page.getByText(/Словарь работает при диктовке и расшифровке записей/).count(),1);
+        assert.equal(await page.getByText(/Словарь работает при диктовке и расшифровке записей/).count(),0);
         const hints = page.getByRole("textbox",{name:"Подсказки"});
         const spelling = page.getByRole("textbox",{name:"Точное написание"});
-        const builtins = page.getByRole("checkbox",{name:"Встроенный словарь"});
-        assert.equal(await builtins.isChecked(),true);
-        assert.equal(await spelling.inputValue(),"");
-        await builtins.uncheck();
-        assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"setting",name:"builtinsEnabled",value:false});
+        assert.equal(await page.getByRole("checkbox",{name:"Встроенный словарь"}).count(),0);
+        assert.equal(await spelling.inputValue(),"фипо = Fippo");
         await hints.fill("Трелио");
         assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"setting",name:"dictationHints",value:"Трелио"});
-        await render({...empty,builtinsEnabled:false,dictationHints:"Трелио"});
+        await render({...empty,dictationHints:"Трелио"});
         assert.equal(await hints.inputValue(),"Трелио");
         await spelling.fill("пул реквест = pull request");
         assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"setting",name:"dictationSpelling",value:"пул реквест = pull request"});
-        await render({...empty,builtinsEnabled:false,dictationHints:"Трелио",dictationSpelling:"пул реквест = pull request"});
+        await render({...empty,dictationHints:"Трелио",dictationSpelling:"пул реквест = pull request"});
         await button("К настройкам").click();
         await button("Словарь").click();
         assert.equal(await spelling.inputValue(),"пул реквест = pull request");
-        assert.equal(await builtins.isChecked(),false);
         await button("К настройкам").click();
         await page.getByLabel("Оформление").selectOption("dark");
         await last("setting");

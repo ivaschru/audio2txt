@@ -221,7 +221,10 @@ final class Library: ObservableObject {
     @Published var textScale = AudioTextScale(rawValue: UserDefaults.standard.string(forKey: "audioTextScale") ?? "") ?? .standard {
         didSet { UserDefaults.standard.set(textScale.rawValue, forKey: "audioTextScale") }
     }
-    @Published var audioRetention = AudioRetention(rawValue: UserDefaults.standard.integer(forKey: "audioRetentionDays")) ?? .never {
+    // integer(forKey:) also returns zero for a missing choice. Zero is a
+    // real user preference here and means that the audio never expires.
+    @Published var audioRetention = (UserDefaults.standard.object(forKey: "audioRetentionDays") as? Int)
+        .flatMap(AudioRetention.init(rawValue:)) ?? .oneYear {
         didSet {
             UserDefaults.standard.set(audioRetention.rawValue, forKey: "audioRetentionDays")
             applyAudioRetention(audioRetention)

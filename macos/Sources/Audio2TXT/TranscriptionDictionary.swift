@@ -35,15 +35,11 @@ struct TranscriptionDictionary: Codable, Sendable, Equatable {
     static let empty = Self(hints: "", spelling: "")
 
     // The old switch still travels on the wire, including in snapshots of
-    // already authorized jobs. Convert only the editable dictionary on Mac.
+    // already authorized jobs. Convert only the editable dictionary.
     // Once converted, deleting the last line must leave an empty dictionary
     // both locally and on the server, which also understands the old switch.
     var forEditing: Self {
-        #if os(macOS)
-        return Self(hints: hints, spelling: effectiveSpelling, builtinsEnabled: false)
-        #else
-        return self
-        #endif
+        Self(hints: hints, spelling: effectiveSpelling, builtinsEnabled: false)
     }
 
     // Use the matcher's own syntax when upgrading. Preserve a personal rule

@@ -611,13 +611,10 @@ function drawSheet(force = false) {
                 input.addEventListener("input",()=>setting(name,input.value));
                 return [el("h3",null,label),el("small",null,instructions),input];
             };
-            content=[group(check("Встроенный словарь",state.builtinsEnabled ?? true,value=>setting("builtinsEnabled",value)),
-                el("small","muted","Заменяет «фипо» на Fippo. Ваши правила имеют приоритет.")),
-                editor("dictationHints","Подсказки",
+            content=[editor("dictationHints","Подсказки",
                 "Помогают модели распознать имена и термины. Пишите по одному на строку. Для нужного написания добавьте замену ниже."),
                 editor("dictationSpelling","Точное написание",
                 "Заменяет целые слова и фразы без учёта регистра. Пишите по одной замене на строку, например «пул реквест = pull request»."),
-                el("small",null,"Словарь работает при диктовке и расшифровке записей. При запуске облачной расшифровки он передаётся на сервер Audio2TXT."),
                 btn("К настройкам","quiet",()=>show("settings"),"left")];
             break;
         }

@@ -290,6 +290,9 @@ try
         "manual restore before first sync keeps cloud link");
     local.Detach();
     Require(local.CloudDeleted && local.Cabinet != null, "keep downloaded text");
+    Require(lib.Preferences.Retention == 365, "default audio retention");
+    Require(JsonSerializer.Deserialize<Settings>("""{"retention":0}""", Library.Json)!.Retention == 0,
+        "preserve unlimited retention");
     lib.Preferences.Retention = 7;
     local.Transcribed = DateTimeOffset.Now.AddDays(-8);
     lib.ExpireAudio();
