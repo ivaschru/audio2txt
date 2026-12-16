@@ -3,6 +3,15 @@ set -euo pipefail
 # Xcode caches absolute paths. Resolve macOS aliases such as /var before
 # using separate build folders for the two architectures.
 cd -P "$(dirname "$0")"
+# Core ML models are a separate candidate so neither the existing release
+# pipeline nor an Intel build can silently package the large experiment.
+if [[ -n "${AUDIO2TXT_COREML_MODELS:-}" ]]; then
+    if [[ "$(uname -m)" != arm64 || -n "${AUDIO2TXT_INTEL_UV:-}" ||
+          -z "${AUDIO2TXT_PORTABLE_ENGINE:-}" ]]; then
+        printf 'Core ML models require a native Apple Silicon candidate build.\n' >&2
+        exit 1
+    fi
+fi
 # The portable workers still own timing and assembly. For the shipped
 # engine both Mac architectures run the same native model bridge.
 build_binary() {
@@ -103,6 +112,18 @@ if [[ -n "${AUDIO2TXT_PORTABLE_ENGINE:-}" ]]; then
     (cd "$graphs" && shasum -a 256 -c sha256.txt)
     mkdir -p "$bundle/Contents/Resources/PortableEngine"
     install -m 644 "$graphs/"*.onnx "$bundle/Contents/Resources/PortableEngine/"
+fi
+if [[ -n "${AUDIO2TXT_COREML_MODELS:-}" ]]; then
+    coreml="$bundle/Contents/Resources/CoreML"
+    mkdir -p "$coreml"
+    install -m 644 "$AUDIO2TXT_COREML_MODELS/phrase-encoder.onnx" "$coreml/"
+    for frames in 256 2200; do
+        mkdir -p "$coreml/$frames"
+        for stage in 0 1 2 3 4; do
+            model="Phrase$stage.mlmodelc"
+            ditto "$AUDIO2TXT_COREML_MODELS/$frames/$model" "$coreml/$frames/$model"
+        done
+    done
 fi
 install -m 644 Resources/{uv-LICENSE-MIT,uv-LICENSE-APACHE} "$bundle/Contents/Resources/"
 swift Resources/Icon.swift "$bundle/Contents/Resources/Audio2TXT.icns"

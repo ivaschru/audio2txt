@@ -1,4 +1,7 @@
 import AppKit
+#if arch(arm64) && canImport(Audio2TXTInference)
+import Audio2TXTInference
+#endif
 import Combine
 import Sparkle
 import SwiftUI
@@ -9,6 +12,12 @@ struct Application {
     static let recordingAccessRestartArgument = "--reopen-after-recording-access"
 
     static func main() {
+        #if arch(arm64) && canImport(Audio2TXTInference)
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--dictation-encoder" {
+            exit(Audio2TXTRunDictationEncoder(URL(fileURLWithPath: CommandLine.arguments[2],
+                                                  isDirectory: true)))
+        }
+        #endif
         if CommandLine.arguments.dropFirst().first == "--transcribe-local" {
             MacTranscriber.runCommand(Array(CommandLine.arguments.dropFirst(2)))
         }

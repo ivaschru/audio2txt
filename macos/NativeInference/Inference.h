@@ -8,6 +8,7 @@ extern "C" {
 bool Audio2TXTUsesSharedEncoder(void);
 void Audio2TXTInstallInference(WKUserContentController * _Nonnull controller,
                               NSURL * _Nonnull models, NSURL * _Nonnull page, NSString * _Nonnull hotwords);
+int Audio2TXTRunDictationEncoder(NSURL * _Nonnull models);
 #ifdef __cplusplus
 }
 #endif

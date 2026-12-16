@@ -1,9 +1,13 @@
 """One resident GigaAM worker. The private pipe carries PCM, never file paths."""
 import base64
 import json
+import os
+import platform
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import sherpa_onnx
@@ -85,9 +89,93 @@ def reply(**fields):
     print(json.dumps(fields, ensure_ascii=False), flush=True)
 
 
+def coreml_helper():
+    # The shared Windows worker and Intel builds use the same CPU code.
+    if (sys.platform != "darwin" or platform.machine() != "arm64"
+            or os.environ.get("AUDIO2TXT_ENCODER") == "cpu"):
+        return None
+    contents = Path(__file__).resolve().parents[2]
+    if (contents / "Resources/CoreML/phrase-encoder.onnx").is_file():
+        return contents / "MacOS/Audio2TXT"
+    return None
+
+
+class Decoder:
+    """Keep the same Python CPU recognizer and stitcher on both platforms."""
+
+    def __init__(self, root):
+        self.root = root
+        self.hints = ()
+        self.cpu = None
+        self.child = None
+        self.configured = False
+        self.helper = coreml_helper()
+
+    def configure(self, hints):
+        if self.configured and hints == self.hints:
+            return
+        self.close()
+        self.cpu = None
+        self.hints = hints
+        if self.helper:
+            try:
+                self.child = subprocess.Popen([self.helper, "--dictation-encoder", self.root],
+                                              stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                self.send("\n".join(hints).encode("utf-8"))
+            except OSError:
+                self.close()
+        if not self.child:
+            self.cpu = configured_recognizer(self.root, hints)
+        self.configured = True
+
+    def close(self):
+        if self.child:
+            # EOF closes the recognizer and its weights, including on quit
+            # or when a different dictionary starts a new worker session.
+            try:
+                self.child.stdin.close()
+            except BrokenPipeError:
+                pass
+            self.child.stdout.close()
+            self.child.wait()
+            self.child = None
+
+    def send(self, data):
+        self.child.stdin.write(base64.b64encode(data) + b"\n")
+        self.child.stdin.flush()
+
+    def decode(self, samples):
+        if self.child:
+            try:
+                self.send(samples.tobytes())
+                line = self.child.stdout.readline().strip()
+                if line and line != b"null":
+                    return SimpleNamespace(**json.loads(base64.b64decode(line)))
+                if not line:
+                    self.close()
+            except (OSError, ValueError):
+                self.close()
+        # Retry only the ASR part on CPU. VAD and overlap handling have not
+        # consumed the block yet, so a failed acceleration cannot duplicate it.
+        if self.cpu is None:
+            self.cpu = configured_recognizer(self.root, self.hints)
+        if os.environ.get("AUDIO2TXT_ENCODER_REPORT") == "1":
+            print("GigaAM encoder: CPU", file=sys.stderr, flush=True)
+        stream = self.cpu.create_stream()
+        stream.accept_waveform(RATE, samples)
+        self.cpu.decode_stream(stream)
+        return stream.result
+
+
 def run(root):
-    model = None
-    hints = ()
+    decoder = Decoder(root)
+    try:
+        run_session(decoder)
+    finally:
+        decoder.close()
+
+
+def run_session(decoder):
     spelling = Spelling("")
     detector = speech_detector(Path(__file__).with_name("silero_vad.onnx"))
     stitcher = DictationStitcher()
@@ -98,18 +186,13 @@ def run(root):
         request = json.loads(line)
         if "start" in request:
             settings = request["start"]
-            requested = hint_lines(settings.get("hints", ""))
-            if model is None or requested != hints:
-                # Release the old ONNX sessions before opening new ones.
-                model = None
-                model = configured_recognizer(root, requested)
-                hints = requested
+            decoder.configure(hint_lines(settings.get("hints", "")))
             stitcher = DictationStitcher()
             spelling = Spelling(settings.get("spelling", ""))
             reply(ready=True)
             continue
-        if model is None:
-            model = recognizer(root)
+        if not decoder.configured:
+            decoder.configure(())
         samples = np.frombuffer(base64.b64decode(request['pcm']), dtype="<f4")
         frames = len(samples)
         leading, trailing = request['leadingOverlap'], request['trailingOverlap']
@@ -123,10 +206,7 @@ def run(root):
             # samples, including the context on both sides of the boundary.
             if frames < MINIMUM:
                 samples = np.pad(samples, (0, MINIMUM - frames))
-            stream = model.create_stream()
-            stream.accept_waveform(RATE, samples)
-            model.decode_stream(stream)
-            result = stream.result
+            result = decoder.decode(samples)
         # A noise-only final chunk can still commit words carried forward
         # from a previous decode, so it must also reach the stitcher.
         stable = stitcher.append(result, frames, leading, trailing)

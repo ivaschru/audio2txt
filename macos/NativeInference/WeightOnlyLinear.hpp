@@ -11,6 +11,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include "CoreMLEncoder.hpp"
 
 namespace audio2txt {
 using Tensor = Ort::Custom::Tensor<float>;
@@ -54,7 +55,17 @@ struct LinearDomain {
         Ort::Custom::CreateLiteCustomOp("WeightOnlyLinear", "CPUExecutionProvider", linear)
     };
     Ort::CustomOpDomain domain{"ru.audio2txt.apple"};
-    LinearDomain() { domain.Add(op.get()); }
+#if defined(__arm64__)
+    std::unique_ptr<Ort::Custom::OrtLiteCustomOp> coreML{
+        Ort::Custom::CreateLiteCustomOp("PhraseEncoder", "CPUExecutionProvider", encodeCoreML)
+    };
+#endif
+    LinearDomain() {
+        domain.Add(op.get());
+#if defined(__arm64__)
+        domain.Add(coreML.get());
+#endif
+    }
 };
 }  // namespace audio2txt
 

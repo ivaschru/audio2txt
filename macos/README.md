@@ -82,6 +82,36 @@ AUDIO2TXT_PORTABLE_ENGINE="$PWD/dist/portable-engine" ./build.sh
 
 [macOS CI](https://github.com/ivaschru/audio2txt/actions/workflows/macos-ci.yml) выполняет ту же команду на Apple Silicon и Intel для PR и изменений в `main`. Прогон окна на затронутой версии macOS, системные разрешения и фактическую установку обновления проверяйте на реальном Mac.
 
+### Проверка Core ML на Apple Silicon
+
+Core ML доступен в специальной сборке для замеров. Обычная сборка использует
+CPU. Для эксперимента подготовьте веса и отдельную сборку из каталога `macos`.
+Конвертация использует существующие файлы GigaAM и требует свободного места
+для временных графов и двух скомпилированных окон модели.
+
+```sh
+models="$HOME/Library/Application Support/Audio2TXT/Models-v1"
+coreml="$(./prepare-coreml.sh "$models")"
+engine="$(./prepare-portable-engine.sh)"
+AUDIO2TXT_COREML_MODELS="$coreml" AUDIO2TXT_PORTABLE_ENGINE="$engine" \
+  AUDIO2TXT_SIGN_IDENTITY=- ./build.sh
+python3 Tests/CoreMLParity.py dist/Audio2TXT.app "$models" short.wav conversation.wav
+python3 Tests/CoreMLParity.py dist/Audio2TXT.app "$models" short.wav --dictation
+```
+
+Приложение выбирает окно по числу кадров исходного блока. Core ML получает
+только энкодер. При недоступности модели тот же блок повторно проходит
+через CPU, а Nemotron, Conv-TasNet и сборка реплик используют обычный путь.
+Для контрольного прогона с полной точностью передайте `fp32` вторым
+аргументом `prepare-coreml.sh`. Этот вариант нужен для проверки паритета.
+Для сравнения `AUDIO2TXT_ENCODER=cpu` выбирает действующий CPU-путь,
+а `AUDIO2TXT_ENCODER_REPORT=1` выводит только выбранный движок на блок.
+Тест печатает время и результат сверки без содержимого расшифровок. Время
+расшифровки включает запуск процесса и полную обработку файла. Для
+диктовки первый и повторный прогоны измеряются отдельно, включая ответ
+того же воркера, который получает приложение. Системная вставка текста
+в другой редактор в этот замер не входит.
+
 ## Обновления
 
 При включённой автопроверке Audio2TXT проверяет обновления в фоне при каждом запуске. Пока приложение открыто, следующие проверки идут по расписанию Sparkle.
