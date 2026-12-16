@@ -74,6 +74,9 @@ button.onclick = async () => {
   const job = current = {};
   button.disabled = true;
   label.textContent = "Подключаем…";
+  // С появлением запроса на микрофон справа уже нужна отмена. Не ждём
+  // ответа от Swift, чтобы не потерять жест пользователя до getUserMedia.
+  notify("starting");
   // Ask only on a real press in the visible panel. A delayed permission
   // response must not restart a cancelled or dismissed recording.
   try {
@@ -99,6 +102,13 @@ button.onclick = async () => {
     fail(job, error.name === "NotAllowedError" ? "denied" : "unavailable");
   }
 };
-document.addEventListener("visibilitychange", () => { if (document.hidden) reset(); });
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) return;
+  const interrupted = Boolean(current);
+  reset();
+  // При кратком перекрытии клавиатуры iOS может сохранить тот же контроллер.
+  // После сброса незавершённой фразы крестик больше нечего отменять.
+  if (interrupted) notify("idle");
+});
 window.addEventListener("pagehide", reset);
 notify("ready");

@@ -330,6 +330,42 @@ private final class PanelSmoke: NSObject, WKScriptMessageHandlerWithReply {
 }
 
 extension VoiceInput {
+    // Проверяем видимую кнопку и настоящее удаление в поле UIKit. Когда
+    // приходит результат, повторные смены режима не должны накапливать
+    // обработчики и стирать несколько символов за одно нажатие.
+    private static func checkEditKey() throws {
+        let input = UITextView()
+        input.text = "Привет!"
+        input.selectedRange = NSRange(location: 7, length: 0)
+        var cancellations = 0
+        let key = DictationEditKey(deleteBackward: { input.deleteBackward() },
+                                   cancelPhrase: { cancellations += 1 })
+        func tap(_ label: String) throws {
+            let visible = key.view.arrangedSubviews.compactMap { $0 as? UIButton }.filter { !$0.isHidden }
+            guard visible.count == 1, let button = visible.first, button.isEnabled,
+                  button.accessibilityLabel == label, button.currentImage != nil else {
+                throw AppError.message("Неверная правая кнопка – ожидалась «" + label + "»")
+            }
+            button.sendActions(for: .touchUpInside)
+        }
+        try tap("Удалить символ")
+        guard input.text == "Привет", cancellations == 0 else {
+            throw AppError.message("Не удалось стереть последний символ")
+        }
+        key.showCancel(true)
+        key.showCancel(true)
+        try tap("Отменить фразу")
+        guard input.text == "Привет", cancellations == 1 else {
+            throw AppError.message("Отмена затронула содержимое поля")
+        }
+        key.showCancel(false)
+        input.selectedRange = NSRange(location: 3, length: 0)
+        try tap("Удалить символ")
+        guard input.text == "Првет", cancellations == 1 else {
+            throw AppError.message("После отмены удаление перед курсором работает неверно")
+        }
+    }
+
     /// Exercise the real PCM converter and decoder with a synthetic voice.
     /// No microphone permission, user recordings or cloud access are needed.
     @MainActor
@@ -340,6 +376,7 @@ extension VoiceInput {
         let files = DictationChannel(folder: directory.appending(path: "KeyboardTest"))
         defer { voice.stop(); files.reset() }
         do {
+            try checkEditKey()
             let before = library.items.map(\.id)
             try files.requestStart()
             precondition(!files.takeStart(now: Date().addingTimeInterval(16)))

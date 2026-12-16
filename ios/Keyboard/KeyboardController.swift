@@ -8,7 +8,12 @@ import WebKit
 final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWithReply, WKNavigationDelegate, WKUIDelegate {
     private let status = UILabel()
     private let globe = UIButton(type: .system)
-    private let cancel = UIButton(type: .system)
+    // Удаление выполняет редактор текущего приложения. Клавиатура не читает
+    // текст, не копирует его в WebKit и не хранит предыдущую фразу.
+    private lazy var editKey = DictationEditKey(
+        deleteBackward: { [weak self] in self?.textDocumentProxy.deleteBackward() },
+        cancelPhrase: { [weak self] in self?.cancelPhrase() }
+    )
     private let button = UIButton(type: .system)
     private let center = UIView()
     private let buttonHeight: CGFloat = 50
@@ -36,11 +41,7 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
         globe.setImage(UIImage(systemName: "globe"), for: .normal)
         globe.accessibilityLabel = "Следующая клавиатура"
         globe.addTarget(self, action: #selector(handleInputModeList(from:with:)), for: .allTouchEvents)
-        cancel.setImage(UIImage(systemName: "xmark"), for: .normal)
-        cancel.accessibilityLabel = "Отменить фразу"
-        cancel.addAction(UIAction { [weak self] _ in self?.cancelPhrase() }, for: .touchUpInside)
         globe.tintColor = .label
-        cancel.tintColor = .label
         // Боковые поля остаются симметричными и без кнопок. При начале
         // записи крестик не сдвигает кнопку под пальцем.
         let leading = UIView()
@@ -62,7 +63,7 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
         status.textAlignment = .center
         status.numberOfLines = 2
         status.adjustsFontSizeToFitWidth = true
-        let row = UIStackView(arrangedSubviews: [leading, center, cancel])
+        let row = UIStackView(arrangedSubviews: [leading, center, editKey.view])
         let stack = UIStackView(arrangedSubviews: [status, row])
         stack.axis = .vertical
         stack.spacing = 6
@@ -73,7 +74,7 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
         NSLayoutConstraint.activate([
             height, row.heightAnchor.constraint(equalToConstant: buttonHeight),
             leading.widthAnchor.constraint(equalToConstant: 48),
-            cancel.widthAnchor.constraint(equalTo: leading.widthAnchor),
+            editKey.view.widthAnchor.constraint(equalTo: leading.widthAnchor),
             globe.leadingAnchor.constraint(equalTo: leading.leadingAnchor),
             globe.trailingAnchor.constraint(equalTo: leading.trailingAnchor),
             globe.topAnchor.constraint(equalTo: leading.topAnchor),
@@ -132,8 +133,7 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
 
     private func display(_ message: String, _ title: String, enabled: Bool = true, cancellable: Bool = false) {
         status.text = message
-        cancel.isEnabled = cancellable
-        cancel.alpha = cancellable ? 1 : 0
+        editKey.showCancel(cancellable)
         button.isHidden = false
         button.setTitle(title, for: .normal)
         button.isEnabled = enabled
@@ -237,8 +237,7 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
         }
         if body["type"] == "listening", let dictionary = channel?.dictionary {
             snapshot = dictionary
-            cancel.isEnabled = true
-            cancel.alpha = 1
+            editKey.showCancel(true)
             status.text = "Говорите…"
             replyHandler(dictionary.hotwords, nil)
             return
@@ -246,10 +245,14 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
         replyHandler(nil, nil)
         switch body["type"] {
         case "ready": button.isHidden = true
+        case "starting": editKey.showCancel(true)
+        case "idle":
+            snapshot = nil
+            editKey.showCancel(false)
+            status.text = "Audio2TXT · На iPhone"
         case "decoding": status.text = "Распознаём на iPhone…"
         case "result":
-            cancel.alpha = 0
-            cancel.isEnabled = false
+            editKey.showCancel(false)
             defer { snapshot = nil }
             guard let snapshot, snapshot == channel?.dictionary else {
                 status.text = "Словарь изменился. Повторите фразу."
