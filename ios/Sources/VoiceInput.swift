@@ -383,10 +383,25 @@ extension VoiceInput {
             try voice.update(.listening)
             try buffer.begin(pcm.format)
             buffer.append(pcm)
-            try files.send(.init(session: session, phrase: id, action: .finish))
+            // In the app the panel repeats its command once a second and
+            // the host polls until the reply is collected. Simulate both
+            // ends here. A single finish request expires on a slow decode
+            // just like a real keyboard that has disappeared from the field.
+            var finish = DictationChannel.Command(session: session, phrase: id, action: .finish)
+            try files.send(finish)
             voice.finish()
-            await voice.work?.value
-            precondition(files.state?.phase == .result)
+            while voice.active && voice.phase == .decoding {
+                try await Task.sleep(for: .milliseconds(125))
+                guard voice.active, voice.phase == .decoding else { break }
+                if Date().timeIntervalSince(finish.updated) >= 1 {
+                    finish.updated = Date()
+                    try files.send(finish)
+                }
+                voice.poll()
+            }
+            guard files.state?.phase == .result else {
+                throw AppError.message("Нет ответа при передаче фразы из приложения в клавиатуру")
+            }
             precondition(files.take(session: session, phrase: UUID()) == nil)
             let result = files.take(session: session, phrase: id)
             precondition(result?.lowercased().contains("проверка") == true)
