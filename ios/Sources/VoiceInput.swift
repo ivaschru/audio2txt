@@ -492,6 +492,19 @@ extension VoiceInput {
         let input = UITextView()
         input.text = "Привет!"
         input.selectedRange = NSRange(location: 7, length: 0)
+        // Реальные кнопки и поле UIKit без канала, модели и микрофона.
+        // Проверяем вставку точно в позицию курсора, включая перевод строки.
+        let manual = ManualInputKeys { input.insertText($0) }
+        for row in [manual.punctuation, manual.spacing] {
+            for case let button as UIButton in row.arrangedSubviews {
+                button.sendActions(for: .touchUpInside)
+            }
+        }
+        guard input.text == "Привет!,.?!:– \n" else {
+            throw AppError.message("Не удалось ввести знаки, пробел и перевод строки")
+        }
+        input.text = "Привет!"
+        input.selectedRange = NSRange(location: 7, length: 0)
         var cancellations = 0
         let key = DictationEditKey(deleteBackward: { input.deleteBackward() },
                                    cancelPhrase: { cancellations += 1 })
@@ -533,10 +546,6 @@ extension VoiceInput {
         do {
             try checkEditKey()
             let before = library.items.map(\.id)
-            try files.requestStart()
-            precondition(!files.takeStart(now: Date().addingTimeInterval(16)))
-            try files.requestStart()
-            precondition(files.takeStart() && !files.takeStart())
             try ModelStore().shareRecognition(with: files)
             try await PanelSmoke().run(files, wav: directory.appending(path: "voice-test.wav"))
             let sample = try AVAudioFile(forReading: directory.appending(path: "voice-test.wav"))

@@ -99,6 +99,7 @@ enum IntegrationSmoke {
         let retried = await library.installModels { _ in try Task.checkCancellation() }
         precondition(retried && library.modelActivity == nil)
         checkPendingCloudJobs()
+        checkTranscriptChanges()
         // Проверяем в том числе наличие манифеста в собранном приложении.
         let sizes = try! ModelStore.modelSizes()
         precondition(sizes.values.allSatisfy { $0 > 0 })
@@ -146,6 +147,80 @@ enum IntegrationSmoke {
         precondition(deleted.forEditing == deleted)
         precondition(TranscriptionDictionary(hints: "", spelling: "ФИПО → Свой").forEditing.spelling == "ФИПО → Свой")
         try! "PASS".write(to: URL.documentsDirectory.appending(path: "account-smoke.txt"), atomically: true, encoding: .utf8)
+    }
+
+    @MainActor
+    static func checkTranscriptChanges() {
+        let owner = "a"
+        var row = Recording(id: UUID(), title: "Диалог", created: .now, duration: 6, audioFile: "dialogue.m4a")
+        func cardVersion(_ version: Int, revision: Int, ready: Bool) -> CloudEntry {
+            CloudEntry(id: "card", title: row.title, duration: 6000, created: 1,
+                       recordedAt: nil, needsRecordedAt: nil, version: version, audio: false,
+                       localId: row.id, documentVersion: revision, hasTranscript: ready, recordingSource: "iOS")
+        }
+        var card = cardVersion(1, revision: 0, ready: false)
+        row.beginUpload(owner: owner)
+        Library.apply(CloudDocument(entry: card, document: nil), to: &row, owner: owner)
+        precondition(!row.hasText && row.textSavedAt == nil && row.recordingSource == "iOS")
+        precondition(row.audioFile == "dialogue.m4a" && row.links[owner]?.audio == false)
+
+        let source = Transcript(speakers: ["1": "Анна", "2": "Павел"], cues: [
+            .init(start: 0, end: 2000, speaker: "1", text: "Добрый день"),
+            .init(start: 2100, end: 4000, speaker: "2", text: "Привет"),
+            .init(start: 4300, end: 5800, speaker: "1", text: "Как дела?")
+        ])
+        row.offerRecognition(source, key: owner)
+        precondition(row.sendableEdit(owner)?.baseDocumentVersion == -1)
+        card = cardVersion(2, revision: 0, ready: true)
+        Library.apply(CloudDocument(entry: card, document: source), to: &row, owner: owner, sent: source)
+        precondition(row.links[owner]?.id == card.id && row.sendableEdit(owner) == nil)
+
+        // Меняем первую и вторую реплики офлайн. Сервер успевает изменить
+        // вторую и третью. Пользователю следует показать только один спор.
+        func replacing(_ text: Transcript, _ i: Int, _ value: String) -> Transcript {
+            let old = text.cues[i]
+            return text.replacing(i, with: .init(start: old.start, end: old.end, speaker: old.speaker, text: value))
+        }
+        let local = replacing(replacing(source, 0, "Добрый вечер"), 1, "Здравствуйте")
+        let remote = replacing(replacing(source, 1, "Привет!"), 2, "Как вы?")
+        let edit = TranscriptSnapshot(row, key: owner, current: source, mode: .edit)
+        row.acceptTranscript(edit, result: local)
+        row = try! JSONDecoder().decode(Recording.self, from: JSONEncoder().encode(row))
+        precondition(row.workingText(owner)?.matches(local) == true)
+        precondition(row.history(owner).original?.matches(source) == true)
+        precondition(row.workingText(row.editorKey("b"))?.matches(source) == true)
+        card = cardVersion(3, revision: 1, ready: true)
+        Library.apply(CloudDocument(entry: card, document: remote), to: &row, owner: owner)
+        precondition(row.history(owner).disputed == [1] && row.sendableEdit(owner) == nil)
+        let conflict = TranscriptSnapshot(row, key: owner, current: row.workingText(owner)!, mode: .conflict)
+        let combined = conflict.choosingRemote([1])
+        precondition(combined.cues.map(\.text) == ["Добрый вечер", "Привет!", "Как вы?"])
+        row.acceptTranscript(conflict, result: combined)
+        precondition(row.sendableEdit(owner)?.baseDocumentVersion == 1)
+        precondition(row.sendableEdit(owner)?.document?.matches(combined) == true)
+
+        // Повторное распознавание и перезапуск не должны затереть правки.
+        row.offerRecognition(source, key: owner)
+        row = try! JSONDecoder().decode(Recording.self, from: JSONEncoder().encode(row))
+        let preview = TranscriptSnapshot(row, key: owner, current: row.workingText(owner)!, mode: .preview)
+        precondition(preview.current.matches(combined) && source.matches(preview.alternative))
+        row.acceptTranscript(preview, result: preview.current)
+        precondition(row.history(owner).preview == nil && row.sendableEdit(owner) != nil)
+        row.detach(owner)
+        precondition(row.links[owner] == nil && row.workingText(owner)?.matches(combined) == true)
+        precondition(row.sendableEdit(owner) == nil && row.firstUpload(owner).edited)
+
+        // Ручная граница между репликами одного говорящего сохраняется
+        // при повторном чтении. Возврат к предыдущей версии обратим.
+        let split = try! source.split(0, at: 6)
+        let timed = try! split.retimed(0, from: "00:00.100", to: "00:01.000", duration: 6000)
+        let offline = TranscriptSnapshot(row, key: "", current: source, mode: .edit)
+        row.acceptTranscript(offline, result: timed)
+        row = try! JSONDecoder().decode(Recording.self, from: JSONEncoder().encode(row))
+        precondition(row.deviceText?.editable.cues.count == 4 && row.deviceText?.cues.first?.start == 100)
+        precondition(row.history("").previous?.matches(source) == true)
+        precondition(split.joiningNext(0).matches(source))
+        precondition(timed.mergingSpeakers(["2"], into: "1").speakers.count == 1)
     }
 
     @MainActor
@@ -425,7 +500,10 @@ enum OverlapSmoke {
             }
             var displayedPercent = 0
             var displayedStatus = ""
-            let result = try await LocalEngine.transcribe(source, models: ModelStore(), speakers: true) { label, percent in
+            // Один WAV прогоняем через оба режима обычной расшифровки. Сравнение
+            // с сервером использует полный JSON до группировки строк для чтения.
+            let speakers = !ProcessInfo.processInfo.arguments.contains("--audio2txt-no-speakers")
+            let result = try await LocalEngine.transcribe(source, models: ModelStore(), speakers: speakers) { label, percent in
                 // Передача пакетов загрузчика повторяет один процент много раз.
                 // Как и в библиотеке, обновляем интерфейс лишь при изменении.
                 let percent = max(percent, displayedPercent)
