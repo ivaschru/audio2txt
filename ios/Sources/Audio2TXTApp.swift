@@ -284,6 +284,21 @@ struct Home: View {
         .alert("Не удалось выполнить действие", isPresented: Binding(get: { library.error != nil }, set: { if !$0 { library.error = nil } })) {
             Button("ОК") { library.error = nil }
         } message: { Text(library.error ?? "") }
+        .overlay(alignment: .top) {
+            // Успешный обмен не требует ответа. Ошибки и прерывания записи
+            // остаются в штатных предупреждениях, пока их не прочитают.
+            if let receipt = library.syncReceipt {
+                Text("Синхронизация завершена").font(.subheadline.weight(.medium))
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .background(.regularMaterial, in: Capsule()).padding(.top, 6)
+                    .allowsHitTesting(false)
+                    .task(id: receipt) {
+                        UIAccessibility.post(notification: .announcement, argument: "Синхронизация завершена")
+                        do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                        library.dismissSyncReceipt(receipt)
+                    }
+            }
+        }
         .alert("Audio2TXT", isPresented: Binding(get: { library.notice != nil }, set: { if !$0 { library.notice = nil } })) {
             Button("ОК") { library.notice = nil }
         } message: { Text(library.notice ?? "") }
@@ -403,7 +418,14 @@ struct Home: View {
                         }.font(.caption).foregroundStyle(Palette.secondary)
                     }
                     Spacer(minLength: 4)
-                    if library.cabinetCopy(item) != nil { Image(systemName: "icloud").accessibilityLabel("Есть в кабинете") }
+                    if library.recognizing(item) {
+                        ProgressView().controlSize(.small).accessibilityLabel("Идёт распознавание")
+                    } else if let copy = library.cabinetCopy(item) {
+                        let ready = copy.hasTranscript != false
+                        Image(systemName: ready ? "cloud.fill" : "cloud")
+                            .foregroundStyle(ready ? Color(uiColor: .systemGreen) : Palette.secondary)
+                            .accessibilityLabel(ready ? "Расшифровка в кабинете" : "Карточка в кабинете, расшифровки пока нет")
+                    }
                     Image(systemName: "chevron.right").font(.caption.weight(.semibold)).accessibilityHidden(true)
                 }
                 .padding(11)
@@ -585,7 +607,9 @@ private struct TranscriptReadingView: View {
             ForEach(paragraphs.indices, id: \.self) { index in
                 let paragraph = paragraphs[index]
                 // Поиск видит целую фразу, даже если слова лежат по разные стороны таймкода.
-                if search.isEmpty || paragraph.text.localizedCaseInsensitiveContains(search) {
+                let speaker = paragraph.speaker.flatMap { transcript.speakers[$0] } ?? ""
+                if search.isEmpty || paragraph.text.localizedCaseInsensitiveContains(search)
+                    || speaker.localizedCaseInsensitiveContains(search) {
                     VStack(alignment: .leading, spacing: 5) {
                         HStack(spacing: 9) {
                             if let id = paragraph.speaker, let label = transcript.speakers[id] {
@@ -618,7 +642,7 @@ private struct TranscriptReadingView: View {
             }
         }
         // Плеер обновляется чаще документа. Собираем реплики при замене текста,
-        // включая переключение между локальной и облачной версиями.
+        // включая сохранение ручной разбивки и синхронизацию правок.
         .onChange(of: transcript, initial: true) { _, value in
             paragraphs = value.joinedCues
         }
@@ -691,7 +715,7 @@ private struct RecordingDetail: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.dismiss) private var dismiss
     @AppStorage("distinguishSpeakers") private var speakers = true
-    @State private var preferCabinet = false
+    @State private var expanded = false
     @AppStorage("exportTimes") private var includeTimes = false
     @AppStorage("exportSpeakers") private var includeSpeakers = true
     @State private var search = ""
@@ -707,15 +731,39 @@ private struct RecordingDetail: View {
                     audio
                     audioFileActions
                 }
+                if let source = item.recordingSource {
+                    let label = ["macOS": "Mac", "iOS": "iPhone"][source] ?? source
+                    Text("Источник – \(label)").font(.caption).foregroundStyle(Palette.secondary)
+                }
+                if item.audioFile == nil, let copy = library.cabinetCopy(item) {
+                    if copy.audio {
+                        Button("Скачать аудио", systemImage: "arrow.down.circle") { Task { await library.downloadAudio(item) } }
+                    } else if library.text(for: item) == nil && !library.recognizing(item) {
+                        Text("Аудио осталось на исходном устройстве. Запустите расшифровку там, и текст появится здесь после синхронизации.")
+                            .foregroundStyle(Palette.secondary)
+                    }
+                }
                 if let busy = library.running[item.id] {
                     HStack(spacing: 10) { ProgressView(); Text(busy).font(.subheadline) }.frame(minHeight: 44)
+                } else if case .processing(let stage) = library.cloudStatus[item.id] {
+                    HStack { ProgressView(); Text(stage) }
                 } else {
                     if case .message(let text) = library.cloudStatus[item.id] {
                         Text(text).font(.subheadline)
                     }
-                    if item.audioFile != nil { recognition }
+                    if item.audioFile != nil {
+                        if library.text(for: item) != nil, library.cloudStatus[item.id] == nil,
+                           library.account.flatMap({ item.jobs[$0.accountId] }) == nil, library.modelActivity == nil {
+                            DisclosureGroup("Расшифровать заново", isExpanded: $expanded) { recognition }
+                                .font(.headline)
+                        } else {
+                            recognition
+                        }
+                    } else if let owner = library.account?.accountId, item.jobs[owner] != nil {
+                        cloudButton
+                    }
                 }
-                if let transcript = library.text(for: item, preferCabinet: preferCabinet) {
+                if let transcript = library.text(for: item) {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(alignment: .firstTextBaseline) {
                             Text("Расшифровка").font(.title2.bold()).accessibilityAddTraits(.isHeader)
@@ -723,11 +771,7 @@ private struct RecordingDetail: View {
                             Button("Экспорт", systemImage: "square.and.arrow.up") { showExport = true }
                                 .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44).accessibilityLabel("Экспорт")
                         }
-                        if let remote = library.cachedCopy(item), let local = item.localText, remote.text != local {
-                            Picker("Версия", selection: $preferCabinet) {
-                                Text("На iPhone").tag(false); Text("Из кабинета").tag(true)
-                            }.pickerStyle(.segmented)
-                        }
+                        TranscriptActions(library: library, item: item, transcript: transcript)
                         TextField("Найти в расшифровке", text: $search)
                             .padding(.horizontal, 12).frame(minHeight: 44)
                             .background(Palette.card, in: RoundedRectangle(cornerRadius: 12))
@@ -748,14 +792,8 @@ private struct RecordingDetail: View {
         .toolbar(.hidden, for: .navigationBar)
         .safeAreaInset(edge: .top, spacing: 0) { recordingHeader }
         .background { RecordingBackSwipe().allowsHitTesting(false) }
-        .onChange(of: library.cachedCopy(item)?.version, initial: true) {
-            if library.automaticSyncEnabled, let owner = library.account?.accountId {
-                preferCabinet = item.pendingEdits?[owner]?.document == nil
-            }
-        }
-        .onChange(of: item.localText) { preferCabinet = false }
         .sheet(isPresented: $showExport) {
-            if let transcript = library.text(for: item, preferCabinet: preferCabinet) {
+            if let transcript = library.text(for: item) {
                 ExportSheet(exporter: TranscriptExport(transcript, title: item.title,
                                                       includeSpeakers: includeSpeakers, includeTimes: includeTimes),
                             transcript: transcript, title: item.title, includeTimes: $includeTimes, includeSpeakers: $includeSpeakers)
@@ -789,12 +827,12 @@ private struct RecordingDetail: View {
             Menu {
                 Button("Переименовать", systemImage: "pencil", action: rename)
                 if let copy = library.cabinetCopy(item) {
-                    Button("Открыть в кабинете", systemImage: "arrow.up.right.square") { openURL(library.editorURL(copy.id)) }
+                    Button("Открыть в кабинете", systemImage: "arrow.up.right.square") { openURL(copy.hasTranscript == false ? library.cabinetURL() : library.editorURL(copy.id)) }
                     if copy.audio && item.audioFile == nil {
                         Button("Скачать аудио", systemImage: "arrow.down.circle") { Task { await library.downloadAudio(item) } }
                     }
                 }
-                if let id = library.account?.accountId, item.localText != nil, library.cabinetCopy(item) == nil {
+                if let id = library.account?.accountId, library.text(for: item) != nil, library.cabinetCopy(item)?.hasTranscript != true, library.cabinetCopy(item)?.text == nil {
                     Button("Отправить текст в кабинет", systemImage: "icloud.and.arrow.up") {
                         Task { await library.sendText(item, for: id) }
                     }
@@ -899,7 +937,7 @@ private struct RecordingDetail: View {
 
     private var recognition: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(item.hasText ? "Расшифровать заново" : "Расшифровать").font(.headline)
+            if library.text(for: item) == nil { Text("Расшифровать").font(.headline) }
             Toggle("Разделять по говорящим", isOn: $speakers).font(.subheadline)
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 9) { localButton; cloudButton }
@@ -1069,17 +1107,24 @@ private struct Settings: View {
                 Section("Кабинет Audio2TXT") {
                     if let account = library.account {
                         Text(account.email)
+                        LabeledContent("Баланс", value: library.balanceTime ?? "—")
+                            .task(id: account.accountId) { library.refreshBalance() }
                         Button("Открыть кабинет") { openURL(library.cabinetURL()) }
                         Button("Синхронизировать") {
                             Task { await library.sync(for: account.accountId) }
                         }.disabled(library.syncState != nil)
+                        if library.syncReceipt != nil {
+                            Label("Синхронизация завершена", systemImage: "checkmark.circle").font(.footnote)
+                        }
                         Text("Потяните список записей вниз, чтобы синхронизировать данные с личным кабинетом.")
                             .font(.footnote).foregroundStyle(Palette.secondary)
                         Toggle("Автосинхронизация", isOn: Binding(
                             get: { library.automaticSyncEnabled },
                             set: { library.setAutomaticSync($0, for: account.accountId) }
                         ))
-                        Text("При открытии и каждые две минуты, пока приложение активно, синхронизируются тексты, названия, правки, словарь и общие настройки. Корзина общая и при ручной синхронизации. Аудио остаётся на iPhone.")
+                        Text("При открытии и каждые две минуты, пока приложение активно, синхронизируются карточки записей, тексты, названия, правки, словарь и общие настройки. Корзина общая и при ручной синхронизации. Аудио остаётся на iPhone.")
+                            .font(.footnote).foregroundStyle(Palette.secondary)
+                        Text("После выхода записи с этого iPhone останутся на нём. Записи из кабинета появятся снова при входе в тот же аккаунт.")
                             .font(.footnote).foregroundStyle(Palette.secondary)
                         Button("Выйти") { Task { await library.signOut() } }
                         Button("Удалить аккаунт", role: .destructive) {
