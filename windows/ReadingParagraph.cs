@@ -40,15 +40,32 @@ internal sealed class ReadingParagraph(string speaker, Cue segment) : INotifyPro
         // Считаем только говорящих, которые встречаются в самих репликах.
         var singleSpeaker = cues.Select(c => c.Speaker).Where(id => !string.IsNullOrWhiteSpace(id))
             .Distinct().Take(2).Count() == 1;
+        // Через несколько вложенных реплик всё ещё может звучать первый голос.
+        int latestEnd = 0;
         int first = 0;
         while (first < cues.Count)
         {
             int next = first + 1;
+            latestEnd = Math.Max(latestEnd, cues[first].End);
             while (next < cues.Count)
             {
-                if (Continues(cues[next - 1], cues[next])) next++;
-                else if (singleSpeaker && next + 1 < cues.Count &&
-                    JoinsPhrase(cues[next - 1], cues[next], cues[next + 1])) next += 2;
+                if (Continues(cues[next - 1], cues[next]))
+                {
+                    latestEnd = Math.Max(latestEnd, cues[next].End);
+                    next++;
+                }
+                else if (next + 1 < cues.Count && latestEnd <= cues[next].Start &&
+                    JoinsPhrase(cues[next - 1], cues[next], cues[next + 1], singleSpeaker))
+                {
+                    // Если слово завершает фразу, правый сосед нужен для
+                    // сверки голоса, но откроет собственную реплику.
+                    var middle = cues[next];
+                    latestEnd = middle.End;
+                    next++;
+                    if (middle.Text.TrimEnd().EndsWith('.')) break;
+                    latestEnd = cues[next].End;
+                    next++;
+                }
                 else break;
             }
 
@@ -64,14 +81,41 @@ internal sealed class ReadingParagraph(string speaker, Cue segment) : INotifyPro
         }
     }
 
-    // Короткий предлог порой остаётся без голоса посреди одной фразы.
-    // Проверяем всю паузу между известными фрагментами и отсутствие
-    // наложения на предлог. Его собственную метку в документе не меняем.
-    private static bool JoinsPhrase(Cue left, Cue middle, Cue right) =>
-        string.IsNullOrWhiteSpace(middle.Speaker) && left.End <= middle.Start && middle.End <= right.Start &&
-        Continues(left, right) && middle.Text.Trim().ToLowerInvariant() is
-            "в" or "во" or "к" or "ко" or "с" or "со" or "у" or "о" or "об" or "из" or "на" or "по" or
-            "за" or "от" or "до" or "для" or "под" or "при" or "без" or "про" or "над" or "через";
+    // Для пропуска нужны два исходных фрагмента с одинаковым непустым ID.
+    // Проверка Continues сохраняет общую границу паузы 3000 мс и пунктуацию.
+    private static bool JoinsPhrase(Cue left, Cue middle, Cue right, bool monologue)
+    {
+        if (!string.IsNullOrWhiteSpace(middle.Speaker) || middle.Start >= middle.End ||
+            middle.End > right.Start || !Continues(left, right)) return false;
+        var original = middle.Text.Trim();
+        var text = original.ToLowerInvariant();
+        if (monologue && text is ("в" or "во" or "к" or "ко" or "с" or "со" or "у" or "о" or "об" or "из" or "на" or
+            "по" or "за" or "от" or "до" or "для" or "под" or "при" or "без" or "про" or "над" or "через")) return true;
+
+        // Короткое продолжение должно примыкать хотя бы к одной из частей.
+        // Не присваиваем чужой ответ. Вставное «…, да, …» допускается лишь
+        // на одном кадре GigaAM сразу после запятой.
+        var before = middle.Start - left.End;
+        var after = right.Start - middle.End;
+        if (middle.End - middle.Start > 1000) return false;
+        // У «18 000» пауза между группами разрядов бывает длиннее,
+        // чем между словами. Общий предел в три секунды уже проверен.
+        if (text.Length == 3 && text.All(char.IsDigit) && char.IsDigit(left.Text.TrimEnd().LastOrDefault())) return true;
+        if (Math.Min(before, after) > 400) return false;
+        // Для нескольких слов проверяем оба края и начало ответа.
+        if (original.Any(char.IsWhiteSpace) && (char.IsUpper(original[0]) || Math.Max(before, after) > 400)) return false;
+        if (text.Trim(" ,:;–—-«»“”\"'().!?…".ToCharArray()) is
+            "да" or "нет" or "ага" or "угу" or "неа" or "ок" or "окей" or "ладно" or "хорошо" or
+            "понятно" or "конечно" or "спасибо")
+            return original == "да," && left.Text.TrimEnd().EndsWith(',') &&
+                middle.End - middle.Start == 40 && before <= 400;
+
+        // Точка допускается лишь в конце короткого продолжения перед
+        // началом следующего предложения. Segments закроет здесь реплику.
+        if (text.EndsWith('.') && before <= 400 && char.IsUpper(right.Text.TrimStart().FirstOrDefault()))
+            text = text[..^1];
+        return !text.Any(c => ".!?…".Contains(c));
+    }
 
     private static bool Continues(Cue previous, Cue next)
     {

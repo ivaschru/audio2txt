@@ -267,6 +267,36 @@ internal static class SelfTest
             if (ReadingParagraph.From(phrase with { Cues = separate }).Count() != separate.Count)
                 throw new InvalidDataException("Предлог ошибочно объединил независимые реплики.");
 
+        // Отдельное служебное слово между частями одной фразы в диалоге.
+        // Даже при одинаковых именах двух людей метки сверяются по ID.
+        var question = new Cue(0, 1000, "2", "Пример?");
+        var beforeGap = new Cue(2830560, 2845380, "1", "Слово как");
+        var lost = new Cue(2845500, 2845540, null, "бы");
+        var afterGap = new Cue(2845940, 2890340, "1", "пропало.");
+        var call = new Transcript(document.Speakers, [question, beforeGap, lost, afterGap]);
+        if (!ReadingParagraph.Segments(call, false).SequenceEqual([question,
+                new Cue(2830560, 2890340, "1", "Слово как бы пропало.")]) ||
+            !ReadingParagraph.Segments(call, true).SequenceEqual(call.Cues))
+            throw new InvalidDataException("Потеряно продолжение в диалоге или изменён ручной текст.");
+        var amount = call with { Cues = [beforeGap with { Text = "Всего 18", End = lost.Start - 480 },
+            lost with { Text = "000" }, afterGap with { Text = "рублей.", Start = lost.End + 600 }] };
+        if (ReadingParagraph.Segments(amount, false).Single().Text != "Всего 18 000 рублей.")
+            throw new InvalidDataException("Разорвано число в середине фразы.");
+        var stop = call with { Cues = [beforeGap, lost with { Text = "бы." }, afterGap with { Text = "Далее." }] };
+        if (!ReadingParagraph.Segments(stop, false).Select(cue => cue.Text).SequenceEqual(["Слово как бы.", "Далее."]))
+            throw new InvalidDataException("Потеряна граница после последнего слова фразы.");
+        foreach (var unchanged in new List<Cue>[]
+        {
+            [beforeGap, lost with { Text = "Угу," }, afterGap],
+            [beforeGap, lost with { Text = "Давай тогда." }, afterGap with { Text = "Хорошо." }],
+            [beforeGap, lost with { Text = "Да" }, afterGap],
+            [beforeGap, lost with { Text = "бы." }, afterGap],
+            [question with { End = lost.Start + 1 }, beforeGap, lost, afterGap],
+            [beforeGap, lost, afterGap with { Speaker = "2" }]
+        })
+            if (!ReadingParagraph.Segments(call with { Cues = unchanged }, false).SequenceEqual(unchanged))
+                throw new InvalidDataException("Самостоятельная реплика присоединена к соседней.");
+
         foreach (var ending in new[] { ".", "!", "?", "…", ".»", "?”", "!’", "…\"", ".'", "?)", "!»)] " })
         {
             var split = new Transcript(new(), [new(0, 500, "1", "Слово" + ending), new(500, 1000, "1", "Дальше")]);

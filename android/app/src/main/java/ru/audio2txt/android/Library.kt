@@ -31,13 +31,14 @@ data class Transcript(val speakers: Map<String, String>, val cues: List<Cue>) {
     // Для паузы важны границы соседних фрагментов. Конец всей реплики может быть позже.
     // При вложенных репликах конец субтитра должен покрывать их все.
     fun paragraphs(): Transcript {
-        // Даже если два соседа имеют одну метку, в диалоге короткое
-        // слово может принадлежать другому человеку. Проверяем весь
-        // документ по фактическим репликам, включая старые выгрузки
-        // кабинета с лишними записями в справочнике говорящих.
+        // В справочнике могут оставаться лишние имена. Старое правило
+        // для предлога в монологе опирается на реально встреченные ID.
         val soleSpeaker = cues.asSequence().mapNotNull { it.speaker?.takeIf(String::isNotBlank) }
             .distinct().singleOrNull()
         val result = mutableListOf<Cue>()
+        // Длинная реплика другого участника может перекрывать несколько
+        // коротких. Переносим самый поздний конец через границы абзацев.
+        var latestEnd = 0L
         var first = 0
         while (first < cues.size) {
             val cue = cues[first]
@@ -50,18 +51,15 @@ data class Transcript(val speakers: Map<String, String>, val cues: List<Cue>) {
                 val tail = previous.text.trimEnd().trimEnd('»','”','’','"','\'',')',']').trimEnd()
                 if (tail.isNotEmpty() && tail.last() in ".!?…") break
                 if (part.speaker != cue.speaker) {
-                    // Подхватываем только один предлог внутри непрерывной
-                    // фразы. Считаем весь промежуток между известными
-                    // соседями. Исходная реплика остаётся без метки.
                     val right = cues.getOrNull(next + 1) ?: break
-                    if (soleSpeaker != cue.speaker || !part.speaker.isNullOrBlank() ||
-                        right.speaker != soleSpeaker || part.text.trim().lowercase() !in prepositions ||
-                        previous.end > part.start || part.end > right.start || right.start - previous.end > 3000) break
+                    if (!part.speaker.isNullOrBlank() || maxOf(latestEnd, end) > part.start ||
+                        !continuesPhrase(previous, part, right, soleSpeaker == cue.speaker)) break
                 } else if (part.start - previous.end > 3000) break
                 text.append(' ').append(part.text.trim())
                 end = maxOf(end, part.end)
                 next++
             }
+            latestEnd = maxOf(latestEnd, end)
             result += cue.copy(text=text.toString(),end=end)
             first = next
         }
@@ -71,6 +69,42 @@ data class Transcript(val speakers: Map<String, String>, val cues: List<Cue>) {
     companion object {
         private val prepositions = setOf("в", "во", "к", "ко", "с", "со", "у", "о", "об", "из", "на",
             "по", "за", "от", "до", "для", "под", "при", "без", "про", "над", "через")
+
+        private val answers = setOf("да", "нет", "ага", "угу", "неа", "ок", "окей", "ладно", "хорошо",
+            "понятно", "конечно", "спасибо")
+
+        // Вызывается для пропуска между исходными фрагментами. Участники
+        // остальной беседы не мешают продолжить фразу того же человека.
+        private fun continuesPhrase(left: Cue, part: Cue, right: Cue, monologue: Boolean): Boolean {
+            if (right.speaker != left.speaker || part.start >= part.end || part.end > right.start ||
+                right.start - left.end > 3000) return false
+            val original = part.text.trim()
+            val text = original.lowercase()
+            if (monologue && text in prepositions) return true
+
+            // Фрагмент до секунды рядом хотя бы с одной частью реплики.
+            // Отдельный ответ может быть сказан другим человеком, даже
+            // когда по краям один голос. Исключение для вставного «…, да, …»
+            // на одном кадре GigaAM непосредственно после запятой.
+            val before = part.start - left.end
+            val after = right.start - part.end
+            if (part.end - part.start > 1000) return false
+            // Группы разрядов в «18 000» можно разделить паузой внутри
+            // общего трёхсекундного интервала. На слова это не переносим.
+            if (text.length == 3 && text.all(Char::isDigit) &&
+                left.text.trimEnd().lastOrNull()?.isDigit() == true) return true
+            if (minOf(before, after) > 400) return false
+            // Для нескольких слов проверяем оба края и начало ответа.
+            if (original.any(Char::isWhitespace) &&
+                (original.first().isUpperCase() || maxOf(before, after) > 400)) return false
+            if (text.trim { it in " ,:;–—-«»“”\"'().!?…" } in answers) {
+                return original == "да," && left.text.trimEnd().endsWith(',') &&
+                    part.end - part.start == 40L && before <= 400
+            }
+            // После завершающей точки внешний цикл откроет новую реплику.
+            val closes = text.endsWith('.') && before <= 400 && right.text.trimStart().firstOrNull()?.isUpperCase() == true
+            return (if (closes) text.dropLast(1) else text).none { it in ".!?…" }
+        }
 
         fun read(value: JSONObject): Transcript {
             val names = value.optJSONObject("speakers")?.mapValues { o, k -> o.getString(k) }.orEmpty()

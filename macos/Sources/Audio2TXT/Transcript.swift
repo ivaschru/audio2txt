@@ -40,13 +40,55 @@ extension Array where Element == Transcript.Cue {
 // Оба приложения Apple читают один документ. Для чтения и экспорта объединяем
 // части одной фразы, оставляя исходные интервалы в хранилище и синхронизации.
 extension Transcript {
-    // Короткое служебное слово может попасть в зазор между двумя
-    // интервалами диаризации. Не распространяем правило на произвольные
-    // ответы без говорящего, например «да» или «нет».
     private static let prepositions: Set<String> = [
         "в", "во", "к", "ко", "с", "со", "у", "о", "об", "из", "на", "по",
         "за", "от", "до", "для", "под", "при", "без", "про", "над", "через"
     ]
+
+    // Для объединения нужны исходные ID по обе стороны пропуска. Номер
+    // другого участника в остальной записи этому не мешает. Строка с
+    // ответом может принадлежать собеседнику даже посреди монолога.
+    private static let answers: Set<String> = [
+        "да", "нет", "ага", "угу", "неа", "ок", "окей", "ладно", "хорошо", "понятно", "конечно", "спасибо"
+    ]
+    private static let answerEdges = CharacterSet(charactersIn: " ,:;–—-«»“”\"'().!?…")
+
+    private static func continuesPhrase(_ left: Cue, _ part: Cue, _ right: Cue, monologue: Bool) -> Bool {
+        guard right.speaker == left.speaker, part.start < part.end, part.end <= right.start,
+              right.start - left.end <= 3000 else { return false }
+        let original = part.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = original.lowercased()
+        if monologue && prepositions.contains(text) { return true }
+
+        // Проверяем короткое продолжение у края реплики. В контрольной
+        // встрече почти все такие слова укладываются в секунду с зазором
+        // до 400 мс хотя бы с одной стороны. Не соединяем две отдельные фразы.
+        let before = part.start - left.end
+        let after = right.start - part.end
+        guard part.end - part.start <= 1000 else { return false }
+        // У числа «18 000» паузы вокруг группы разрядов могут быть
+        // длиннее, чем внутри слова. Сохраняем общий предел в три секунды.
+        if text.count == 3, text.allSatisfy(\.isWholeNumber),
+           left.text.trimmingCharacters(in: .whitespacesAndNewlines).last?.isWholeNumber == true { return true }
+        guard min(before, after) <= 400 else { return false }
+        // Несколько слов после паузы или с заглавной буквы могут
+        // составлять самостоятельный ответ, например «Давай тогда.».
+        if original.contains(where: \.isWhitespace),
+           original.first?.isUppercase == true || max(before, after) > 400 { return false }
+        if answers.contains(text.trimmingCharacters(in: answerEdges)) {
+            // Вставное «…, да, …» на одном кадре GigaAM продолжаем только
+            // рядом с запятой. Отдельное «Да» не получает чужую метку.
+            return original == "да," && left.text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(",")
+                && part.end - part.start == 40 && before <= 400
+        }
+        // Точку разрешаем только в конце слова у левого края, когда
+        // справа начинается новое предложение. После неё сохраняем разрыв.
+        if text.hasSuffix(".") && before <= 400 &&
+            right.text.trimmingCharacters(in: .whitespacesAndNewlines).first?.isUppercase == true {
+            return !text.dropLast().contains(where: { ".!?…".contains($0) })
+        }
+        return !text.contains(where: { ".!?…".contains($0) })
+    }
 
     struct ReadingParagraph {
         let cues: ArraySlice<Cue>
@@ -85,12 +127,14 @@ extension Transcript {
         }).count == 1
         var result: [ReadingParagraph] = []
         var first = cues.startIndex
-        var joinedPreposition: Int?
+        var joinedPart: Int?
+        var latestEnd = 0
         for index in cues.indices {
-            // С обеих сторон предлога уже проверены границы. Сам фрагмент
-            // остаётся в исходном срезе вместе со временем и пустой меткой.
-            if index == joinedPreposition { continue }
             let current = cues[index]
+            // Длинная реплика другого человека может продолжаться за
+            // вложенной короткой. Проверяем и её, без обхода всей истории.
+            latestEnd = max(latestEnd, current.end)
+            if index == joinedPart { continue }
             let text = current.text.trimmingCharacters(in: .whitespacesAndNewlines)
             let nextIndex = index + 1
             // Кавычка после точки не отменяет границу предложения.
@@ -100,18 +144,16 @@ extension Transcript {
                last.map({ !".!?…".contains($0) }) ?? true {
                 let next = cues[nextIndex]
                 if speaker == next.speaker, next.start - current.end <= 3_000 { continue }
-                // Три секунды считаем на весь зазор, включая предлог.
-                // При наложении или в диалоге нельзя приписать его соседу.
                 if nextIndex + 1 < cues.endIndex,
                    next.speaker?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true,
-                   Self.prepositions.contains(next.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()),
-                   current.end <= next.start {
-                    let right = cues[nextIndex + 1]
-                    if right.speaker == speaker, next.end <= right.start,
-                       right.start - current.end <= 3_000, singleSpeaker {
-                        joinedPreposition = nextIndex
-                        continue
+                   latestEnd <= next.start,
+                   Self.continuesPhrase(current, next, cues[nextIndex + 1], monologue: singleSpeaker) {
+                    // Пустая метка остаётся в исходном срезе. Если слово
+                    // завершает фразу, на следующем шаге закрываем срез.
+                    if !next.text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(".") {
+                        joinedPart = nextIndex
                     }
+                    continue
                 }
             }
             // Срез удерживает исходные метки. Соединяем строки ровно один
