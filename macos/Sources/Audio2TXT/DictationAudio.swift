@@ -1,16 +1,54 @@
 import AVFoundation
+import CoreAudio
 import Foundation
 
 /// Capture and segment only the microphone. Audio travels in memory from the
 /// input tap to this chunker and then to the Python worker's stdin.
 final class DictationCapture {
-    private let engine = AVAudioEngine()
+    struct PreparedInput {
+        private let engine: AVAudioEngine
+        private let device: AudioDeviceID
+
+        static func prepare() -> Self? {
+            // Opening the input node is the costly part of a cold start.
+            // Allocate the graph ahead of the shortcut without a tap or start().
+            guard let device = defaultDevice() else { return nil }
+            let engine = AVAudioEngine()
+            let format = engine.inputNode.outputFormat(forBus: 0)
+            guard format.channelCount > 0, format.sampleRate > 0 else { return nil }
+            engine.prepare()
+            return Self(engine: engine, device: device)
+        }
+
+        func engineForCurrentDevice() -> AVAudioEngine? {
+            // Reopen the graph if headphones or another input became the
+            // default while we were waiting for the shortcut.
+            device == Self.defaultDevice() ? engine : nil
+        }
+
+        private static func defaultDevice() -> AudioDeviceID? {
+            var address = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var device = AudioDeviceID(kAudioObjectUnknown)
+            var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+            let status = AudioObjectGetPropertyData(
+                AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device
+            )
+            return status == noErr && device != kAudioObjectUnknown ? device : nil
+        }
+    }
+
+    private let engine: AVAudioEngine
     private let lock = NSLock()
     private var active = true
     private var chunker: DictationChunker
     private let onChunk: (DictationChunk) -> Void
 
-    init(streaming: Bool, onChunk: @escaping (DictationChunk) -> Void) {
+    init(engine: AVAudioEngine = AVAudioEngine(), streaming: Bool, onChunk: @escaping (DictationChunk) -> Void) {
+        self.engine = engine
         chunker = DictationChunker(streaming: streaming)
         self.onChunk = onChunk
     }

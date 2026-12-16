@@ -419,12 +419,12 @@ enum SelfTest {
         }
         var keys = DictationKeyState()
         guard keys.receive(pressed: true, hold: true, active: false) == .start,
-              keys.receive(pressed: true, hold: true, active: true) == nil,
-              keys.receive(pressed: false, hold: true, active: true) == .finish,
+              keys.receive(pressed: true, hold: true, active: Dictation.Phase.starting.canFinishCapture) == nil,
+              keys.receive(pressed: false, hold: true, active: Dictation.Phase.starting.canFinishCapture) == .finish,
               keys.receive(pressed: true, hold: false, active: false) == .start,
-              keys.receive(pressed: false, hold: false, active: true) == nil,
-              keys.receive(pressed: true, hold: false, active: true) == .finish else {
-            throw AppError.message("Горячая клавиша диктовки неверно обрабатывает удержание или повторное нажатие.")
+              keys.receive(pressed: false, hold: false, active: Dictation.Phase.permission.canFinishCapture) == nil,
+              keys.receive(pressed: true, hold: false, active: Dictation.Phase.permission.canFinishCapture) == .finish else {
+            throw AppError.message("Горячая клавиша диктовки неверно обрабатывает отмену запуска или повторное нажатие.")
         }
 
         // Live insertion can show stable words on a pause. A second silence

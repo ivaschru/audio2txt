@@ -64,8 +64,11 @@ final class Dictation: ObservableObject {
     enum Phase: String {
         case idle = ""
         case permission = "Доступ к микрофону"
+        case starting = "Подключаем микрофон"
         case listening = "Идёт диктовка"
         case recognizing = "Распознаём диктовку"
+
+        var canFinishCapture: Bool { self == .permission || self == .starting || self == .listening }
     }
 
     struct Undelivered: Equatable {
@@ -134,10 +137,12 @@ final class Dictation: ObservableObject {
     private var functionAssignment = FunctionShortcutAssignment()
     private var lastFinished: TimeInterval?
     private var unloadTask: Task<Void, Never>?
+    private var microphonePreparation: Task<DictationCapture.PreparedInput?, Never>?
 
     static let copyMenuTitle = "Скопировать последнюю диктовку"
     static let insertionFailureMessage = "Текст не вставился"
     static let partialInsertionFailureMessage = "Часть текста не вставилась"
+    private static let microphonePermissionMessage = "Разрешите Audio2TXT доступ к микрофону в настройках macOS."
 
     private let dictionary: DictionarySync
 
@@ -163,6 +168,8 @@ final class Dictation: ObservableObject {
         } else if !hotkey.register(shortcut) {
             shortcutFeedback = shortcut.isFunctionModifier ? "Не удалось подключить клавишу Fn."
                 : "Эту клавишу уже использует система или другое приложение."
+        } else {
+            prepareMicrophone()
         }
     }
 
@@ -212,6 +219,7 @@ final class Dictation: ObservableObject {
     }
 
     func refreshAccess() {
+        prepareMicrophone()
         let trusted = AXIsProcessTrusted()
         guard canInsert != trusted else { return }
         canInsert = trusted
@@ -225,8 +233,7 @@ final class Dictation: ObservableObject {
     }
 
     private func keyChanged(_ pressed: Bool) {
-        let capturing = phase == .permission || phase == .listening
-        let action = keyState.receive(pressed: pressed, hold: preferences.start == .hold, active: capturing)
+        let action = keyState.receive(pressed: pressed, hold: preferences.start == .hold, active: phase.canFinishCapture)
         switch action {
         case .start:
             if phase == .idle { begin() }
@@ -234,6 +241,18 @@ final class Dictation: ObservableObject {
             finishCapture()
         case nil:
             break
+        }
+    }
+
+    private func prepareMicrophone() {
+        guard microphonePreparation == nil, preferences.enabled, preferences.shortcut != nil,
+              !phase.canFinishCapture, modelsAvailable,
+              AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+        // Preparing the input can take hundreds of milliseconds. Do it
+        // off the main thread. Only a live dictation session starts capture.
+        microphonePreparation = Task.detached(priority: .userInitiated) {
+            guard !Task.isCancelled else { return nil }
+            return DictationCapture.PreparedInput.prepare()
         }
     }
 
@@ -251,21 +270,50 @@ final class Dictation: ObservableObject {
         self.session = session
         unloadTask?.cancel()
         unloadTask = nil
-        phase = .permission
-        Task { [weak self, weak session] in
-            let granted = await AVCaptureDevice.requestAccess(for: .audio)
-            guard let self, let session, self.session === session else { return }
-            guard granted else {
-                self.fail("Разрешите Audio2TXT доступ к микрофону в настройках macOS.")
-                return
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            startCapture(session, terms: terms, worker: worker)
+        case .notDetermined:
+            phase = .permission
+            Task { [weak self, weak session] in
+                let granted = await AVCaptureDevice.requestAccess(for: .audio)
+                guard let self, let session, self.session === session else { return }
+                if granted {
+                    self.startCapture(session, terms: terms, worker: worker)
+                } else {
+                    self.fail(Self.microphonePermissionMessage)
+                }
             }
-            let capture = DictationCapture(streaming: session.mode == .streaming) { [weak self, weak session] chunk in
+        default:
+            fail(Self.microphonePermissionMessage)
+        }
+    }
+
+    private func startCapture(_ session: Session, terms: TranscriptionDictionary, worker: DictationWorker) {
+        phase = .starting
+        let preparation = microphonePreparation
+        Task { [weak self, weak session] in
+            let prepared = await preparation?.value
+            // Releasing the shortcut or disabling dictation while permission
+            // or audio preparation is pending ends this particular gesture.
+            guard let self, let session, self.session === session else { return }
+            self.microphonePreparation = nil
+            let onChunk: (DictationChunk) -> Void = { [weak self, weak session] chunk in
                 guard let self, let session, self.session === session else { return }
                 self.decode(chunk, session: session)
             }
             do {
-                try capture.start()
-                session.capture = capture
+                if let engine = prepared?.engineForCurrentDevice() {
+                    let capture = DictationCapture(engine: engine, streaming: session.mode == .streaming, onChunk: onChunk)
+                    // Core Audio can reconfigure the input even without a
+                    // device change. Rebuild the graph if the cached one fails.
+                    if (try? capture.start()) != nil { session.capture = capture }
+                }
+                if session.capture == nil {
+                    let capture = DictationCapture(streaming: session.mode == .streaming, onChunk: onChunk)
+                    try capture.start()
+                    session.capture = capture
+                }
                 self.phase = .listening
                 self.paste.prepareActiveEditor()
                 worker.warm(hints: terms.hints, spelling: terms.spelling) { [weak self, weak session] result in
@@ -281,8 +329,7 @@ final class Dictation: ObservableObject {
     func finishCapture() {
         guard let session else { return }
         guard let capture = session.capture else {
-            // Key release can happen while the system permission sheet is open.
-            // That gesture must not start recording later on its own.
+            // An unfinished startup will see that this gesture has ended.
             self.session = nil
             phase = .idle
             scheduleUnload()
@@ -295,6 +342,7 @@ final class Dictation: ObservableObject {
             session.inputClosed = true
             self.finishIfReady(session)
         }
+        prepareMicrophone()
     }
 
     private func decode(_ chunk: DictationChunk, session: Session) {
@@ -399,6 +447,8 @@ final class Dictation: ObservableObject {
     func abort() {
         session?.capture?.stop(flush: false)
         session = nil
+        microphonePreparation?.cancel()
+        microphonePreparation = nil
         unloadTask?.cancel()
         unloadTask = nil
         lastFinished = nil
