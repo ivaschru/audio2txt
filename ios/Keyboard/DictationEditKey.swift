@@ -32,3 +32,44 @@ final class DictationEditKey {
         incoming.isEnabled = true
     }
 }
+
+/// Обе строки вставляют текст через текущий прокси iOS. Они не читают
+/// поле и не зависят от общей папки, сети, разрешения на микрофон или модели.
+@MainActor
+struct ManualInputKeys {
+    let punctuation = UIStackView()
+    let spacing = UIStackView()
+
+    init(insert: @escaping (String) -> Void) {
+        for row in [punctuation, spacing] {
+            row.spacing = 5
+            row.distribution = .fillEqually
+        }
+
+        func add(_ text: String, _ label: String, image: String? = nil, to row: UIStackView) {
+            var style = UIButton.Configuration.filled()
+            style.baseBackgroundColor = .secondarySystemGroupedBackground
+            style.baseForegroundColor = .label
+            style.cornerStyle = .medium
+            style.contentInsets = .zero
+            if let image {
+                style.image = UIImage(systemName: image)
+            } else {
+                style.title = text == " " ? label : text
+            }
+            let key = UIButton(configuration: style)
+            key.addAction(UIAction { _ in insert(text) }, for: .touchUpInside)
+            key.accessibilityLabel = label
+            row.addArrangedSubview(key)
+        }
+
+        // На узком экране оставляем шесть крупных клавиш в первом ряду.
+        // Глобус и удаление находятся во втором, рядом с пробелом и возвратом.
+        for (text, label) in [(",", "Запятая"), (".", "Точка"), ("?", "Вопросительный знак"),
+                              ("!", "Восклицательный знак"), (":", "Двоеточие"), ("–", "Тире")] {
+            add(text, label, to: punctuation)
+        }
+        add(" ", "Пробел", to: spacing)
+        add("\n", "Новая строка", image: "return", to: spacing)
+    }
+}

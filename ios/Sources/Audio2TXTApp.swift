@@ -32,11 +32,6 @@ struct Audio2TXTApp: App {
                 .onOpenURL { url in
                     Task {
                         if url.isFileURL { await library.importAudio(url) }
-                        else if url.scheme == Bundle.main.bundleIdentifier, url.host == "dictate" {
-                            if DictationChannel.shared?.takeStart() == true {
-                                await library.startVoiceInput(keyboard: true)
-                            }
-                        }
                         else if url.scheme == "ru.audio2txt.ios", url.host == "recording",
                                 let id = UUID(uuidString: url.lastPathComponent) { recordingLink = id }
                         else if url.scheme == "ru.audio2txt.ios" { await library.handleCallback(url) }
@@ -235,7 +230,8 @@ struct Home: View {
                             let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Audio2TXT"
                             Text("Один раз на iPhone").font(.headline)
                             Text("Настройки → Основные → Клавиатура → Клавиатуры → Новые клавиатуры")
-                            Text("Выберите \(name). В списке нажмите на неё ещё раз и включите «Разрешить полный доступ» для обмена с приложением.")
+                            Text("Выберите \(name). Сразу доступны знаки препинания, пробел, новая строка и удаление.")
+                            Text("Для диктовки скачайте модели в \(name) и разрешите приложению доступ к микрофону. В списке клавиатур нажмите на \(name) и включите «Разрешить полный доступ» для обмена с приложением.")
                             Text("Если в настройках приложения есть пункт «Клавиатуры», включить её можно и там.")
                                 .font(.subheadline).foregroundStyle(.secondary)
                             Button {
@@ -363,13 +359,6 @@ struct Home: View {
             library.setForeground(value == .active)
             if value == .active {
                 library.maintenance(retentionDays: retentionDays)
-                // When the extension cannot open a URL, the user can
-                // switch manually. The same one-shot request covers both.
-                if DictationChannel.shared?.takeStart() == true {
-                    keyboardSetup = false
-                    path = []
-                    Task { await library.startVoiceInput(keyboard: true) }
-                }
                 Task { await library.openShareInbox() }
             }
         }

@@ -4,7 +4,7 @@ import WebKit
 
 /// All speech recognition is local GigaAM. The direct path runs the portable
 /// worker in WebKit, so its inference heap never lives in the keyboard process.
-/// If capture is unavailable the containing app can handle a single phrase.
+/// Диктовку через приложение пользователь может начать только там сам.
 final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWithReply, WKNavigationDelegate, WKUIDelegate {
     private let status = UILabel()
     private let globe = UIButton(type: .system)
@@ -14,6 +14,9 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
         deleteBackward: { [weak self] in self?.textDocumentProxy.deleteBackward() },
         cancelPhrase: { [weak self] in self?.cancelPhrase() }
     )
+    private lazy var manual = ManualInputKeys { [weak self] text in
+        self?.textDocumentProxy.insertText(text)
+    }
     private let button = UIButton(type: .system)
     private let center = UIView()
     private let buttonHeight: CGFloat = 50
@@ -63,13 +66,15 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
         status.textAlignment = .center
         status.numberOfLines = 2
         status.adjustsFontSizeToFitWidth = true
-        let row = UIStackView(arrangedSubviews: [leading, center, editKey.view])
-        let stack = UIStackView(arrangedSubviews: [status, row])
+        let row = UIStackView(arrangedSubviews: [leading, center, manual.spacing, editKey.view])
+        let stack = UIStackView(arrangedSubviews: [status, manual.punctuation, row])
+        showManualInput(false)
         stack.axis = .vertical
         stack.spacing = 6
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
-        let height = view.heightAnchor.constraint(equalToConstant: 106)
+        // Оставляем по 44 пункта и больше для касания каждой строки.
+        let height = view.heightAnchor.constraint(equalToConstant: 114)
         height.priority = .defaultHigh
         NSLayoutConstraint.activate([
             height, row.heightAnchor.constraint(equalToConstant: buttonHeight),
@@ -113,13 +118,15 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        // После возврата из настроек iOS может использовать тот же контроллер.
+        // Без полного доступа даже не создаём канал связи и локальный сервер.
         channel = hasFullAccess ? DictationChannel.shared : nil
-        begin()
+        showManualInput(channel == nil)
+        if channel != nil { begin() }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
-        // Preserve only an explicit pending move to the containing app.
-        // Audio, the WebKit instance and an in-flight reply must not survive.
+        // Скрытие панели отзывает и запись, и право вставить поздний ответ.
         abandon()
         channel = nil
         super.viewWillDisappear(animated)
@@ -131,6 +138,14 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
         cancelPhrase()
     }
 
+    private func showManualInput(_ manualMode: Bool) {
+        manual.punctuation.isHidden = !manualMode
+        manual.spacing.isHidden = !manualMode
+        center.isHidden = manualMode
+        status.isHidden = manualMode
+        editKey.showCancel(false)
+    }
+
     private func display(_ message: String, _ title: String, enabled: Bool = true, cancellable: Bool = false) {
         status.text = message
         editKey.showCancel(cancellable)
@@ -140,10 +155,7 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
     }
 
     private func begin() {
-        guard let channel else {
-            display("Разрешите полный доступ в настройках клавиатуры.", "Диктовать", enabled: false)
-            return
-        }
+        guard let channel else { return }
         guard let id = currentField else {
             // Не привязываем микрофон к исчезнувшему полю. Следующее
             // textDidChange с доступным документом снова подготовит панель.
@@ -153,7 +165,7 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
         field = id
         if channel.state?.phase == .ready { resumeNative(); return }
         guard FileManager.default.fileExists(atPath: channel.weights.path), channel.dictionary != nil else {
-            fallback("Откройте \(appName) для подготовки моделей.")
+            fallback("Подготовьте модели в настройках \(appName).")
             return
         }
         // Reuse the app's signed worker, runtime and BPE vocabulary in the
@@ -263,30 +275,31 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
             let text = doc.cues.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty { textDocumentProxy.insertText(text) }
             status.text = text.isEmpty ? "Речь не распознана" : "Текст вставлен"
-        case "unavailable":
-            // iOS may refuse the extension's open request. In that case a
-            // manual switch picks up the same short-lived gesture once.
-            fallback()
-            openApp()
-        case "denied": fallback("Проверьте доступ к микрофону или диктуйте через приложение.")
-        case "interrupted": fallback("Микрофон отключился. Попробуйте ещё раз.")
-        default: fallback()
+        case "denied":
+            retryInPanel(AVAudioApplication.shared.recordPermission == .granted
+                ? "Микрофон недоступен. Попробуйте ещё раз."
+                : "Разрешите доступ к микрофону для \(appName) в настройках iPhone.")
+        case "interrupted", "unavailable":
+            retryInPanel("Микрофон недоступен. Попробуйте ещё раз.")
+        case "failed": retryInPanel("Не удалось распознать речь. Повторите фразу.")
+        default: break
         }
     }
 
-    private func fallback(_ message: String = "Прямая диктовка недоступна на этом iPhone.") {
-        closePanel()
-        display(message, "Через \(appName)")
+    // После сбоя записи panel.js уже остановил микрофон и сбросил worker.
+    // Сохраняем страницу, чтобы следующий тап сразу начал новую попытку
+    // из того же поля. Программный клик лишил бы WebKit жеста пользователя.
+    private func retryInPanel(_ message: String) {
+        snapshot = nil
+        editKey.showCancel(false)
+        status.text = message
     }
 
-    private func openApp() {
-        guard let channel, let id = Bundle.main.bundleIdentifier?.dropLast(".Keyboard".count),
-              let url = URL(string: "\(id)://dictate") else { return }
-        do { try channel.requestStart() }
-        catch { fallback("Не удалось связаться с \(appName)."); return }
-        display("Откройте \(appName) и вернитесь сюда.", "Ожидаем…", enabled: false, cancellable: true)
-        extensionContext?.open(url)
-        watchNative()
+    // При ошибке загрузки самой страницы её кнопка недоступна. Показываем
+    // кнопку UIKit, которая заново подготовит панель без включения микрофона.
+    private func fallback(_ message: String = "Не удалось загрузить панель диктовки.") {
+        closePanel()
+        display(message, "Повторить")
     }
 
     private func abandon() {
@@ -301,7 +314,6 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
     }
 
     private func cancelPhrase() {
-        channel?.cancelStart()
         abandon()
         begin()
     }
@@ -309,22 +321,22 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
     private func toggle() {
         if let pending {
             send(.init(session: pending.session, phrase: pending.phrase, action: .finish))
-        } else { openApp() }
+        } else { begin() }
     }
 
     private func resumeNative() {
         guard let state = channel?.state, state.phase == .ready else { return }
         guard let field, field == currentField else { return }
         display("Подключаем микрофон…", "Диктовка", enabled: false, cancellable: true)
+        // Только явно запущенная в приложении фраза имеет сессию ready.
         send(.init(session: state.session, phrase: UUID(), action: .record))
-        watchNative()
+        if pending != nil { watchNative() }
     }
 
     private func watchNative() {
         timer?.invalidate()
-        let deadline = Date().addingTimeInterval(15)
         timer = .scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refresh(deadline: deadline) }
+            MainActor.assumeIsolated { self?.refresh() }
         }
     }
 
@@ -338,13 +350,8 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
         }
     }
 
-    private func refresh(deadline: Date) {
-        guard let channel else { return }
-        guard var cmd = pending else {
-            if channel.state?.phase == .ready { resumeNative() }
-            else if deadline <= Date() { cancelPhrase() }
-            return
-        }
+    private func refresh() {
+        guard let channel, var cmd = pending else { return }
         guard let state = channel.state, state.session == cmd.session,
               let field, field == currentField,
               state.phrase == nil || state.phrase == cmd.phrase else { cancelPhrase(); return }
@@ -360,6 +367,7 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
         if Date().timeIntervalSince(cmd.updated) >= 1 {
             cmd.updated = Date()
             send(cmd)
+            guard pending != nil else { return }
         }
         if state.phase == .listening && cmd.action == .record {
             display("Говорите…", "Вставить текст", cancellable: true)

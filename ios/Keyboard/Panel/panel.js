@@ -26,6 +26,8 @@ function reset() {
 function fail(job, type, detail = "") {
   if (current !== job) return;
   reset();
+  // Следующий запуск остаётся обычным нажатием пользователя на этой странице.
+  label.textContent = "Повторить";
   notify(type, detail);
 }
 // Начинаем читать веса при появлении панели. Для этого не нужны
