@@ -1,119 +1,226 @@
 import UIKit
+import WebKit
 
-/// iOS даёт микрофон основному приложению. Клавиатура передаёт ему только
-/// команды и вставляет ответ через системный прокси, без буфера обмена.
-final class KeyboardController: UIInputViewController {
-    private let speak = UIButton(type: .system)
-    private let cancel = UIButton(type: .system)
+/// All speech recognition is local GigaAM. The direct path runs the portable
+/// worker in WebKit, so its inference heap never lives in the keyboard process.
+/// If capture is unavailable the containing app can handle a single phrase.
+final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWithReply, WKNavigationDelegate {
     private let status = UILabel()
+    private let cancel = UIButton(type: .system)
+    private let button = UIButton(type: .system)
+    private let center = UIView()
     private var channel: DictationChannel?
-    private var pending: DictationChannel.Command?
+    private var page: WKWebView?
+    private var server: EngineLocalServer?
     private var field: UUID?
+    private var snapshot: TranscriptionDictionary?
+    private var pending: DictationChannel.Command?
     private var timer: Timer?
-    private var feedback: String?
-    private let accent = UIColor(red: 0.68, green: 0.22, blue: 0.09, alpha: 1)
+    private var appName: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Audio2TXT" }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        let stack = UIStackView()
-        stack.axis = .vertical
-        stack.spacing = 5
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(stack)
-        let height = view.heightAnchor.constraint(equalToConstant: 267)
-        height.priority = .defaultHigh
-        NSLayoutConstraint.activate([
-            height, stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 5),
-            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -5),
-            stack.topAnchor.constraint(equalTo: view.topAnchor, constant: 5),
-            stack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -5)
-        ])
-        status.font = .systemFont(ofSize: 13, weight: .medium)
+        hasDictationKey = true
+        let globe = UIButton(type: .system)
+        globe.setImage(UIImage(systemName: "globe"), for: .normal)
+        globe.accessibilityLabel = "Следующая клавиатура"
+        globe.addTarget(self, action: #selector(handleInputModeList(from:with:)), for: .allTouchEvents)
+        cancel.setImage(UIImage(systemName: "xmark"), for: .normal)
+        cancel.accessibilityLabel = "Отменить фразу"
+        cancel.addAction(UIAction { [weak self] _ in self?.cancelPhrase() }, for: .touchUpInside)
+        [globe, cancel].forEach {
+            $0.tintColor = .label
+            $0.widthAnchor.constraint(equalToConstant: 48).isActive = true
+        }
+        var style = UIButton.Configuration.filled()
+        style.cornerStyle = .capsule
+        style.baseBackgroundColor = UIColor(red: 0.64, green: 0.24, blue: 0.11, alpha: 1)
+        style.baseForegroundColor = .white
+        button.configuration = style
+        button.addAction(UIAction { [weak self] _ in self?.toggle() }, for: .touchUpInside)
+        mount(button)
+        status.font = .systemFont(ofSize: 14, weight: .medium)
         status.textColor = .secondaryLabel
         status.textAlignment = .center
         status.numberOfLines = 2
         status.adjustsFontSizeToFitWidth = true
-        status.minimumScaleFactor = 0.8
-        stack.addArrangedSubview(status)
-        status.heightAnchor.constraint(equalToConstant: 32).isActive = true
-        speak.addAction(UIAction { [weak self] _ in self?.toggle() }, for: .touchUpInside)
-        cancel.setImage(UIImage(systemName: "xmark"), for: .normal)
-        cancel.tintColor = .label
-        cancel.addAction(UIAction { [weak self] _ in self?.dismissPhrase() }, for: .touchUpInside)
-        cancel.widthAnchor.constraint(equalToConstant: 46).isActive = true
-        let actions = UIStackView(arrangedSubviews: [speak, cancel])
-        actions.heightAnchor.constraint(equalToConstant: 46).isActive = true
-        stack.addArrangedSubview(actions)
-
-        // Базовый ввод и смена клавиатуры доступны без полного доступа.
-        let rows = UIStackView()
-        rows.axis = .vertical
-        rows.spacing = 5
-        rows.distribution = .fillEqually
-        stack.addArrangedSubview(rows)
-        for letters in ["йцукенгшщзхъ", "фывапролджэ", "ячсмитьбюё"] {
-            let row = UIStackView()
-            row.distribution = .fillEqually
-            row.spacing = 4
-            for char in letters {
-                row.addArrangedSubview(key(String(char)) { $0.textDocumentProxy.insertText(String(char)) })
-            }
-            rows.addArrangedSubview(row)
-        }
-        let globe = key("") { _ in }
-        globe.setImage(UIImage(systemName: "globe"), for: .normal)
-        globe.accessibilityLabel = "Следующая клавиатура"
-        globe.addTarget(self, action: #selector(handleInputModeList(from:with:)), for: .allTouchEvents)
-        let space = key("Пробел") { $0.textDocumentProxy.insertText(" ") }
-        let erase = key("⌫") { $0.textDocumentProxy.deleteBackward() }
-        erase.accessibilityLabel = "Удалить символ"
-        let enter = key("↵") { $0.textDocumentProxy.insertText("\n") }
-        enter.accessibilityLabel = "Новая строка"
-        let bottom = UIStackView(arrangedSubviews: [
-            globe, key(",") { $0.textDocumentProxy.insertText(",") }, space,
-            key(".") { $0.textDocumentProxy.insertText(".") }, erase, enter
+        let row = UIStackView(arrangedSubviews: [globe, center, cancel])
+        let stack = UIStackView(arrangedSubviews: [status, row])
+        stack.axis = .vertical
+        stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(stack)
+        let height = view.heightAnchor.constraint(equalToConstant: 106)
+        height.priority = .defaultHigh
+        NSLayoutConstraint.activate([
+            height, row.heightAnchor.constraint(equalToConstant: 50),
+            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 6),
+            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -6),
+            stack.topAnchor.constraint(equalTo: view.topAnchor, constant: 4),
+            stack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -10)
         ])
-        bottom.spacing = 5
-        for button in bottom.arrangedSubviews where button !== space {
-            button.widthAnchor.constraint(equalTo: bottom.widthAnchor, multiplier: 0.12).isActive = true
-        }
-        rows.addArrangedSubview(bottom)
     }
 
-    private func key(_ text: String, action: @escaping (KeyboardController) -> Void) -> UIButton {
-        let button = UIButton(type: .system)
-        button.backgroundColor = .secondarySystemGroupedBackground
-        button.layer.cornerRadius = 6
-        button.tintColor = .label
-        button.titleLabel?.font = .systemFont(ofSize: 18)
-        button.setTitle(text, for: .normal)
-        button.addAction(UIAction { [weak self] _ in if let self { action(self) } }, for: .touchUpInside)
-        return button
+    private func mount(_ control: UIView) {
+        control.translatesAutoresizingMaskIntoConstraints = false
+        center.addSubview(control)
+        NSLayoutConstraint.activate([
+            control.leadingAnchor.constraint(equalTo: center.leadingAnchor),
+            control.trailingAnchor.constraint(equalTo: center.trailingAnchor),
+            control.topAnchor.constraint(equalTo: center.topAnchor),
+            control.bottomAnchor.constraint(equalTo: center.bottomAnchor)
+        ])
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         channel = hasFullAccess ? DictationChannel.shared : nil
-        refresh()
-        timer?.invalidate()
-        timer = .scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refresh() }
-        }
+        begin()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
-        timer?.invalidate()
-        timer = nil
+        // Preserve only an explicit pending move to the containing app.
+        // Audio, the WebKit instance and an in-flight reply must not survive.
         abandon()
         super.viewWillDisappear(animated)
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
-        if let field, field != textDocumentProxy.documentIdentifier { abandon() }
+        if let field, field != textDocumentProxy.documentIdentifier { cancelPhrase() }
+    }
+
+    private func display(_ message: String, _ title: String, enabled: Bool = true, cancellable: Bool = false) {
+        status.text = message
+        cancel.isEnabled = cancellable
+        cancel.alpha = cancellable ? 1 : 0
+        button.isHidden = false
+        button.setTitle(title, for: .normal)
+        button.isEnabled = enabled
+    }
+
+    private func begin() {
+        guard let channel else {
+            display("Разрешите полный доступ в настройках клавиатуры.", "Диктовать", enabled: false)
+            return
+        }
+        field = textDocumentProxy.documentIdentifier
+        if channel.state?.phase == .ready { resumeNative(); return }
+        guard FileManager.default.fileExists(atPath: channel.weights.path), channel.dictionary != nil else {
+            fallback("Откройте \(appName) для подготовки моделей.")
+            return
+        }
+        // Reuse the app's signed worker, runtime and BPE vocabulary in the
+        // parent .app. Only an ephemeral loopback origin serves the panel.
+        let app = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
+        display("Audio2TXT · На iPhone", "Подготовка…", enabled: false)
+        do {
+            let source = try channel.makeServer(app: app)
+            server = source
+            Task { [weak self] in
+                do {
+                    let url = try await source.start()
+                    guard let self, self.server === source else { return }
+                    let config = WKWebViewConfiguration()
+                    config.websiteDataStore = .nonPersistent()
+                    config.allowsInlineMediaPlayback = true
+                    config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "phrase")
+                    let web = WKWebView(frame: .zero, configuration: config)
+                    web.navigationDelegate = self
+                    web.isOpaque = false
+                    web.backgroundColor = .clear
+                    web.scrollView.isScrollEnabled = false
+                    self.page = web
+                    self.mount(web)
+                    web.load(URLRequest(url: url))
+                } catch {
+                    if self?.server === source { self?.fallback() }
+                }
+            }
+        } catch { fallback() }
+    }
+
+    private func closePanel() {
+        guard let source = server else { return }
+        server = nil
+        source.stop()
+        if let web = page {
+            page = nil
+            web.configuration.userContentController.removeScriptMessageHandler(forName: "phrase", contentWorld: .page)
+            web.navigationDelegate = nil
+            web.evaluateJavaScript("reset()")
+            web.setMicrophoneCaptureState(.none)
+            web.removeFromSuperview()
+        }
+        snapshot = nil
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { fallback() }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { fallback() }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { fallback() }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
+                               replyHandler: @escaping (Any?, String?) -> Void) {
+        guard let page, page === message.webView, message.frameInfo.isMainFrame,
+              let body = message.body as? [String: String], field == textDocumentProxy.documentIdentifier else {
+            replyHandler(nil, "Панель закрыта")
+            return
+        }
+        if body["type"] == "listening", let dictionary = channel?.dictionary {
+            snapshot = dictionary
+            cancel.isEnabled = true
+            cancel.alpha = 1
+            status.text = "Говорите…"
+            replyHandler(dictionary.hotwords, nil)
+            return
+        }
+        replyHandler(nil, nil)
+        switch body["type"] {
+        case "ready": button.isHidden = true
+        case "decoding": status.text = "Распознаём на iPhone…"
+        case "result":
+            cancel.alpha = 0
+            cancel.isEnabled = false
+            defer { snapshot = nil }
+            guard let snapshot, snapshot == channel?.dictionary else {
+                status.text = "Словарь изменился. Повторите фразу."
+                return
+            }
+            let cue = Transcript.Cue(start: 0, end: 1, speaker: nil, text: body["text"] ?? "")
+            let doc = snapshot.apply(to: Transcript(speakers: [:], cues: [cue]), distinguishSpeakers: false)
+            let text = doc.cues.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty { textDocumentProxy.insertText(text) }
+            status.text = text.isEmpty ? "Речь не распознана" : "Текст вставлен"
+        case "unavailable":
+            // iOS may refuse the extension's open request. In that case a
+            // manual switch picks up the same short-lived gesture once.
+            fallback()
+            openApp()
+        case "denied": fallback("Проверьте доступ к микрофону или диктуйте через приложение.")
+        case "interrupted": fallback("Микрофон отключился. Попробуйте ещё раз.")
+        default: fallback()
+        }
+    }
+
+    private func fallback(_ message: String = "Прямая диктовка недоступна на этом iPhone.") {
+        closePanel()
+        display(message, "Через \(appName)")
+    }
+
+    private func openApp() {
+        guard let channel, let id = Bundle.main.bundleIdentifier?.dropLast(".Keyboard".count),
+              let url = URL(string: "\(id)://dictate") else { return }
+        do { try channel.requestStart() }
+        catch { fallback("Не удалось связаться с \(appName)."); return }
+        display("Откройте \(appName) и вернитесь сюда.", "Ожидаем…", enabled: false, cancellable: true)
+        extensionContext?.open(url)
+        watchNative()
     }
 
     private func abandon() {
+        timer?.invalidate()
+        timer = nil
+        closePanel()
         if let pending {
             try? channel?.send(.init(session: pending.session, phrase: pending.phrase, action: .cancel))
         }
@@ -121,25 +228,32 @@ final class KeyboardController: UIInputViewController {
         pending = nil
     }
 
-    private func dismissPhrase() {
-        if pending != nil { abandon() }
-        else if let channel, let state = channel.state {
-            try? channel.send(.init(session: state.session, phrase: UUID(), action: .close))
-        }
-        feedback = nil
-        refresh()
+    private func cancelPhrase() {
+        channel?.cancelStart()
+        abandon()
+        begin()
     }
 
     private func toggle() {
-        guard let channel, let state = channel.state else { return }
-        feedback = nil
-        if let pending, pending.phrase == state.phrase, state.phase == .listening {
-            send(.init(session: state.session, phrase: pending.phrase, action: .finish))
-        } else if state.phase == .ready && pending == nil {
-            field = textDocumentProxy.documentIdentifier
-            send(.init(session: state.session, phrase: UUID(), action: .record))
+        if let pending {
+            send(.init(session: pending.session, phrase: pending.phrase, action: .finish))
+        } else { openApp() }
+    }
+
+    private func resumeNative() {
+        guard let state = channel?.state, state.phase == .ready else { return }
+        field = textDocumentProxy.documentIdentifier
+        display("Подключаем микрофон…", "Диктовка", enabled: false, cancellable: true)
+        send(.init(session: state.session, phrase: UUID(), action: .record))
+        watchNative()
+    }
+
+    private func watchNative() {
+        timer?.invalidate()
+        let deadline = Date().addingTimeInterval(15)
+        timer = .scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh(deadline: deadline) }
         }
-        refresh()
     }
 
     private func send(_ command: DictationChannel.Command) {
@@ -148,60 +262,37 @@ final class KeyboardController: UIInputViewController {
             pending = command
         } catch {
             abandon()
-            feedback = "Не удалось связаться с приложением."
+            fallback("Не удалось связаться с приложением.")
         }
     }
 
-    private func refresh() {
-        guard let channel, let state = channel.state else {
-            abandon()
-            feedback = nil
-            display(hasFullAccess ? "В Audio2TXT нажмите клавишу с иконкой клавиатуры и включите диктовку."
-                                  : "Разрешите полный доступ для диктовки в настройках клавиатуры.",
-                    "Диктовка выключена", "mic.slash", enabled: false, close: false)
+    private func refresh(deadline: Date) {
+        guard let channel else { return }
+        guard var cmd = pending else {
+            if channel.state?.phase == .ready { resumeNative() }
+            else if deadline <= Date() { cancelPhrase() }
             return
         }
-        if var cmd = pending {
-            // documentIdentifier отличает поле от соседнего даже при
-            // одинаковом тексте. Текст поля клавиатура не запрашивает.
-            guard cmd.session == state.session, field == textDocumentProxy.documentIdentifier,
-                  state.phrase == nil || state.phrase == cmd.phrase else { abandon(); return }
-            if state.phrase == cmd.phrase && (state.phase == .result || state.phase == .failed) {
-                if let text = channel.take(session: cmd.session, phrase: cmd.phrase) {
-                    abandon()
-                    if state.phase == .result {
-                        textDocumentProxy.insertText(text)
-                        feedback = "Текст вставлен"
-                    } else { feedback = text }
-                }
-            } else if Date().timeIntervalSince(cmd.updated) >= 1 {
-                cmd.updated = Date()
-                send(cmd)
+        guard let state = channel.state, state.session == cmd.session,
+              field == textDocumentProxy.documentIdentifier,
+              state.phrase == nil || state.phrase == cmd.phrase else { cancelPhrase(); return }
+        if state.phrase == cmd.phrase && (state.phase == .result || state.phase == .failed) {
+            if let text = channel.take(session: cmd.session, phrase: cmd.phrase) {
+                abandon()
+                if state.phase == .result { textDocumentProxy.insertText(text) }
+                begin()
+                status.text = state.phase == .result ? "Текст вставлен" : text
             }
+            return
         }
-        if let pending, state.phase == .listening && pending.action == .record {
-            display("Говорите…", "Вставить текст", "checkmark", enabled: true)
-        } else if pending != nil {
-            display(pending?.action == .finish ? "Распознаём на iPhone…" : "Подключаем микрофон…",
-                    "Диктовка", "waveform", enabled: false)
-        } else {
-            display(feedback ?? "Audio2TXT · На iPhone", "Диктовать", "mic.fill", enabled: state.phase == .ready)
+        if Date().timeIntervalSince(cmd.updated) >= 1 {
+            cmd.updated = Date()
+            send(cmd)
         }
-    }
-
-    private func display(_ message: String, _ title: String, _ symbol: String, enabled: Bool, close: Bool = true) {
-        cancel.isHidden = !close
-        cancel.accessibilityLabel = pending == nil ? "Выключить диктовку" : "Отменить фразу"
-        guard message != status.text || speak.isEnabled != enabled else { return }
-        status.text = message
-        var style = UIButton.Configuration.filled()
-        style.title = title
-        style.image = UIImage(systemName: symbol)
-        style.imagePadding = 9
-        style.cornerStyle = .capsule
-        style.baseBackgroundColor = accent
-        style.baseForegroundColor = .white
-        speak.configuration = style
-        speak.isEnabled = enabled
+        if state.phase == .listening && cmd.action == .record {
+            display("Говорите…", "Вставить текст", cancellable: true)
+        } else if cmd.action == .finish {
+            display("Распознаём на iPhone…", "Диктовка", enabled: false, cancellable: true)
+        }
     }
 }

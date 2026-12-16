@@ -59,6 +59,25 @@ struct ModelStore: Sendable {
     let root = URL.applicationSupportDirectory.appending(path: "Audio2TXT/Models-v1", directoryHint: .isDirectory)
 
     var hasRecognition: Bool { Self.recognition.allSatisfy { present($0) } }
+    // Публикуем только уже проверенный комплект GigaAM одним переименованием.
+    // Временный каталог и копирование находятся за пределами главного потока.
+    // Повторный запуск не копирует сотни мегабайт и не требует сети.
+    func shareRecognition(with channel: DictationChannel) throws {
+        let files = FileManager.default
+        let destination = channel.weights
+        guard !files.fileExists(atPath: destination.path), hasRecognition else { return }
+        var temporary = destination.deletingLastPathComponent().appending(path: UUID().uuidString)
+        try files.createDirectory(at: temporary, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: temporary) }
+        var flags = URLResourceValues()
+        flags.isExcludedFromBackup = true
+        try temporary.setResourceValues(flags)
+        for weight in Self.recognition {
+            try files.copyItem(at: location(weight), to: temporary.appending(path: weight.file))
+        }
+        try files.moveItem(at: temporary, to: destination)
+    }
+
     var hasSpeakers: Bool { Self.diarization.allSatisfy { present($0) } && present(Self.separator) }
 
     func asset(_ path: String) -> URL? {

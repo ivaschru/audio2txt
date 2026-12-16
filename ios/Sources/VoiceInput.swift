@@ -2,6 +2,7 @@ import Audio2TXTInference
 import AVFoundation
 import Foundation
 import Observation
+import UIKit
 
 /// The audio tap runs outside the main actor. Only an explicit Start creates
 /// a buffer. In standby even the converter is absent, so earlier speech cannot
@@ -84,6 +85,7 @@ final class VoiceInput {
     private(set) var keyboard = false
     private(set) var phase: DictationChannel.Phase = .ready
     private(set) var until = Date()
+    @ObservationIgnored private var background: UIBackgroundTaskIdentifier = .invalid
     @ObservationIgnored private var engine: AVAudioEngine?
     @ObservationIgnored private var buffer = PhraseBuffer()
     @ObservationIgnored private var channel: DictationChannel?
@@ -115,6 +117,7 @@ final class VoiceInput {
                                   options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothHFP])
             try audio.setActive(true)
             let device = AVAudioEngine()
+            engine = device
             let input = device.inputNode
             let format = input.outputFormat(forBus: 0)
             guard format.sampleRate > 0, format.channelCount > 0 else {
@@ -123,12 +126,11 @@ final class VoiceInput {
             let sink = PhraseBuffer()
             buffer = sink
             input.installTap(onBus: 0, bufferSize: 1024, format: format) { data, _ in sink.append(data) }
-            engine = device
             try device.start()
             active = true
             decoder = PhraseDecoder()
             if keyboard {
-                try idle()
+                try prepareReturn()
                 timer = Task { [weak self] in
                     while !Task.isCancelled {
                         self?.poll()
@@ -151,13 +153,13 @@ final class VoiceInput {
         try channel?.publish(state)
     }
 
-    private func idle() throws {
+    private func prepareReturn() throws {
         work?.cancel()
         work = nil
         _ = try? buffer.finish()
         channel?.discardReply()
         state.phrase = nil
-        until = Date().addingTimeInterval(10 * 60)
+        until = Date().addingTimeInterval(15)
         try update(.ready)
     }
 
@@ -170,21 +172,22 @@ final class VoiceInput {
 
     /// iOS can terminate a keyboard without calling viewWillDisappear.
     /// Its heartbeat bounds the microphone capture in that case. A separate
-    /// session timeout stops the input device after ten minutes of inactivity.
+    /// short grace period covers the swipe back from the containing app.
+    /// No session remains armed after completion, cancellation or loss of focus.
     private func poll() {
         guard let channel, active else { return }
         do {
-            guard engine?.isRunning == true else { stop(); return }
+            if (phase == .ready || phase == .listening), engine?.isRunning != true { stop(); return }
             if phase == .ready, until <= Date() { stop(); return }
             if let command = channel.command, state.accepts(command) {
                 switch command.action {
                 case .record: if phase == .ready { try listen(command.phrase) }
                 case .finish: if phase == .listening { finish() }
-                case .cancel: try idle()
+                case .cancel: stop(); return
                 case .close: stop(); return
                 }
             } else if state.phrase != nil {
-                try idle()
+                stop(); return
             }
             if active, Date().timeIntervalSince(state.updated) >= 1 { try update(phase) }
         } catch { fail(error) }
@@ -194,7 +197,15 @@ final class VoiceInput {
         guard phase == .listening, let library, let id = state.phrase, let decoder else { return }
         do {
             let pcm = try buffer.finish()
-            if !keyboard { releaseMicrophone() }
+            // Finish the single local job under iOS background execution
+            // time. Keeping an audio input open to run inference would
+            // leave the mic indicator on and compete with screen recording.
+            if keyboard {
+                background = UIApplication.shared.beginBackgroundTask(withName: "Audio2TXT phrase") { [weak self] in
+                    Task { @MainActor in self?.stop() }
+                }
+            }
+            releaseMicrophone()
             try update(.decoding)
             let dictionary = library.dictionary.value
             work = Task { [weak self] in
@@ -207,7 +218,7 @@ final class VoiceInput {
                     // polling ticks. Only the requesting field can collect.
                     do {
                         guard let cmd = channel.command, cmd.action == .finish, self.state.accepts(cmd) else {
-                            try self.idle()
+                            self.stop()
                             return
                         }
                         let message: String
@@ -250,6 +261,10 @@ final class VoiceInput {
         work = nil
         releaseMicrophone()
         _ = try? buffer.finish()
+        if background != .invalid {
+            UIApplication.shared.endBackgroundTask(background)
+            background = .invalid
+        }
         channel?.reset()
         channel = nil
         decoder = nil
@@ -260,6 +275,55 @@ final class VoiceInput {
 }
 
 #if DEBUG && targetEnvironment(simulator)
+import WebKit
+
+/// Drive the actual bundled panel, local origin, audio decoder, worker and
+/// hotwords with a synthetic WAV. No permission is requested by this test.
+@MainActor
+private final class PanelSmoke: NSObject, WKScriptMessageHandlerWithReply {
+    var loaded = false
+    var answer: String?
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
+                               replyHandler: @escaping (Any?, String?) -> Void) {
+        let body = message.body as? [String: String]
+        if body?["type"] == "ready" { loaded = true }
+        else { answer = body?["type"] == "result" ? body?["text"] : "Ошибка панели " + (body?["text"] ?? "") }
+        replyHandler(nil, nil)
+    }
+
+    func run(_ files: DictationChannel, wav: URL) async throws {
+        let server = try files.makeServer(app: Bundle.main.bundleURL)
+        defer { server.stop() }
+        let url = try await server.start()
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.preferences.inactiveSchedulingPolicy = .none
+        config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "phrase")
+        let view = WKWebView(frame: .init(x: 0, y: 0, width: 300, height: 50), configuration: config)
+        defer { view.stopLoading() }
+        view.load(URLRequest(url: url))
+        for _ in 0..<150 where !loaded { try await Task.sleep(for: .milliseconds(100)) }
+        guard loaded else { throw AppError.message("Панель не открылась") }
+        let bytes = try Data(contentsOf: wav).base64EncodedString()
+        for hints in ["проверка", ""] {
+            answer = nil
+            _ = try await view.callAsyncJavaScript("""
+                reset();
+                const job = current = {};
+                prepare(job, hints);
+                window.stage = "init";
+                worker.addEventListener("message", event => { window.stage = event.data.label || event.data.type; });
+                await decode(job, new Blob([Uint8Array.from(atob(wav), c => c.charCodeAt(0))], {type:"audio/wav"}));
+                """, arguments: ["wav": bytes, "hints": hints], in: nil, contentWorld: .page)
+            for _ in 0..<600 where answer == nil { try await Task.sleep(for: .milliseconds(100)) }
+            guard answer?.lowercased().contains("проверка") == true else {
+                let stage = try await view.evaluateJavaScript("window.stage") as? String
+                throw AppError.message("GigaAM в панели " + hints + " – " + (answer ?? stage ?? "нет ответа"))
+            }
+        }
+    }
+}
+
 extension VoiceInput {
     /// Exercise the real PCM converter and decoder with a synthetic voice.
     /// No microphone permission, user recordings or cloud access are needed.
@@ -272,6 +336,12 @@ extension VoiceInput {
         defer { voice.stop(); files.reset() }
         do {
             let before = library.items.map(\.id)
+            try files.requestStart()
+            precondition(!files.takeStart(now: Date().addingTimeInterval(16)))
+            try files.requestStart()
+            precondition(files.takeStart() && !files.takeStart())
+            try ModelStore().shareRecognition(with: files)
+            try await PanelSmoke().run(files, wav: directory.appending(path: "voice-test.wav"))
             let sample = try AVAudioFile(forReading: directory.appending(path: "voice-test.wav"))
             let pcm = AVAudioPCMBuffer(pcmFormat: sample.processingFormat,
                                        frameCapacity: AVAudioFrameCount(sample.length))!
@@ -297,7 +367,7 @@ extension VoiceInput {
             voice.channel = files
             voice.active = true
             voice.keyboard = true
-            try voice.idle()
+            try voice.prepareReturn()
             let session = voice.state.session
             let id = UUID()
             let request = DictationChannel.Command(session: session, phrase: id, action: .record)
@@ -316,13 +386,18 @@ extension VoiceInput {
             let result = files.take(session: session, phrase: id)
             precondition(result?.lowercased().contains("проверка") == true)
             precondition(files.take(session: session, phrase: id) == nil)
-            try voice.idle()
+            try files.send(.init(session: session, phrase: id, action: .cancel))
+            voice.poll()
+            precondition(!voice.active && files.state == nil)
             precondition(!voice.state.accepts(.init(session: session, phrase: id, action: .finish)))
+            try FileManager.default.createDirectory(at: files.folder, withIntermediateDirectories: true)
+            voice.channel = files
+            voice.active = true
             voice.state.phrase = UUID()
             try voice.update(.listening)
             try buffer.begin(pcm.format)
             buffer.append(pcm)
-            try voice.idle()
+            voice.stop()
             let cancelled = try buffer.finish()
             precondition(cancelled.isEmpty && voice.phase == .ready)
             voice.stop()

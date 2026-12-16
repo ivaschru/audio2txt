@@ -890,6 +890,11 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
     func refreshModels() {
         modelsReady = models.hasRecognition
         speakerModelReady = models.hasSpeakers
+        if modelsReady, let channel = DictationChannel.shared {
+            // Failed sharing still leaves native dictation usable. The panel
+            // offers that route if the shared model is not available.
+            Task.detached(priority: .utility) { [models] in try? models.shareRecognition(with: channel) }
+        }
     }
 
     func cancelModelDownload() {

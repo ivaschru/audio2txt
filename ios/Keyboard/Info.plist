@@ -9,6 +9,7 @@
     <key>CFBundlePackageType</key><string>XPC!</string>
     <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
     <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
+    <key>NSMicrophoneUsageDescription</key><string>Микрофон нужен для диктовки в выбранное поле. Audio2TXT распознаёт фразу на iPhone.</string>
     <key>NSExtension</key><dict>
         <key>NSExtensionPointIdentifier</key><string>com.apple.keyboard-service</string>
         <key>NSExtensionPrincipalClass</key><string>$(PRODUCT_MODULE_NAME).KeyboardController</string>

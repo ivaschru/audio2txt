@@ -32,7 +32,7 @@ final class LocalEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
         }
         await cleanUp?.value
         try Task.checkCancellation()
-        let server = try EngineLocalServer(resources: resources, models: models, audio: file)
+        let server = try EngineLocalServer(resources: resources, audio: file) { models.asset($0) }
         defer { server.stop() }
         let page = try await server.start()
         let engine = LocalEngine(speakers: speakers, dictation: dictation, progress: progress)

@@ -32,6 +32,11 @@ struct Audio2TXTApp: App {
                 .onOpenURL { url in
                     Task {
                         if url.isFileURL { await library.importAudio(url) }
+                        else if url.scheme == Bundle.main.bundleIdentifier, url.host == "dictate" {
+                            if DictationChannel.shared?.takeStart() == true {
+                                await library.startVoiceInput(keyboard: true)
+                            }
+                        }
                         else if url.scheme == "ru.audio2txt.ios", url.host == "recording",
                                 let id = UUID(uuidString: url.lastPathComponent) { recordingLink = id }
                         else if url.scheme == "ru.audio2txt.ios" { await library.handleCallback(url) }
@@ -242,8 +247,8 @@ struct Home: View {
                                     .font(.headline).frame(maxWidth: .infinity, minHeight: 40)
                             }.buttonStyle(.bordered)
                             Divider()
-                            Text("Вернитесь сюда и включите диктовку. В другом приложении удерживайте 🌐 и выберите \(name). Нажмите «Диктовать», скажите фразу и нажмите «Вставить текст».")
-                            Text("Микрофон остаётся включённым до 10 минут после последней фразы. В паузах звук отбрасывается. Распознавание идёт на iPhone без сохранения в записях.")
+                            Text("В другом приложении удерживайте 🌐 и выберите \(name). Нажмите «Диктовать», скажите фразу и нажмите «Вставить текст».")
+                            Text("Если iOS не даёт панели доступ к микрофону, запустите здесь одну фразу и вернитесь к полю ввода. GigaAM работает на iPhone. В записях фраза не сохраняется.")
                                 .foregroundStyle(.secondary)
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -253,7 +258,7 @@ struct Home: View {
                             Task { await library.startVoiceInput(keyboard: true) }
                         } else { settings = true }
                     } label: {
-                        Text(library.modelsReady ? "Включить диктовку" : "Открыть настройки моделей")
+                        Text(library.modelsReady ? "Продиктовать через приложение" : "Открыть настройки моделей")
                             .font(.headline).frame(maxWidth: .infinity, minHeight: 44)
                     }.buttonStyle(.borderedProminent).tint(Color(uiColor: Palette.action)).foregroundStyle(.white)
                 }.padding(22)
@@ -321,6 +326,9 @@ struct Home: View {
             await library.openShareInbox()
             await launchLocalSmokeIfRequested()
         }
+        .onChange(of: library.dictionary.value, initial: true) { _, value in
+            try? DictationChannel.shared?.share(value)
+        }
         .onChange(of: phase, initial: true) { _, value in
             #if DEBUG && targetEnvironment(simulator)
             if StorePreview.scene != nil { return }
@@ -331,6 +339,13 @@ struct Home: View {
             library.setForeground(value == .active)
             if value == .active {
                 library.maintenance(retentionDays: retentionDays)
+                // When the extension cannot open a URL, the user can
+                // switch manually. The same one-shot request covers both.
+                if DictationChannel.shared?.takeStart() == true {
+                    keyboardSetup = false
+                    path = []
+                    Task { await library.startVoiceInput(keyboard: true) }
+                }
                 Task { await library.openShareInbox() }
             }
         }
@@ -415,7 +430,7 @@ struct Home: View {
                         Image(systemName: voice.keyboard ? "keyboard" : "mic.fill").foregroundStyle(Palette.recording)
                         switch voice.phase {
                         case .ready:
-                            Text("Диктовка включена")
+                            Text("Вернитесь к клавиатуре")
                             Spacer()
                             Text(timerInterval: Date()...max(Date(), voice.until), countsDown: true)
                                 .monospacedDigit().frame(width: 65)
@@ -426,7 +441,7 @@ struct Home: View {
                         }
                     }.font(.headline)
                     if voice.keyboard && voice.phase == .ready {
-                        Text("Перейдите в другое приложение и выберите Audio2TXT, удерживая 🌐.")
+                        Text("Смахните вправо по нижнему краю экрана. Дождитесь надписи «Говорите…» в панели Audio2TXT.")
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
                     HStack {

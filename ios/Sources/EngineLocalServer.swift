@@ -10,12 +10,17 @@ final class EngineLocalServer: @unchecked Sendable {
     private var connections: [ObjectIdentifier: NWConnection] = [:]
     private let token = UUID().uuidString
     private let resources: URL
-    private let models: ModelStore
-    private let audio: URL
+    private let asset: @Sendable (String) -> URL?
+    private let audio: URL?
+    private let panel: URL?
 
-    init(resources: URL, models: ModelStore, audio: URL) throws {
+    // Панель использует тот же локальный сервер и подписанный движок.
+    // Она получает только четыре файла GigaAM, без доступа к записям.
+    init(resources: URL, audio: URL? = nil, panel: URL? = nil,
+         asset: @escaping @Sendable (String) -> URL?) throws {
         self.resources = resources
-        self.models = models
+        self.asset = asset
+        self.panel = panel
         self.audio = audio
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
@@ -31,7 +36,7 @@ final class EngineLocalServer: @unchecked Sendable {
                     self.listener.stateUpdateHandler = nil
                     if let port = self.listener.port {
                         ready.resume(returning: URL(string: "http://127.0.0.1:\(port.rawValue)/\(self.token)/")!)
-                    } else { ready.resume(throwing: AppError.message("Не удалось запустить локальный движок.")) }
+                    } else { ready.resume(throwing: URLError(.cannotConnectToHost)) }
                 case .failed(let error):
                     self.listener.stateUpdateHandler = nil
                     ready.resume(throwing: error)
@@ -105,8 +110,8 @@ final class EngineLocalServer: @unchecked Sendable {
         let file: URL
         var compressedModule = false
         if privatePage {
-            file = resources.appending(path: "index.html")
-        } else if path == origin + "recording" {
+            file = (panel ?? resources).appending(path: "index.html")
+        } else if let audio, path == origin + "recording" {
             file = audio
         } else if path.hasPrefix(assetPrefix) {
             let relative = String(path.dropFirst(assetPrefix.count))
@@ -118,13 +123,14 @@ final class EngineLocalServer: @unchecked Sendable {
             // В компактной сборке WebKit запрашивает тот же URL. Отдаём
             // подписанный gzip из пакета напрямую. Записи и загруженные
             // модели по-прежнему читаются без изменения их байтов.
-            let resource = resources.appending(path: relative)
+            let directory = (relative == "panel.js" || relative == "phrase.js") ? (panel ?? resources) : resources
+            let resource = directory.appending(path: relative)
             if relative.hasSuffix(".wasm"),
                FileManager.default.fileExists(atPath: resource.appendingPathExtension("gz").path) {
                 file = resource.appendingPathExtension("gz")
                 compressedModule = true
             } else {
-                file = models.asset(relative) ?? resource
+                file = asset(relative) ?? resource
             }
         } else {
             sendStatus(connection, "404 Not Found"); return
