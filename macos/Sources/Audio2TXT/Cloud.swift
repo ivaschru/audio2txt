@@ -24,11 +24,14 @@ struct CloudJob: Decodable {
     let queuePosition: Int?
     let finishSeconds: Double?
     let durationMs: Int?
+    let progressPercent: Int?
 
-    // Сервер оценивает время по скорости предыдущих заданий. До определения
-    // длительности это срок проверки файла. Когда оценка устарела, API
-    // возвращает null. Из этих данных нельзя вычислить процент готового текста.
     var progressMessage: String {
+        // При наличии процента сервер уже собрал строку с этапом и доступной
+        // оценкой для всех клиентов. Не повторяем время и не вычисляем долю
+        // по таймеру. В очереди и при ответе старого сервера остаётся
+        // отдельная оценка по finish_seconds.
+        if state == "running", progressPercent != nil, !message.isEmpty { return message }
         var parts = [message.isEmpty ? "Расшифровываем в облаке…" : message]
         if state == "queued", let queuePosition { parts.append("место \(queuePosition)") }
         if let finishSeconds {

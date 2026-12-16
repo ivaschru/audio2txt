@@ -155,6 +155,8 @@ final class CloudUploadTests: XCTestCase {
     func testJobShowsOnlyAvailableEstimate() async throws {
         let replies = [
             #"{"job_id":"one","state":"queued","message":"Файл в очереди","queue_position":2,"finish_seconds":15}"#,
+            #"{"job_id":"one","state":"running","message":"47% · Распознаём речь · осталось около 12 мин","progress_percent":47,"stage_progress_percent":94,"duration_ms":5400000,"finish_seconds":700}"#,
+            #"{"job_id":"one","state":"running","message":"62% · Размечаем говорящих","progress_percent":62,"finish_seconds":null}"#,
             #"{"job_id":"one","state":"running","duration_ms":600000,"message":"Распознаём речь","finish_seconds":65.2}"#,
             #"{"job_id":"one","state":"running","duration_ms":8100000,"message":"Распознаём речь","finish_seconds":3650}"#,
             #"{"job_id":"one","state":"running","message":"Распознаём речь"}"#
@@ -165,6 +167,8 @@ final class CloudUploadTests: XCTestCase {
             return .http(200, replies[index])
         }
         for expected in ["Файл в очереди · место 2 · до проверки файла около 15 с",
+                         "47% · Распознаём речь · осталось около 12 мин",
+                         "62% · Размечаем говорящих",
                          "Распознаём речь · до готовности около 2 мин",
                          "Распознаём речь · до готовности около 1 ч 1 мин",
                          "Распознаём речь · уточняем время обработки"] {
