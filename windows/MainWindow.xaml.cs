@@ -572,7 +572,6 @@ public partial class MainWindow : Window
     {
         if (account is not { } current) { _ = SignIn(); return; }
         Menu(AccountButton, ("Перейти в кабинет", () => Cloud.Open(cloud.Cabinet)),
-            ("Сменить аккаунт", () => _ = SignIn()),
             ("Выйти", () => _ = SignOut(current)));
     }
 

@@ -204,8 +204,10 @@ async function main() {
         await button("Настройки").click();
         assert(await page.getByText("Потяните список записей вниз, чтобы синхронизировать данные с личным кабинетом.").isVisible());
         await drain();
-        await button("Сменить аккаунт").click();
-        assert.deepEqual(await drain(),[{action:"login"}]);
+        // Адрес выбирают на общей странице подключения. В настройках
+        // клиента остаётся обычный выход, без второго способа входа.
+        assert.equal(await button("Сменить аккаунт").count(),0);
+        assert(await button("Выйти").isVisible());
         await button("Синхронизировать").click();
         assert.deepEqual(await drain(),[{action:"sync"}]);
         await button("Готово").click();
