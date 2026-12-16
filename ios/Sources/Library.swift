@@ -175,7 +175,14 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
     private(set) var playing: UUID?
     private(set) var playbackClock = 0.0
     private(set) var running: [UUID: String] = [:]
-    private(set) var account: CloudAccount?
+    private(set) var account: CloudAccount? {
+        didSet {
+            if oldValue?.accountId != account?.accountId {
+                voice.stop()
+                dictation = nil
+            }
+        }
+    }
     private(set) var syncState: String?
     private var textSync: TextSyncPreferences?
     private(set) var modelActivity: ModelActivity?
@@ -187,6 +194,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
     private(set) var cloudStatus: [UUID: CloudStatus] = [:]
     var error: String?
     var notice: String?
+    let voice = VoiceInput()
     var dictation: String?
 
     private let root: URL
@@ -212,7 +220,6 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
     struct Capture {
         let id: UUID
         let date: Date
-        let editingText: Bool
         var elapsed = 0.0
         var level = 0.0
         var paused = false
@@ -280,7 +287,13 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
             let type = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
             guard type == AVAudioSession.InterruptionType.began.rawValue else { return }
             Task { @MainActor in
-                guard let self, self.capture != nil else { return }
+                guard let self else { return }
+                if self.voice.active {
+                    self.voice.stop()
+                    self.notice = "Диктовка прервана. Включите её заново."
+                    return
+                }
+                guard self.capture != nil else { return }
                 self.stopCapture()
                 self.notice = "Запись сохранена после прерывания."
             }
@@ -565,8 +578,28 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         }
     }
 
-    func startCapture(dictation: Bool = false) async {
-        guard capture == nil, !captureStarting else { return }
+    // Диктовка никогда не создаёт Recording, каталог, запись в очереди
+    // синхронизации или capture.json, который восстановился бы при запуске.
+    // Только обычная запись ниже использует механизм восстановления.
+    func startVoiceInput(keyboard: Bool) async {
+        guard capture == nil, !captureStarting, !voice.active else { return }
+        guard models.hasRecognition else {
+            error = "Скачайте модели в настройках Audio2TXT."
+            return
+        }
+        captureStarting = true
+        defer { captureStarting = false }
+        guard await AVAudioApplication.requestRecordPermission() else {
+            error = "Разрешите микрофон для Audio2TXT в настройках iPhone."
+            return
+        }
+        closePlayer()
+        do { try voice.start(in: self, keyboard: keyboard) }
+        catch { self.error = error.localizedDescription }
+    }
+
+    func startCapture() async {
+        guard capture == nil, !captureStarting, !voice.active else { return }
         captureStarting = true
         defer { captureStarting = false }
         let sourceAccountID = account?.accountId
@@ -581,7 +614,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         let folder = audioFolder(id)
         do {
             try manager.createDirectory(at: folder, withIntermediateDirectories: true)
-            let entry = Recording(id: id, title: dictation ? "Диктовка" : "Запись на iPhone · \(now.formatted(date: .abbreviated, time: .shortened))",
+            let entry = Recording(id: id, title: "Запись на iPhone · \(now.formatted(date: .abbreviated, time: .shortened))",
                                   created: now, originalDateKnown: true, duration: 0, audioFile: "voice.m4a", automaticSyncAccountID: sourceAccountID)
             // A sidecar survives if iOS kills the process after the file opens
             // and before the library index can be updated.
@@ -597,7 +630,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
             recorder.isMeteringEnabled = true
             guard recorder.record() else { throw AppError.message("Не удалось начать запись.") }
             self.recorder = recorder
-            capture = Capture(id: id, date: now, editingText: dictation)
+            capture = Capture(id: id, date: now)
             if ActivityAuthorizationInfo().areActivitiesEnabled {
                 recordingActivity = try? Activity.request(
                     attributes: RecordingActivity(recordingID: id),
@@ -677,7 +710,6 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
             guard entry.duration > 0 else { throw AppError.message("Запись не содержит звука.") }
             try save { $0.append(entry) }
             try? manager.removeItem(at: pendingURL)
-            if capture.editingText { Task { await transcribe(entry, speakers: false, isDictation: true) } }
         } catch { self.error = error.localizedDescription }
     }
 
@@ -752,6 +784,10 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
     // не должен запускать звук. Во время записи сохраняем приоритет микрофона.
     private func preparePlayer(_ item: Recording) -> AVAudioPlayer? {
         guard capture == nil else { return nil }
+        if voice.active {
+            notice = "Для прослушивания сначала выключите диктовку."
+            return nil
+        }
         if playbackID == item.id { return player }
         closePlayer()
         guard let url = audioURL(item) else { return nil }
@@ -903,7 +939,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         return true
     }
 
-    func transcribe(_ item: Recording, speakers: Bool, isDictation: Bool = false) async {
+    func transcribe(_ item: Recording, speakers: Bool) async {
         guard running[item.id] == nil, let file = audioURL(item) else { return }
         guard models.hasRecognition, !speakers || models.hasSpeakers else {
             error = "Сначала скачайте локальные модели в настройках Audio2TXT."
@@ -911,26 +947,26 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         }
         running[item.id] = "Подготовка аудио"
         defer { running[item.id] = nil }
-        if #available(iOS 26, *), !isDictation {
+        if #available(iOS 26, *) {
             await BackgroundTranscription.shared.run { task in
-                await self.saveLocalTranscript(item, file: file, speakers: speakers, isDictation: false) { status, percent in
+                await self.saveLocalTranscript(item, file: file, speakers: speakers) { status, percent in
                     task?.updateTitle("Расшифровка Audio2TXT", subtitle: status)
                     task?.progress.completedUnitCount = Int64(percent)
                 }
             }
         } else {
-            _ = await saveLocalTranscript(item, file: file, speakers: speakers, isDictation: isDictation) { _, _ in }
+            _ = await saveLocalTranscript(item, file: file, speakers: speakers) { _, _ in }
         }
     }
 
-    private func saveLocalTranscript(_ item: Recording, file: URL, speakers: Bool, isDictation: Bool,
+    private func saveLocalTranscript(_ item: Recording, file: URL, speakers: Bool,
                                      report: @escaping @MainActor (String, Int) -> Void) async -> Bool {
         do {
             var displayedPercent = 0
             var displayedStatus = ""
             let owner = account?.accountId
             let document = try await LocalEngine.transcribe(file, models: models, speakers: speakers,
-                                                          dictation: isDictation, dictionary: dictionary.value) { status, percent in
+                                                          dictionary: dictionary.value) { status, percent in
                 // A worker can emit a final model-loading event without a
                 // fraction. Never move a job or the system indicator backwards.
                 let percent = max(percent, displayedPercent)
@@ -941,13 +977,6 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
                 report(status, percent)
             }
             try Task.checkCancellation()
-            // Без речи оставляем исходное аудио в библиотеке. Пустой текст
-            // не должен открывать лист копирования или запускать отсчёт
-            // срока хранения аудио после успешной расшифровки.
-            if isDictation && document.cues.isEmpty {
-                notice = "Речь не распознана. Попробуйте продиктовать ещё раз."
-                return false
-            }
             try change(item.id) {
                 $0.localText = document
                 if let owner, let link = $0.cabinet[owner], !$0.suppressedCabinet.contains(owner) {
@@ -958,7 +987,6 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
                 }
                 $0.textSavedAt = .now
             }
-            if isDictation { dictation = document.cues.map(\.text).joined(separator: " ") }
             return true
         } catch is CancellationError {
             return false

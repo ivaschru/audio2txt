@@ -16,3 +16,9 @@ void Audio2TXTInstallInferenceForJob(WKUserContentController * _Nonnull controll
 #ifdef __cplusplus
 }
 #endif
+
+// Feed mono Float32 at 16 kHz on one serial executor per session.
+@interface A2PhraseRecognizer : NSObject
+- (NSString * _Nullable)recognize:(NSData * _Nonnull)pcm models:(NSURL * _Nonnull)models
+                             hints:(NSString * _Nonnull)hints error:(NSError * _Nullable * _Nullable)error;
+@end
