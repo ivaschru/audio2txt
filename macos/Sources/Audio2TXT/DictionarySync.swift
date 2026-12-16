@@ -74,7 +74,7 @@ final class DictionarySync {
 
     private let defaults: UserDefaults
     private var owner: String?
-    // On Mac the starter line belongs to the common base, so an untouched
+    // The starter line belongs to the common base, so an untouched
     // guest or new device cannot add it back to a customized account.
     private static let initial = TranscriptionDictionary.empty.forEditing
     private var snapshot = Snapshot(local: initial)
@@ -95,12 +95,6 @@ final class DictionarySync {
         get { value.spelling }
         set { edit(.init(hints: value.hints, spelling: newValue, builtinsEnabled: value.builtinsEnabled)) }
     }
-    #if os(iOS)
-    var builtinsEnabled: Bool {
-        get { value.builtinsEnabled }
-        set { edit(.init(hints: value.hints, spelling: value.spelling, builtinsEnabled: newValue)) }
-    }
-    #endif
 
     private func key(_ id: String?) -> String {
         "transcriptionDictionary." + (id.map { "account." + $0 } ?? "guest")

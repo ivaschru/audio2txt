@@ -1170,8 +1170,6 @@ struct SettingsView: View {
             dictionaryEditor("Точное написание",
                              "По одной замене на строку. Например, пул реквест = pull request.",
                              value: $dictionary.spelling)
-            Text("Словарь работает при диктовке и расшифровке записей. При синхронизации и запуске облачной расшифровки отправим его на audio2txt.ru.")
-                .audioFont(.caption).foregroundStyle(secondary)
         }
         .padding(22)
         .frame(maxWidth: .infinity, alignment: .leading)

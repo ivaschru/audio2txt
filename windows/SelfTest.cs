@@ -137,11 +137,11 @@ internal static class SelfTest
         var body = payload.GetProperty("dictionary");
         if (body.GetProperty("hints").GetString() != "  ПУЛ:  реквест\nпул реквест\nФиппо\0 " ||
             body.GetProperty("spelling").GetString() != settings.DictationSpelling.ReplaceLineEndings("\n") ||
-            !body.GetProperty("builtinsEnabled").GetBoolean())
+            body.GetProperty("builtinsEnabled").GetBoolean())
             throw new InvalidDataException("Проверьте словарь в запросе на запуск облачной расшифровки.");
 
         // Профиль и база из предыдущей версии не содержат переключателя.
-        // Встроенную замену включаем, не добавляя её в пользовательские строки.
+        // Начальную замену переносим в редактируемые строки ровно один раз.
         var old = JsonSerializer.Deserialize<Settings>("""
             {"dictionaries":{"account":{"baseline":{"revision":1,"hints":"","spelling":""}}}}
             """, Library.Json)!;
@@ -151,23 +151,23 @@ internal static class SelfTest
         var sample = new Transcript(new(), [new(0, 100, null, "ФИПО, фипо! фипос подфипо фипо_1")]);
         string Render(TranscriptionDictionary rules) => rules.Apply(sample, speakers: false).Cues.Single().Text;
         var empty = JsonSerializer.SerializeToElement(defaults.StartPayload(), Library.Json).GetProperty("dictionary");
-        if (profile.Baseline is not { BuiltinsEnabled: true } || !empty.GetProperty("builtinsEnabled").GetBoolean() ||
-            empty.GetProperty("spelling").GetString() != "" || defaults.EffectiveSpelling != "фипо = Fippo" ||
+        if (profile.Baseline is not { BuiltinsEnabled: true } || empty.GetProperty("builtinsEnabled").GetBoolean() ||
+            empty.GetProperty("spelling").GetString() != "фипо = Fippo" || defaults.EffectiveSpelling != "фипо = Fippo" ||
             Render(defaults) != "Fippo, Fippo! фипос подфипо фипо_1")
             throw new InvalidDataException("Проверьте встроенный словарь и загрузку старых настроек.");
 
-        profile.BuiltinsEnabled = false;
+        profile.Spelling = "";
         var disabled = new TranscriptionDictionary(old);
         var sent = JsonSerializer.SerializeToElement(disabled.StartPayload(), Library.Json).GetProperty("dictionary");
         if (sent.GetProperty("builtinsEnabled").GetBoolean() || sent.GetProperty("spelling").GetString() != "" ||
             sent.GetProperty("hints").GetString() != "" || disabled.EffectiveSpelling != "" ||
             Render(disabled) != sample.Cues[0].Text || !Render(defaults).StartsWith("Fippo,"))
-            throw new InvalidDataException("Проверьте отключение встроенного словаря и снимок для облака.");
+            throw new InvalidDataException("Проверьте удаление начальной строки и снимок для облака.");
 
         profile.BuiltinsEnabled = true;
         profile.Spelling = "Фипо = Своё\nСвоё = каскад";
         var custom = new TranscriptionDictionary(old);
-        if (custom.EffectiveSpelling != profile.Spelling + "\nфипо = Fippo" ||
+        if (custom.EffectiveSpelling != profile.Spelling ||
             Render(custom) != "Своё, Своё! фипос подфипо фипо_1")
             throw new InvalidDataException("Личное написание должно применяться первым и только один раз.");
 

@@ -16,7 +16,7 @@ enum AppError: LocalizedError {
 enum AudioRetention {
     // Use this fallback only for fresh installs and users who have yet to
     // pick a duration. The same preference key preserves explicit choices.
-    static let defaultDays = 7
+    static let defaultDays = 365
 }
 
 /// The legacy preference had no account identifier. Carry it forward once

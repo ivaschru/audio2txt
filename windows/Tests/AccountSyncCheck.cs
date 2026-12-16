@@ -103,14 +103,17 @@ internal sealed class AccountSyncCheck : IRecordCloud, IPreferenceCloud, IDictio
         Check(restarted.Preferences.ActiveDictionary is { BuiltinsEnabled: false, Baseline.BuiltinsEnabled: false },
             "dictionary switch and baseline after restart");
 
-        // На втором ПК включили встроенный словарь, на первом независимо
-        // изменили личное написание. Обе правки должны пережить обмен.
-        b.Preferences.ActiveDictionary.BuiltinsEnabled = true;
-        a.Preferences.ActiveDictionary.Spelling = "фипо = Свой вариант";
+        // Удаление последнего правила на одном ПК должно дойти до другого,
+        // в том числе если тот ещё хранит старую общую ревизию.
+        b.Preferences.ActiveDictionary.Spelling = "";
         await b.SyncDictionaryAsync(remote, user, () => true);
         await a.SyncDictionaryAsync(remote, user, () => true);
-        Check(a.Preferences.ActiveDictionary.BuiltinsEnabled &&
-            remote.dictionary is { BuiltinsEnabled: true, Spelling: "фипо = Свой вариант" }, "dictionary re-enable");
+        Check(a.Preferences.ActiveDictionary is { BuiltinsEnabled: false, Spelling: "" }, "remove starter");
+        a.Preferences.ActiveDictionary.Spelling = "фипо = Свой вариант";
+        await a.SyncDictionaryAsync(remote, user, () => true);
+        await b.SyncDictionaryAsync(remote, user, () => true);
+        Check(b.Preferences.ActiveDictionary is { BuiltinsEnabled: false, Spelling: "фипо = Свой вариант" },
+            "editable spelling");
         await a.SyncPreferencesAsync(remote, user, () => true);
         Check(a.Preferences is { Theme: "Тёмная", TextSize: 18, Speakers: false, ExportNames: false }, "preferences pull");
         a.Preferences.ExportTimes = true;

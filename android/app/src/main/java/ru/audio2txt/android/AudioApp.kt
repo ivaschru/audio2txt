@@ -116,7 +116,7 @@ class AudioApp : Application() {
         } finally { attaching = false; update() }
     }
 
-    private val retention get() = prefs.getInt("retention",7)
+    private val retention get() = prefs.getInt("retention",365)
     private fun autoKey() = account?.let { "auto."+it.id }
     private fun autoEnabled() = autoKey()?.let { prefs.getBoolean(it,false) } == true
     val isDark get() = when (profile().theme) {
@@ -128,7 +128,6 @@ class AudioApp : Application() {
 
     fun setting(name: String, data: JSONObject) {
         when (name) {
-            "builtinsEnabled" -> dictionaries.edit(account?.id,name,data.getBoolean("value").toString())
             "dictationHints","dictationSpelling" -> dictionaries.edit(account?.id,name,data.getString("value"))
             "theme","textSize","diarize","speakerExport","timeExport" -> {
                 val key = when (name) {
@@ -626,7 +625,6 @@ class AudioApp : Application() {
             "cloudJobs" to JSONObject(cloudJobs),
             "player" to metrics.opt("player"),
             "alert" to alert, "dictation" to dictation,
-            "builtinsEnabled" to dictionary.builtinsEnabled,
             "dictationHints" to dictionary.hints, "dictationSpelling" to dictionary.spelling,
             "account" to me?.email,"auto" to autoEnabled(),"retention" to retention,
             "giga" to models.ready(false),"models" to models.ready(true),

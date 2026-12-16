@@ -29,11 +29,28 @@ internal sealed class TranscriptionDictionary
 
     private const string BuiltinSpelling = "фипо = Fippo";
 
-    // Личные правила идут первыми. При совпадении источника и диктовка,
-    // и локальная расшифровка применяют первое правило за один проход.
-    // Заводские строки никогда не попадают в личный редактор и синхронизацию.
-    internal string EffectiveSpelling => !BuiltinsEnabled ? Spelling :
-        Spelling.Length == 0 ? BuiltinSpelling : Spelling + "\n" + BuiltinSpelling;
+    // Одни и те же разделители и границы действуют при обновлении
+    // профиля и при распознавании. Пустая правая часть не задаёт замену.
+    private static IEnumerable<(string Source, string Target)> Rules(string spelling)
+    {
+        foreach (var line in spelling.Split('\n'))
+        {
+            var separator = line.IndexOfAny(['=', '→']);
+            if (separator < 0) continue;
+            var source = Words(line[..separator]);
+            var target = line[(separator + 1)..].Trim();
+            if (source.Length > 0 && target.Length > 0) yield return (source, target);
+        }
+    }
+
+    internal static string EditableSpelling(string spelling, bool enabled)
+    {
+        if (!enabled || Rules(spelling).Any(p => p.Source.Equals("фипо", StringComparison.OrdinalIgnoreCase)))
+            return spelling;
+        return spelling.Length == 0 ? BuiltinSpelling : spelling + "\n" + BuiltinSpelling;
+    }
+
+    internal string EffectiveSpelling => EditableSpelling(Spelling, BuiltinsEnabled);
 
     // Пустой снимок тоже важен. Без тела /start возьмёт настройки кабинета,
     // которые могут отличаться от выбранных для этой расшифровки на ПК.
@@ -50,15 +67,7 @@ internal sealed class TranscriptionDictionary
 
     internal Transcript Apply(Transcript document, bool speakers)
     {
-        var pairs = new List<(string Source, string Target)>();
-        foreach (var line in EffectiveSpelling.Split('\n'))
-        {
-            var separator = line.IndexOfAny(['=', '→']);
-            if (separator < 0) continue;
-            var source = Words(line[..separator]);
-            var target = line[(separator + 1)..].Trim();
-            if (source.Length > 0 && target.Length > 0) pairs.Add((source, target));
-        }
+        var pairs = Rules(EffectiveSpelling).ToList();
         if (pairs.Count == 0) return document;
 
         // Первым подходит самое длинное совпадение, при равенстве сохраняем

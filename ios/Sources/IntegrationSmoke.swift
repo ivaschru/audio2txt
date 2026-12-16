@@ -139,6 +139,12 @@ enum IntegrationSmoke {
         precondition(saved.count == 3 && saved[0].localText == local && saved[2].audioFile == "test.m4a")
         precondition(!saved[0].includedInSync(for: "b", automatic: false) && saved[1].cabinet["b"] != nil)
         precondition(saved.allSatisfy { $0.cabinet["a"] == nil && $0.jobs["a"] == nil && !$0.suppressedCabinet.contains("a") })
+        precondition(AudioRetention.defaultDays == 365)
+        let starter = TranscriptionDictionary.empty.forEditing
+        precondition(starter.spelling == "фипо = Fippo" && !starter.builtinsEnabled)
+        let deleted = TranscriptionDictionary(hints: "", spelling: "", builtinsEnabled: false)
+        precondition(deleted.forEditing == deleted)
+        precondition(TranscriptionDictionary(hints: "", spelling: "ФИПО → Свой").forEditing.spelling == "ФИПО → Свой")
         try! "PASS".write(to: URL.documentsDirectory.appending(path: "account-smoke.txt"), atomically: true, encoding: .utf8)
     }
 
