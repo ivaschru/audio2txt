@@ -31,6 +31,36 @@ struct TranscriptionDictionarySmoke {
         precondition(sample.withCabinetVersion(0).joinedCues == [joined])
         precondition(sample.readingParagraphs.flatMap(\.cues) == sample.cues)
         precondition(phrase(" ЧЕРЕЗ ", right: 5960).readingParagraphs.map(\.text) == ["Поставь задачу ЧЕРЕЗ Fippo."])
+        // 40 мс между фрагментами одного участника в середине диалога.
+        // Первый и третий ID сравниваются даже при совпадении имён.
+        let parts: [Transcript.Cue] = [
+            .init(start: 0, end: 1000, speaker: "b", text: "Пример?"),
+            .init(start: 2830560, end: 2845380, speaker: "a", text: "Слово как"),
+            .init(start: 2845500, end: 2845540, speaker: nil, text: "бы"),
+            .init(start: 2845940, end: 2890340, speaker: "a", text: "пропало.")
+        ]
+        let call = Transcript(speakers: sample.speakers, cues: parts)
+        precondition(call.joinedCues == [parts[0], .init(start: 2830560, end: 2890340,
+                                                         speaker: "a", text: "Слово как бы пропало.")])
+        precondition(call.readingParagraphs.flatMap(\.cues) == parts)
+        precondition(call.withCabinetVersion(1).joinedCues == parts)
+        for answer in ["Да", "нет", "Угу,", "Что?"] {
+            let reply = phrase(answer, start: 3080, end: 3120)
+            precondition(reply.joinedCues == reply.cues)
+        }
+        let two = phrase("как бы", start: 3080, end: 3240, right: 3400)
+        precondition(two.joinedCues.count == 1)
+        let amount = phrase("000", left: "Всего 18")
+        precondition(amount.joinedCues.map(\.text) == ["Всего 18 000 Fippo."])
+        for reply in [phrase("Давай тогда.", start: 3080, end: 3240, right: 3400),
+                      phrase("два слова", start: 3080, end: 3240)] {
+            precondition(reply.joinedCues == reply.cues)
+        }
+        let stop = phrase("бы.", left: "Как", start: 3080, end: 3120)
+        precondition(stop.joinedCues.map(\.text) == ["Как бы.", "Fippo."])
+        let nested = Transcript(speakers: sample.speakers,
+            cues: [.init(start: 0, end: 3090, speaker: "b", text: "Другая речь")] + two.cues)
+        precondition(nested.joinedCues == nested.cues)
         var dialogue = sample.cues
         dialogue.append(.init(start: 5000, end: 6000, speaker: "b", text: "Да."))
         for separate in [sample.withCabinetVersion(1), phrase("да"), phrase("в том"), phrase("в."),

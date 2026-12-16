@@ -137,6 +137,29 @@ class LibraryTest {
         unchanged(left.copy(speaker=null),prep,right.copy(speaker=null))
     }
 
+    @Test fun shortMissingTurnInsideDialogue() {
+        val first = Cue(0,1000,"b","Пример?")
+        val left = Cue(2830560,2845380,"a","Слово как")
+        val word = Cue(2845500,2845540,null,"бы")
+        val right = Cue(2845940,2890340,"a","пропало.")
+        val raw = Transcript(mapOf("a" to "Имя", "b" to "Имя"),listOf(first,left,word,right))
+        assertEquals(listOf(first,Cue(left.start,right.end,"a","Слово как бы пропало.")),raw.paragraphs().cues)
+        assertEquals(raw,Recording("Тест",local=raw,localEdited=true).readingText(null))
+        for (answer in listOf("Угу,", "Нет", "Да", "Что?", "бы.")) {
+            val response = raw.copy(cues=listOf(left,word.copy(text=answer),right))
+            assertEquals(response,response.paragraphs())
+        }
+        val amount = raw.copy(cues=listOf(left.copy(text="Всего 18",end=word.start-480),
+            word.copy(text="000"),right.copy(start=word.end+600,text="рублей.")))
+        assertEquals("Всего 18 000 рублей.",amount.paragraphs().cues.single().text)
+        val reply = raw.copy(cues=listOf(left,word.copy(text="Давай тогда."),right.copy(text="Хорошо.")))
+        assertEquals(reply,reply.paragraphs())
+        val overlap = raw.copy(cues=listOf(first.copy(end=word.start+1),left,word,right))
+        assertEquals(overlap,overlap.paragraphs())
+        val stop = raw.copy(cues=listOf(left,word.copy(text="бы."),right.copy(text="Далее.")))
+        assertEquals(listOf("Слово как бы.", "Далее."),stop.paragraphs().cues.map { it.text })
+    }
+
     @Test fun paragraphBoundariesRespectTimingSpeakerIdentityAndPunctuation() {
         val raw = Transcript(mapOf("a" to "Анна", "b" to "Анна"), listOf(
             Cue(0,100,"a","Начало"), Cue(3100,3200,"a","продолжение"),
