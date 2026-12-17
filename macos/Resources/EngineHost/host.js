@@ -139,6 +139,12 @@ window.runAudio2TXT = async (speakers) => {
     try {
       const {pcm} = await once("prepare.js", {url: new URL("recording", location.href).href},
         data => progress("Подготовка аудио", 1 + 8 * fraction(data)));
+      // Before either worker starts, send the decoded sample count so the
+      // native path can prepare Metal alongside work on longer recordings.
+      // The bridge returns after scheduling the warm-up, before Metal loads.
+      await window.webkit.messageHandlers.inference?.postMessage({
+        kind: "prepareSpeech", sampleCount: pcm.size / 2
+      });
       document = await recognize(pcm, speakers);
       // Mono s16 at 16 kHz gives 32 bytes per millisecond. Preserve the
       // decoder's end time even when container metadata rounds it differently.

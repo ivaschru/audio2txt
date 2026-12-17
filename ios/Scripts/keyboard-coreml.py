@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Подготовка GigaAM для эксперимента на физическом iPhone, вне обычной сборки.
+"""Подготовка GigaAM Core ML для проверки Apple-движков, вне обычной сборки.
 
 Запускать после bootstrap.sh в чистом временном каталоге. Каталог с весами
 нужен только локально. Никакие веса и собранные .mlmodelc в Git не входят.
 """
 
+import argparse
 import hashlib
 import subprocess
 import sys
@@ -18,14 +19,19 @@ from coremltools.converters.mil.mil import types
 from onnx import helper as h
 from onnx.numpy_helper import to_array
 
-source = (
-    Path(__file__).resolve().parents[1] / ".deps/PortableEngine/gigaam-weight-only.onnx"
-)
-root = Path(sys.argv[1]).resolve()
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("weights", type=Path)
+parser.add_argument("--graph", type=Path, default=Path(__file__).resolve().parents[1]
+                    / ".deps/PortableEngine/gigaam-weight-only.onnx")
+parser.add_argument("--frames", type=int, choices=(256, 2200), default=256)
+parser.add_argument("--precision", choices=("fp16", "fp32"), default="fp16")
+args = parser.parse_args()
+source = args.graph.resolve()
+root = args.weights.resolve()
 
 
-# Специализация ниже привязана к порядку узлов и к внешним тензорам
-# конкретной ревизии. С другой версией использовать номера узлов нельзя.
+# Специализация привязана к топологии свёрток, именам тензоров и внешним
+# весам конкретной ревизии. Новый энкодер нужно проверить до конвертации.
 def verify(path, sha):
     with path.open("rb") as f:
         if hashlib.file_digest(f, "sha256").hexdigest() != sha:
@@ -87,8 +93,9 @@ subprocess.run(
         "onnxsim",
         "linear.onnx",
         "fixed.onnx",
+        "0",
         "--overwrite-input-shape",
-        "audio_signal:1,64,256",
+        f"audio_signal:1,64,{args.frames}",
         "length:1",
         "--no-large-tensor",
         "8MB",
@@ -187,30 +194,51 @@ parts = [
     ([637, -2], [917, 1005]),
     ([917, 1005, -2], [1281, 1369]),
     ([1281, 1369, 637, -2], [1647]),
-    ([1647, -2], [len(m.graph.node) - 1]),
+    ([1647, -2], [0]),
 ]
-names = {i: n.output[0] for i, n in enumerate(m.graph.node)}
-names.update({-1: "audio_signal", -2: "length"})
-labels = {i: "s" + str(i) for i in names}
-labels.update({-1: "audio_signal", -2: "length", len(m.graph.node) - 1: "encoded"})
-indices = {v: k for k, v in names.items()}
+# Имена тензоров стабильны для проверенного графа. Индексы узлов после
+# onnxsim сдвигаются, когда меняется ширина окна. Имена интерфейса остаются
+# совместимыми с iPhone, где они были выведены из индексов окна 256.
+names = {
+    -1: "audio_signal", -2: "length", 0: "encoded",
+    637: "/encoder/Reshape_4_output_0",
+    917: "/encoder/encoders.1/Add_2_output_0",
+    1005: "/encoder/encoders.1/layers.3/norm/Mul_2_output_0",
+    1281: "/encoder/encoders.1/Add_6_output_0",
+    1369: "/encoder/encoders.1/layers.7/norm/Mul_2_output_0",
+    1647: "/encoder/Reshape_6_output_0",
+}
+labels = {i: "s" + str(i) if i > 0 else name for i, name in names.items()}
+indices = {n.output[0]: i for i, n in enumerate(m.graph.node)}
+dimensions = {v.name: tuple(d.dim_value for d in v.type.tensor_type.shape.dim)
+              for v in m.graph.value_info}
 specs = {
-    -1: mb.TensorSpec(shape=(1, 64, 256)),
+    -1: mb.TensorSpec(shape=(1, 64, args.frames)),
     -2: mb.TensorSpec(shape=(1,), dtype=types.int32),
 }
-for k, dim in [
-    (637, (1, 32, 1536)),
-    (1647, (1, 64, 768)),
-    *[(j, (1, 32, 1024)) for j in [917, 1005, 1281, 1369]],
-]:
-    specs[k] = mb.TensorSpec(shape=dim)
+for k in (637, 917, 1005, 1281, 1369, 1647):
+    specs[k] = mb.TensorSpec(shape=dimensions[names[k]])
+
+convolutions = {}
+for padding, output, stride, groups in (
+    ("Pad", "Reshape_3", 1, 1),
+    ("Pad_2", "Reshape_5", 2, 1),
+    ("Pad_3", "Reshape_7", 2, 1),
+    ("convnext/Pad", "convnext/Reshape_5", 1, 64),
+):
+    prefix = "/encoder/encoder_embed/"
+    begin = indices[prefix + padding + "_output_0"]
+    end = indices[prefix + output + "_output_0"]
+    convolutions[end] = (begin, stride, groups)
+convolution_nodes = {i for end, (begin, _, _) in convolutions.items() for i in range(begin, end)}
 
 
 def convert_stage(number, inputs, outputs):
     needed = set()
+    boundaries = {names[key] for key in inputs}
 
     def visit(i):
-        if i in needed or i in inputs:
+        if i in needed or m.graph.node[i].output[0] in boundaries:
             return
         assert i >= 0
         needed.add(i)
@@ -219,7 +247,7 @@ def convert_stage(number, inputs, outputs):
                 visit(indices[s])
 
     for k in outputs:
-        visit(k)
+        visit(indices[names[k]])
 
     def build(*args):
         v = {x.name: value(x) for x in m.graph.initializer}
@@ -230,27 +258,27 @@ def convert_stage(number, inputs, outputs):
             # В ONNX эти свёртки разложены через im2col с тензором ранга 6.
             # В MIL доступны ранги до 5. Восстанавливаем ядра 3x3, шаги и
             # исходные асимметричные отступы. Последняя свёртка поканальная.
-            if i in (29, 45, 62, 81):
-                end = {29: 39, 45: 55, 62: 72, 81: 89}[i]
-                stride = 2 if i in (45, 62) else 1
-                groups = 64 if i == 81 else 1
-                if i == 81:
-                    w = v[m.graph.node[86].input[1]].reshape(64, 1, 3, 3)
-                    b = v[m.graph.node[88].input[1]].flatten()
+            if i in convolutions:
+                begin, stride, groups = convolutions[i]
+                pad = m.graph.node[begin]
+                if groups == 64:
+                    w = v[m.graph.node[i - 3].input[1]].reshape(64, 1, 3, 3)
+                    b = v[m.graph.node[i - 1].input[1]].flatten()
                 else:
-                    _, weights, bias = m.graph.node[end - 3].input
-                    w = v[weights].T.reshape(-1, v[n.input[0]].shape[1], 3, 3)
+                    _, weights, bias = m.graph.node[i - 3].input
+                    w = v[weights].T.reshape(-1, v[pad.input[0]].shape[1], 3, 3)
                     b = v[bias]
-                v[m.graph.node[end].output[0]] = mb.conv(
-                    x=v[n.input[0]],
+                v[n.output[0]] = mb.conv(
+                    x=v[pad.input[0]],
                     weight=w,
                     bias=b,
                     strides=[stride] * 2,
                     groups=groups,
                     pad_type="custom",
-                    pad=v[n.input[1]].reshape(2, 4).T[2:].flatten(),
+                    pad=v[pad.input[1]].reshape(2, 4).T[2:].flatten(),
                 )
-            if 29 <= i <= 39 or 45 <= i <= 55 or 62 <= i <= 72 or 81 <= i <= 89:
+                continue
+            if i in convolution_nodes:
                 continue
             p = [v.get(k) for k in n.input]
             try:
@@ -279,10 +307,13 @@ def convert_stage(number, inputs, outputs):
         input_specs=[specs[k] for k in inputs], opset_version=ct.target.iOS17
     )(functions[number])
     print("converting", number, flush=True)
+    # FP32 служит контролем при сравнении текста и таймкодов с CPU.
+    precision = ct.precision.FLOAT32 if args.precision == "fp32" else ct.precision.FLOAT16
     model = ct.convert(
         program,
         convert_to="mlprogram",
         minimum_deployment_target=ct.target.iOS17,
+        compute_precision=precision,
         skip_model_load=True,
     )
     model.save("Phrase" + str(number) + ".mlpackage")

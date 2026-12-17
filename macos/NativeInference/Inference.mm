@@ -12,6 +12,8 @@
 #include <memory>
 #include <stdexcept>
 #include <vector>
+#include <cstdio>
+#include <iostream>
 
 namespace {
 #ifdef A2_WEIGHT_ONLY
@@ -49,51 +51,141 @@ struct LocalGraph {
 // the same decoder boundary as the WebAssembly implementation.
 struct Speech {
     const SherpaOnnxOfflineRecognizer *model = nullptr;
-    ~Speech() { if (model) SherpaOnnxDestroyOfflineRecognizer(model); }
-    NSString *run(NSURL *root, NSData *samples, NSString *hotwords) {
-        if (!model) {
-            SherpaOnnxOfflineRecognizerConfig c{};
-            c.feat_config.sample_rate = 16000;
-            c.feat_config.feature_dim = 64;
-            // Sherpa reads the C strings inside CreateOfflineRecognizer.
-            // Keep all four paths alive until that call has copied them,
-            // independently of when ARC releases temporary file URLs.
-            auto path = [root](NSString *name) {
-                return std::string([root URLByAppendingPathComponent:name].fileSystemRepresentation);
-            };
-            // Кандидат 5 включает проверенный при сборке граф в подписанный
-            // пакет. Оригинал остаётся в кэше для переносимого режима.
-            // Обычные сборки не используют этот экспериментальный граф.
-#ifdef A2_WEIGHT_ONLY
-            LocalGraph graph;
-            const auto encoder = graph.open(@"gigaam-weight-only.onnx",
-                                            [root URLByAppendingPathComponent:@"encoder.int8.onnx"]);
-#else
-            const auto encoder = path(@"encoder.int8.onnx");
+    bool report = [NSProcessInfo.processInfo.environment[@"AUDIO2TXT_ENCODER_REPORT"] isEqualToString:@"1"];
+#if defined(__arm64__) && defined(A2_APPLE_LINEAR)
+    const SherpaOnnxOfflineRecognizer *accelerated = nullptr;
+    audio2txt::CoreMLEncoder encoder;
+    bool tryCoreML = audio2txt::CoreMLEncoder::available();
+    bool recordingLease = false;
+    bool selectedForRecording = false;
 #endif
-            const auto decoder = path(@"decoder.onnx");
-            const auto joiner = path(@"joiner.onnx"), tokens = path(@"tokens.txt");
-            c.model_config.transducer.encoder = encoder.c_str();
-            c.model_config.transducer.decoder = decoder.c_str();
-            c.model_config.transducer.joiner = joiner.c_str();
-            c.model_config.tokens = tokens.c_str();
-            c.model_config.model_type = "nemo_transducer";
-            c.model_config.num_threads = 3;
-            c.model_config.provider = "cpu";
-            model = audio2txt::createRecognizer(c, hotwords, @"Dictation");
-            if (!model) throw std::runtime_error("Ошибка загрузки GigaAM.");
-        }
-        auto stream = SherpaOnnxCreateOfflineStream(model);
+    ~Speech() {
+        if (model) SherpaOnnxDestroyOfflineRecognizer(model);
+#if defined(__arm64__) && defined(A2_APPLE_LINEAR)
+        if (accelerated) SherpaOnnxDestroyOfflineRecognizer(accelerated);
+        if (recordingLease) audio2txt::MetalSpeechCache::process().endRecording();
+#endif
+    }
+
+    static const SherpaOnnxOfflineRecognizer *open(NSURL *root, NSString *hotwords, int threads,
+                                                   NSURL *stub = nil) {
+        SherpaOnnxOfflineRecognizerConfig c{};
+        c.feat_config.sample_rate = 16000;
+        c.feat_config.feature_dim = 64;
+        // Sherpa reads the C strings inside CreateOfflineRecognizer.
+        // Keep all four paths alive until that call has copied them,
+        // independently of when ARC releases temporary file URLs.
+        auto path = [root](NSString *name) {
+            return std::string([root URLByAppendingPathComponent:name].fileSystemRepresentation);
+        };
+        // The signed bundle supplies the graph; the CPU path attaches its
+        // existing quantized weights from the model cache.
+#ifdef A2_WEIGHT_ONLY
+        LocalGraph graph;
+        const auto encoder = stub ? std::string(stub.fileSystemRepresentation) :
+            graph.open(@"gigaam-weight-only.onnx", [root URLByAppendingPathComponent:@"encoder.int8.onnx"]);
+#else
+        const auto encoder = path(@"encoder.int8.onnx");
+#endif
+        const auto decoder = path(@"decoder.onnx");
+        const auto joiner = path(@"joiner.onnx"), tokens = path(@"tokens.txt");
+        c.model_config.transducer.encoder = encoder.c_str();
+        c.model_config.transducer.decoder = decoder.c_str();
+        c.model_config.transducer.joiner = joiner.c_str();
+        c.model_config.tokens = tokens.c_str();
+        c.model_config.model_type = "nemo_transducer";
+        c.model_config.num_threads = threads;
+        c.model_config.provider = "cpu";
+        const auto model = audio2txt::createRecognizer(c, hotwords, @"Dictation");
+        if (!model) throw std::runtime_error("Ошибка загрузки GigaAM.");
+        return model;
+    }
+
+    static NSString *decode(const SherpaOnnxOfflineRecognizer *model, NSData *samples) {
+        // Decoding a failed native model may throw before it produces
+        // output. Release that stream before decoding the same block again.
+        std::unique_ptr<const SherpaOnnxOfflineStream, decltype(&SherpaOnnxDestroyOfflineStream)>
+            stream{SherpaOnnxCreateOfflineStream(model), SherpaOnnxDestroyOfflineStream};
         if (!stream) throw std::runtime_error("Ошибка потока GigaAM.");
-        SherpaOnnxAcceptWaveformOffline(stream, 16000, static_cast<const float *>(samples.bytes),
+        SherpaOnnxAcceptWaveformOffline(stream.get(), 16000, static_cast<const float *>(samples.bytes),
                                         int32_t(samples.length / sizeof(float)));
-        SherpaOnnxDecodeOfflineStream(model, stream);
-        const char *json = SherpaOnnxGetOfflineStreamResultAsJson(stream);
+        SherpaOnnxDecodeOfflineStream(model, stream.get());
+        const char *json = SherpaOnnxGetOfflineStreamResultAsJson(stream.get());
         NSString *result = json ? [NSString stringWithUTF8String:json] : nil;
         if (json) SherpaOnnxDestroyOfflineStreamResultJson(json);
-        SherpaOnnxDestroyOfflineStream(stream);
         if (!result) throw std::runtime_error("Не удалось прочитать результат GigaAM.");
         return result;
+    }
+
+    void prepareRecording(uint64_t samples) {
+#if defined(__arm64__) && defined(A2_APPLE_LINEAR)
+        // A cold GPU launch swamped the savings on short files. Start the
+        // warm-up for long recordings when the exact decoded duration is known.
+        constexpr uint64_t longRecording = 30 * 16000;
+        if (!tryCoreML || recordingLease || samples < longRecording || audio2txt::CoreMLEncoder::forced())
+            return;
+        recordingLease = true;
+        audio2txt::MetalSpeechCache::process().beginRecording();
+#endif
+    }
+
+    void prepareDictation() {
+#if defined(__arm64__) && defined(A2_APPLE_LINEAR)
+        if (tryCoreML && !audio2txt::CoreMLEncoder::forced())
+            audio2txt::MetalSpeechCache::process().startDictation();
+#endif
+    }
+
+    NSString *runCoreML(NSURL *root, NSData *samples, NSString *hotwords, int threads) {
+#if defined(__arm64__) && defined(A2_APPLE_LINEAR)
+        if (!tryCoreML) return nil;
+        try {
+            // The comparison harness may run the GPU deliberately cold. In
+            // automatic mode a missing model set returns without waiting.
+            if (!encoder.models && audio2txt::CoreMLEncoder::forced()) {
+                encoder.models = audio2txt::CoreMLEncoder::loadModels(false);
+                if (!encoder.models) tryCoreML = false;
+            }
+            if (!encoder.models) return nil;
+            if (!accelerated) accelerated = open(root, hotwords, threads,
+                [audio2txt::CoreMLEncoder::assets() URLByAppendingPathComponent:@"phrase-encoder.onnx"]);
+            audio2txt::CoreMLCall call(encoder);
+            encoder.predicted = false;
+            NSString *result = decode(accelerated, samples);
+            if (encoder.predicted) {
+                if (report) std::fputs("GigaAM encoder: Metal\n", stderr);
+                return result;
+            }
+        } catch (const std::exception &) {
+            // Retry the original PCM block through the existing CPU engine.
+        }
+        encoder.models = {};
+        tryCoreML = false;
+#endif
+        return nil;
+    }
+
+    NSString *runDictation(NSURL *root, NSData *samples, NSString *hotwords) {
+#if defined(__arm64__) && defined(A2_APPLE_LINEAR)
+        if (tryCoreML && !encoder.models && !audio2txt::CoreMLEncoder::forced())
+            encoder.models = audio2txt::MetalSpeechCache::process().snapshot();
+#endif
+        return runCoreML(root, samples, hotwords, 1);
+    }
+
+    NSString *run(NSURL *root, NSData *samples, NSString *hotwords) {
+#if defined(__arm64__) && defined(A2_APPLE_LINEAR)
+        // Pin the decision before the first speech block. A late warm-up
+        // can help the next recording without changing this job's decoder.
+        if (!selectedForRecording) {
+            selectedForRecording = true;
+            if (recordingLease) encoder.models = audio2txt::MetalSpeechCache::process().snapshot();
+        }
+#endif
+        if (NSString *result = runCoreML(root, samples, hotwords, 3)) return result;
+        if (!model) model = open(root, hotwords, 3);
+        if (report) std::fputs("GigaAM encoder: CPU\n", stderr);
+        return decode(model, samples);
     }
 };
 
@@ -192,12 +284,16 @@ struct Models {
     NSDictionary *body = message.body;
     NSString *kind = body[@"kind"];
     BOOL asr = [kind isEqual:@"speech"];
-    dispatch_async(asr ? _speechQueue : _modelQueue, ^{
+    BOOL prepare = [kind isEqual:@"prepareSpeech"];
+    dispatch_async(asr || prepare ? _speechQueue : _modelQueue, ^{
         @autoreleasepool {
             id value = nil;
             NSString *error = nil;
             try {
-                if (asr) {
+                if (prepare) {
+                    self->_speech.prepareRecording([body[@"sampleCount"] unsignedLongLongValue]);
+                    value = @YES;
+                } else if (asr) {
                     NSData *pcm = [[NSData alloc] initWithBase64EncodedString:body[@"samples"] options:0];
                     if (!pcm.length || pcm.length % 4 || pcm.length > 22 * 16000 * sizeof(float))
                         throw std::runtime_error("Повреждён блок речи.");
@@ -234,4 +330,37 @@ void Audio2TXTInstallInference(WKUserContentController *controller, NSURL *model
     engine->_speechQueue = dispatch_queue_create("ru.audio2txt.gigaam", attr);
     engine->_modelQueue = dispatch_queue_create("ru.audio2txt.speakers", attr);
     [controller addScriptMessageHandlerWithReply:engine contentWorld:WKContentWorld.pageWorld name:@"inference"];
+}
+
+int Audio2TXTRunDictationEncoder(NSURL *models) {
+#if defined(__arm64__) && defined(A2_APPLE_LINEAR)
+    Speech speech;
+    std::string line;
+    // The first private pipe message carries dictionary hints as base64.
+    // Keep the resident model until EOF, which uses the existing unload timer.
+    if (!std::getline(std::cin, line)) return 0;
+    NSData *dictionary = [[NSData alloc] initWithBase64EncodedString:
+        [NSString stringWithUTF8String:line.c_str()] options:0];
+    NSString *hotwords = [[NSString alloc] initWithData:dictionary encoding:NSUTF8StringEncoding];
+    if (!hotwords) return 2;
+    speech.prepareDictation();
+    while (std::getline(std::cin, line)) {
+        @autoreleasepool {
+            NSData *pcm = [[NSData alloc] initWithBase64EncodedString:
+                [NSString stringWithUTF8String:line.c_str()] options:0];
+            if (!pcm.length || pcm.length % sizeof(float)) return 2;
+            NSString *result = speech.runDictation(models, pcm, hotwords);
+            // A whole-block retry uses the existing Python CPU recognizer.
+            // The caller keeps its VAD, overlap and spelling state across it.
+            if (!result) std::cout << "null" << std::endl;
+            else {
+                auto data = [result dataUsingEncoding:NSUTF8StringEncoding];
+                std::cout << [data base64EncodedStringWithOptions:0].UTF8String << std::endl;
+            }
+        }
+    }
+    return 0;
+#else
+    return 2;
+#endif
 }
