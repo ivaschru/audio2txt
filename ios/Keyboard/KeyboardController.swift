@@ -11,6 +11,7 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
     // Удаление выполняет редактор текущего приложения. Клавиатура не читает
     // текст, не копирует его в WebKit и не хранит предыдущую фразу.
     private lazy var editKey = DictationEditKey(
+        document: { [weak self] in self?.currentField },
         deleteBackward: { [weak self] in self?.textDocumentProxy.deleteBackward() },
         cancelPhrase: { [weak self] in self?.cancelPhrase() }
     )
@@ -127,6 +128,7 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
 
     override func viewWillDisappear(_ animated: Bool) {
         // Скрытие панели отзывает и запись, и право вставить поздний ответ.
+        editKey.stopDeleting()
         abandon()
         channel = nil
         super.viewWillDisappear(animated)
@@ -135,6 +137,7 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
         guard channel != nil, field != currentField else { return }
+        editKey.stopDeleting()
         cancelPhrase()
     }
 

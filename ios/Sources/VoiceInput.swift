@@ -488,7 +488,7 @@ extension VoiceInput {
     // Проверяем видимую кнопку и настоящее удаление в поле UIKit. Когда
     // приходит результат, повторные смены режима не должны накапливать
     // обработчики и стирать несколько символов за одно нажатие.
-    private static func checkEditKey() throws {
+    static func checkEditKey() async throws {
         let input = UITextView()
         input.text = "Привет!"
         input.selectedRange = NSRange(location: 7, length: 0)
@@ -506,7 +506,8 @@ extension VoiceInput {
         input.text = "Привет!"
         input.selectedRange = NSRange(location: 7, length: 0)
         var cancellations = 0
-        let key = DictationEditKey(deleteBackward: { input.deleteBackward() },
+        var document = UUID()
+        let key = DictationEditKey(document: { document }, deleteBackward: { input.deleteBackward() },
                                    cancelPhrase: { cancellations += 1 })
         func tap(_ label: String) throws {
             let visible = key.view.arrangedSubviews.compactMap { $0 as? UIButton }.filter { !$0.isHidden }
@@ -532,6 +533,40 @@ extension VoiceInput {
         guard input.text == "Првет", cancellations == 1 else {
             throw AppError.message("После отмены удаление перед курсором работает неверно")
         }
+        // Проверяем реальные события UIButton, в том числе отмену касания
+        // до первого повтора и отсутствие удаления при отпускании после серии.
+        let erase = key.view.arrangedSubviews[0] as! UIButton
+        input.text = String(repeating: "а", count: 60)
+        input.selectedRange = NSRange(location: 60, length: 0)
+        erase.sendActions(for: .touchDown)
+        erase.sendActions(for: .touchUpInside)
+        guard input.text.count == 59 else { throw AppError.message("Короткое нажатие ⌫.") }
+        erase.sendActions(for: .touchDown)
+        // На холодном старте симулятора главный поток может быть занят
+        // созданием окна. Ждём именно серию, а не точное время анимации.
+        let deadline = ContinuousClock.now + .seconds(5)
+        while input.text.count > 56 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let length = input.text.count
+        guard length <= 56 else { throw AppError.message("Нет автоповтора ⌫, осталось \(length).") }
+        erase.sendActions(for: .touchUpInside)
+        try await Task.sleep(for: .milliseconds(200))
+        guard input.text.count == length else { throw AppError.message("Лишнее удаление при отпускании.") }
+        for action in [UIControl.Event.touchDragExit, .touchCancel, .touchUpOutside] {
+            erase.sendActions(for: .touchDown)
+            erase.sendActions(for: action)
+            try await Task.sleep(for: .milliseconds(500))
+            guard input.text.count == length else { throw AppError.message("Удаление после отмены жеста.") }
+        }
+        erase.sendActions(for: .touchDown)
+        key.showCancel(true)
+        key.showCancel(false)
+        erase.sendActions(for: .touchDown)
+        document = UUID()
+        try await Task.sleep(for: .milliseconds(550))
+        erase.sendActions(for: .touchUpInside)
+        guard input.text.count == length else { throw AppError.message("Повтор после отмены или смены поля.") }
     }
 
     /// Exercise the real PCM converter and decoder with a synthetic voice.
@@ -544,7 +579,7 @@ extension VoiceInput {
         let files = DictationChannel(folder: directory.appending(path: "KeyboardTest"))
         defer { voice.stop(); files.reset() }
         do {
-            try checkEditKey()
+            try await checkEditKey()
             let before = library.items.map(\.id)
             try ModelStore().shareRecognition(with: files)
             try await PanelSmoke().run(files, wav: directory.appending(path: "voice-test.wav"))

@@ -1,5 +1,6 @@
 #if DEBUG && targetEnvironment(simulator)
 import ActivityKit
+import CryptoKit
 import AVFoundation
 import Foundation
 
@@ -82,22 +83,52 @@ enum IntegrationSmoke {
         }
     }
 
+    // Два диапазона, последний короче первого. Реальный SHA и файловая
+    // система проверяют, что при перезапуске сборка идёт с диска по порядку.
+    private static func checkModelParts() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let sample = Data(repeating: 7, count: 16 * 1024 * 1024) + Data([1, 2, 3])
+        let hash = SHA256.hash(data: sample).map { String(format: "%02x", $0) }.joined()
+        let url = URL(string: "https://example.invalid/weights")!
+        let model = ModelTransfer(destination: root.appending(path: "weights"), sha256: hash,
+                                  size: Int64(sample.count), primary: url, mirror: url)
+        let parts = model.parts(mirrored: false)
+        precondition(parts.count == 2 && parts[1].count == 3)
+        precondition(parts[1].request.value(forHTTPHeaderField: "Range") == "bytes=16777216-16777218")
+        try files.createDirectory(at: model.staging, withIntermediateDirectories: true)
+        let temp = root.appending(path: "received")
+        try sample.suffix(3).write(to: temp)
+        let wrong = HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil,
+                                    headerFields: ["Content-Range": "bytes 0-2/\(sample.count)"])
+        do {
+            try parts[1].accept(temp, response: wrong)
+            preconditionFailure("Принят чужой диапазон")
+        } catch is AppError {}
+        let response = HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil,
+            headerFields: ["Content-Range": "bytes 16777216-16777218/\(sample.count)"])
+        try parts[1].accept(temp, response: response)
+        try Data([0]).write(to: parts[0].path)
+        do {
+            _ = try model.assemble(mirrored: false)
+            preconditionFailure("Принята повреждённая модель")
+        } catch is ModelTransfer.ChecksumMismatch {}
+        precondition(!model.installed)
+        try sample.dropLast(3).write(to: parts[0].path)
+        try model.publish(model.assemble(mirrored: false))
+        precondition(model.installed && !files.fileExists(atPath: model.staging.path))
+        let actual = try Data(contentsOf: model.destination)
+        precondition(actual == sample)
+        let mirror = model.parts(mirrored: true)
+        precondition(mirror.count == 1 && mirror[0].request.value(forHTTPHeaderField: "Range") == nil)
+    }
+
     @MainActor
     static func runAccountDeletion(library: Library) async {
-        // Имитируем зависший ответ без внешней сети. Отмена из другого экрана
-        // должна прервать ожидание и освободить загрузчик для следующего запуска.
-        let first = Task {
-            await library.installModels { updates in
-                updates.yield(ModelActivity(receivedBytes: 1, totalBytes: 3))
-                try await Task.sleep(for: .seconds(30))
-            }
-        }
-        while library.modelActivity?.receivedBytes != 1 { await Task.yield() }
-        library.cancelModelDownload()
-        let cancelled = await first.value
-        precondition(!cancelled && library.modelActivity == nil && library.error == nil)
-        let retried = await library.installModels { _ in try Task.checkCancellation() }
-        precondition(retried && library.modelActivity == nil)
+        try! await VoiceInput.checkEditKey()
+        try! checkModelParts()
+        try! await ModelDownloads.checkRecovery()
         checkPendingCloudJobs()
         checkTranscriptChanges()
         // Проверяем в том числе наличие манифеста в собранном приложении.
