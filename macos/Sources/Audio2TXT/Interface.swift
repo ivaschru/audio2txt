@@ -320,7 +320,7 @@ struct LibraryView: View {
             }.padding(.horizontal, 16).padding(.vertical, 15)
             // Нативный список принимает горизонтальный жест трекпада,
             // сохраняя вертикальную прокрутку и выбор записи кнопкой.
-            List {
+            RecordingList(addedID: model.lastAddedID) {
                 ForEach(model.visibleItems) { item in
                     Button { model.selected = item.id } label: {
                         VStack(alignment: .leading, spacing: 5) {
@@ -362,9 +362,6 @@ struct LibraryView: View {
                     }
                 }
             }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .defaultScrollAnchor(.top)
             if !model.recentlyRemoved.isEmpty {
                 Button { showRecentlyRemoved = true } label: {
                     // ActionFace draws the hover background and defines the hit
@@ -417,9 +414,7 @@ struct LibraryView: View {
                 // Сохраняем высоту исходного заголовка, в том числе у двух
                 // строк. Плеер не должен двигаться при вводе нового названия.
                 HStack(spacing: 10) {
-                    Text(item.title).audioFont(.title, weight: .semibold).lineLimit(2)
-                        .padding(.vertical, 4)
-                        .textSelection(.enabled).accessibilityAddTraits(.isHeader)
+                    RecordingTitle(title: item.title, renaming: renaming)
                     Button { beginRename(item) } label: { Image(systemName: "pencil") }
                         .buttonStyle(ActionButtonStyle(.icon)).help("Переименовать").accessibilityLabel("Переименовать")
                     ActionMenu(.icon, title: "Действия с записью") {
@@ -531,8 +526,6 @@ struct LibraryView: View {
         } else if model.remote(item)?.hasTranscript == false {
             Label("Аудио на исходном устройстве", systemImage: "waveform")
                 .audioFont(.callout).foregroundStyle(secondary)
-        } else {
-            Label("Локальная копия текста", systemImage: "doc.text").audioFont(.callout).foregroundStyle(secondary)
         }
     }
 

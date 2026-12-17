@@ -30,6 +30,8 @@ struct MenuSmoke {
                 try await checkRowMenus()
                 try await checkAppShortcuts()
                 try await checkRenameField()
+                try await checkRenameCancellation()
+                try await checkAddedRecording()
                 print("Native menu smoke passed.")
                 exit(0)
             } catch {
@@ -77,12 +79,8 @@ struct MenuSmoke {
             window.orderFront(nil)
             defer { window.orderOut(nil) }
 
-            func findEditor(_ view: NSView) -> NSTextView? {
-                if let text = view as? NSTextView { return text }
-                return view.subviews.lazy.compactMap { findEditor($0) }.first
-            }
             host.layoutSubtreeIfNeeded()
-            guard let editor = findEditor(host), let layout = editor.layoutManager,
+            guard let editor = find(NSTextView.self, in: host), let layout = editor.layoutManager,
                   let container = editor.textContainer else { throw Failure("Поле названия не открыто.") }
             window.makeFirstResponder(editor)
             editor.selectAll(nil)
@@ -100,6 +98,132 @@ struct MenuSmoke {
                 throw Failure("При вводе поле не прокрутилось к концу названия.")
             }
         }
+    }
+
+    @MainActor
+    private static func find<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
+        if let match = view as? T { return match }
+        return view.subviews.lazy.compactMap { find(type, in: $0) }.first
+    }
+
+    @MainActor
+    private static func checkAddedRecording() async throws {
+        // Длинная библиотека в небольшом окне. В первой строке важна
+        // видимость и заголовка, и нижней строки с длительностью.
+        var ids = (0..<30).map { _ in UUID() }
+        func list(addedID: UUID?, status: String = "") -> some View {
+            let snapshot = ids
+            return RecordingList(addedID: addedID) {
+                ForEach(snapshot, id: \.self) { id in
+                    Text("Длинное название записи\nиз файла\n58:55 " + (id == addedID ? status : ""))
+                        .frame(height: 80)
+                }
+            }
+        }
+        let host = NSHostingView(rootView: list(addedID: nil))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 260, height: 230),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+        host.layoutSubtreeIfNeeded()
+        guard let table = find(NSTableView.self, in: host) else {
+            throw Failure("Не найден список записей.")
+        }
+        // Сначала скрыта только часть верхней строки, затем пользователь
+        // ушёл далеко вниз. В обоих случаях новая запись должна быть видна.
+        for offsetBeforeImport in [CGFloat(40), CGFloat(800)] {
+            table.scroll(NSPoint(x: 0, y: offsetBeforeImport))
+            guard table.visibleRect.minY > 0 else { throw Failure("Список не прокрутился.") }
+            let added = UUID()
+            ids.insert(added, at: 0)
+            host.rootView = list(addedID: added)
+            // SwiftUI применяет изменения строк асинхронно. Ждём именно
+            // новую строку, а не кадр, оставшийся от предыдущего списка.
+            for _ in 0..<40 {
+                try await Task.sleep(for: .milliseconds(25))
+                if table.numberOfRows == ids.count && table.visibleRect.minY <= table.rect(ofRow: 0).minY { break }
+            }
+            let row = table.rect(ofRow: 0)
+            guard table.numberOfRows == ids.count, table.visibleRect.minY <= row.minY,
+                  row.maxY <= table.visibleRect.maxY else {
+                throw Failure("После импорта часть записи за границей списка. \(row), \(table.visibleRect)")
+            }
+
+            // После импорта можно уйти к другой записи. Процент обработки
+            // в новой строке не должен возвращать список наверх.
+            table.scrollRowToVisible(12)
+            let offset = table.visibleRect.minY
+            host.rootView = list(addedID: added, status: "22%")
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(100))
+            guard offset > 0, table.visibleRect.minY == offset else {
+                throw Failure("Изменение статуса сбросило ручную прокрутку.")
+            }
+        }
+    }
+
+    @MainActor
+    private static func checkRenameCancellation() async throws {
+        let name = "Запись на iPhone"
+        var cancelled = false
+        func title(renaming: Bool) -> some View {
+            RecordingTitle(title: name, renaming: renaming)
+                .opacity(renaming ? 0 : 1)
+                .disabled(renaming)
+                .accessibilityHidden(renaming)
+                .overlay {
+                    if renaming {
+                        RenameField(title: .constant(name), save: {}, cancel: { cancelled = true })
+                    }
+                }
+                .foregroundStyle(.black)
+                .frame(width: 320, height: 64)
+                .background(.white)
+        }
+        let host = NSHostingView(rootView: title(renaming: false))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 64),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+
+        // Сбой воспроизводился при выделении текста до клика по карандашу.
+        // Простое выделение в уже открытом поле ввода его не вызывало.
+        host.layoutSubtreeIfNeeded()
+        guard let label = find(NSTextField.self, in: host), label.isSelectable else {
+            throw Failure("Название нельзя выделить перед переименованием.")
+        }
+        label.selectText(nil)
+        host.rootView = title(renaming: true)
+        host.layoutSubtreeIfNeeded()
+        guard let editor = find(NSTextView.self, in: host), window.makeFirstResponder(editor),
+              let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                            timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                            characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+                                            isARepeat: false, keyCode: 53) else {
+            throw Failure("Не удалось начать переименование.")
+        }
+        window.sendEvent(escape)
+        guard cancelled else { throw Failure("Escape не отменил переименование.") }
+        host.rootView = title(renaming: false)
+
+        // При ошибке строка и размеры поля оставались верными. Проверяем
+        // саму отрисовку на белом фоне без доступа к содержимому экрана.
+        for _ in 0..<20 {
+            try await Task.sleep(for: .milliseconds(25))
+            guard let restored = find(NSTextField.self, in: host), restored.isSelectable,
+                  restored.stringValue == name,
+                  let image = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { continue }
+            host.cacheDisplay(in: host.bounds, to: image)
+            for y in 0..<image.pixelsHigh {
+                for x in 0..<image.pixelsWide {
+                    if let pixel = image.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
+                       pixel.redComponent < 0.5 { return }
+                }
+            }
+        }
+        throw Failure("После Escape пропало исходное название.")
     }
 
     @MainActor
