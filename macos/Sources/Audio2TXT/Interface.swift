@@ -1345,157 +1345,226 @@ struct DictationBadge: View {
         let dismiss: () -> Void
     }
 
-    private static let verticalPadding: CGFloat = 10
-    private static let actionRowHeight: CGFloat = 32
-    // Include the gap in both layouts so showing Copy doesn't move the
-    // badge. The gap stays draggable, outside the buttons' hit area.
-    private static let recoverySpacing: CGFloat = 12
-    static var actionAreaHeight: CGFloat { verticalPadding + actionRowHeight }
+    // В той же полосе находится либо живая волна, либо кнопки восстановления.
+    // Верхнюю строку можно перетаскивать даже после неудачной вставки.
+    static func actionAreaHeight(_ scale: AudioTextScale) -> CGFloat { scale.size(34) + 8 }
 
     let phase: Dictation.Phase
     let feedback: String?
     let scale: AudioTextScale
     var recovery: RecoveryActions? = nil
+    var signal: () -> DictationSignal = { DictationSignal() }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        ZStack(alignment: .leading) {
-            // Reserve the recovery layout from the start. At the bottom edge
-            // an increase in the card's size would otherwise move its top.
-            VStack(alignment: .leading, spacing: Self.recoverySpacing) {
-                label(Dictation.partialInsertionFailureMessage, icon: "waveform")
-                Color.clear.frame(height: Self.actionRowHeight)
-            }
-            .hidden()
-            .accessibilityHidden(true)
-
+        let shape = RoundedRectangle(cornerRadius: 15, style: .continuous)
+        Group {
             if let recovery {
-                VStack(alignment: .leading, spacing: Self.recoverySpacing) {
-                    label(feedback ?? Dictation.insertionFailureMessage, icon: "waveform")
-                    HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(feedback ?? Dictation.insertionFailureMessage)
+                        .audioFont(.callout, weight: .semibold)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 4) {
                         Button("Скопировать", systemImage: "doc.on.doc", action: recovery.copy)
                             .buttonStyle(ActionButtonStyle(.secondary))
                             .accessibilityLabel("Скопировать невставленный текст")
-                        Spacer()
+                        Spacer(minLength: 0)
                         Button(action: recovery.dismiss) { Image(systemName: "xmark") }
                             .buttonStyle(ActionButtonStyle(.icon))
                             .accessibilityLabel("Закрыть уведомление")
                     }
-                    .frame(height: Self.actionRowHeight)
                 }
+            } else if phase == .listening || phase == .recognizing {
+                TimelineView(.periodic(from: .now, by: reduceMotion ? 1 : 0.1)) { _ in
+                    let snapshot = signal()
+                    VStack(spacing: 5) {
+                        HStack(spacing: 7) {
+                            Image(systemName: "mic.fill").foregroundStyle(accent).accessibilityHidden(true)
+                            Text("Диктовка").audioFont(.callout, weight: .semibold)
+                            Spacer(minLength: 2)
+                            Text(clockLabel(snapshot.elapsed))
+                                .audioFont(.callout, weight: .semibold, monospacedDigits: true)
+                        }
+                        Group {
+                            if phase == .recognizing {
+                                Text("Распознаём…").audioFont(.callout).foregroundStyle(secondary)
+                            } else {
+                                DictationWave(levels: snapshot.levels)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(height: scale.size(26))
+                    }
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(phase.rawValue)
             } else {
-                label(feedback ?? phase.rawValue, icon: phase == .listening ? "mic.fill" : "waveform")
+                HStack(spacing: 8) {
+                    Image(systemName: "mic.fill").foregroundStyle(accent).accessibilityHidden(true)
+                    Text(feedback ?? phase.rawValue)
+                        .audioFont(.callout, weight: .semibold)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
         .padding(.horizontal, 13)
-        .padding(.vertical, Self.verticalPadding)
-        .frame(width: 310, alignment: .leading)
+        .frame(width: max(217, scale.size(217)), alignment: .leading)
+        .padding(.vertical, 7)
+        .frame(minHeight: max(67, scale.size(67)))
         .environment(\.audioTextScale, scale)
         .foregroundStyle(ink)
-        .background(paper, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(stroke, lineWidth: 1))
+        .background(paper, in: shape)
+        .overlay(shape.strokeBorder(stroke.opacity(0.7), lineWidth: 0.5).allowsHitTesting(false))
     }
+}
 
-    private func label(_ message: String, icon: String) -> some View {
-        HStack(spacing: 9) {
-            Image(systemName: icon)
-                .foregroundStyle(accent)
-                .accessibilityHidden(true)
-            Text(message)
-                .audioFont(.callout, weight: .semibold)
-                .fixedSize(horizontal: false, vertical: true)
+private struct DictationWave: View {
+    let levels: [Float]
+
+    var body: some View {
+        Canvas { context, size in
+            let step = size.width / CGFloat(DictationSignal.columns)
+            // Справа текущий звук. Пока история заполняется или микрофон
+            // молчит, на месте отсутствующих значений остаётся тонкая линия.
+            for i in 0..<DictationSignal.columns {
+                let index = i - (DictationSignal.columns - levels.count)
+                let energy = index < 0 ? 0 : levels[index]
+                let db = energy > 0 ? 10 * log10(Double(energy)) : -55
+                let height = max(2, size.height * min(1, (db + 55) / 45))
+                let column = CGRect(x: CGFloat(i) * step, y: (size.height - height) / 2,
+                                    width: step * 0.64, height: height)
+                context.fill(Path(roundedRect: column, cornerRadius: step / 3),
+                             with: .color(accent.opacity(0.25 + 0.75 * Double(i) / Double(DictationSignal.columns))))
+            }
         }
+        .accessibilityHidden(true)
     }
 }
 
 struct CaptureView: View {
     @ObservedObject var model: Library
+    let hide: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 6) {
-                        Circle().fill(accent).frame(width: 6, height: 6).accessibilityHidden(true)
-                        Text(saveStatus)
-                            .audioFont(.caption, weight: .semibold)
-                            .foregroundStyle(accent)
-                    }
-                    // При смене TimelineView на Text в скрытой панели macOS
-                    // могла отрисовать цифры перевёрнутыми при её открытии.
-                    // Сохраняем тот же вид. Время уже зафиксировано в recordingElapsed.
-                    TimelineView(.periodic(from: .now, by: 1)) { timer(at: $0.date) }
+        CaptureCard(scale: model.textScale, levels: model.levels, saving: model.recordingStoppedAt != nil,
+                    percent: model.recordingSavePercent, elapsed: model.recordingElapsed(at:),
+                    hide: hide, stop: { Task { await model.stopRecording() } })
+    }
+}
+
+// Панель получает только показания и две независимые команды. Её можно
+// проверять с тестовым сигналом, не запрашивая доступа к экрану и микрофону.
+struct CaptureCard: View {
+    let scale: AudioTextScale
+    let levels: MeterReading
+    let saving: Bool
+    let percent: Int?
+    let elapsed: (Date) -> TimeInterval
+    let hide: () -> Void
+    let stop: () -> Void
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        VStack(spacing: 10) {
+            HStack(spacing: 7) {
+                Circle().fill(saving ? secondary : Color(nsColor: .rgb(0xee6335)))
+                    .frame(width: 9, height: 9)
+                    .accessibilityLabel(saving ? "Сохранение" : "Идёт запись")
+                // При повторном открытии скрытой панели во время сохранения
+                // AppKit должен отрисовать тот же таймер с зафиксированным временем.
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    let time = clockLabel(elapsed(context.date))
+                    Text(time)
+                        .font(.system(size: scale.size(time.count > 5 ? 19 : 24), weight: .semibold).monospacedDigit())
+                        .lineLimit(1).minimumScaleFactor(0.75)
+                        .accessibilityLabel("Длительность \(time)")
                 }
                 Spacer(minLength: 0)
-                Button("Стоп", systemImage: "stop.fill") { Task { await model.stopRecording() } }
-                    .buttonStyle(ActionButtonStyle(.primary))
-                    .accessibilityLabel("Остановить запись")
-                    .help("Остановить запись")
-                    .disabled(model.captureBusy)
+                Button(action: hide) {
+                    Text("Скрыть")
+                        .audioFont(.callout, weight: .medium)
+                        .padding(.horizontal, 3)
+                        .frame(height: scale.size(34))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(secondary)
+                .help(saving ? "Скрыть панель сохранения" : "Скрыть панель и продолжить запись")
+                .fixedSize()
+                if !saving {
+                    Button("Стоп", systemImage: "stop.fill", action: stop)
+                        .buttonStyle(ActionButtonStyle(.primary))
+                        .fixedSize()
+                        .accessibilityLabel("Остановить запись")
+                        .help("Остановить запись")
+                }
             }
-
-            let meterPanel = RoundedRectangle(cornerRadius: 10)
-            VStack(alignment: .leading, spacing: 9) {
-                CaptureMeter(name: "Микрофон", symbol: "mic",
-                             barPeak: model.levels.bars.microphone, numberPeak: model.levels.numbers.microphone)
-                CaptureMeter(name: "Звук Mac", symbol: "speaker.wave.2",
-                             barPeak: model.levels.bars.system, numberPeak: model.levels.numbers.system)
+            .frame(height: scale.size(34))
+            Group {
+                if saving {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(percent.map { "Сохраняем… \($0)%" } ?? "Сохраняем…")
+                            .audioFont(.callout, weight: .medium, monospacedDigits: true)
+                        ProgressView(value: percent.map(Double.init), total: 100)
+                            .progressViewStyle(.linear)
+                            .tint(accent)
+                    }
+                } else {
+                    VStack(spacing: 6) {
+                        CaptureMeter(name: "Микрофон", symbol: "mic", scale: scale,
+                                     barPeak: levels.bars.microphone, numberPeak: levels.numbers.microphone)
+                        CaptureMeter(name: "Звук Mac", symbol: "speaker.wave.2", scale: scale,
+                                     barPeak: levels.bars.system, numberPeak: levels.numbers.system)
+                    }
+                }
             }
-            .padding(11)
-            .background(panel, in: meterPanel)
-            .overlay { meterPanel.strokeBorder(stroke, lineWidth: 1).allowsHitTesting(false) }
+            .frame(height: scale.size(40))
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 13)
-        .frame(width: 322)
-        .background(paper)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .frame(width: max(282, scale.size(282)))
+        .background(paper, in: shape)
+        .overlay(shape.strokeBorder(stroke.opacity(0.7), lineWidth: 0.5).allowsHitTesting(false))
         .foregroundStyle(ink)
-        .environment(\.audioTextScale, model.textScale)
-    }
-
-    private var saveStatus: String {
-        if let percent = model.recordingSavePercent { return "Сохраняем… \(percent)%" }
-        return model.captureBusy ? "Сохраняем…" : "Идёт запись"
-    }
-
-    private func timer(at atTime: Date) -> some View {
-        let time = clockLabel(model.recordingElapsed(at: atTime))
-        return Text(time).audioFont(.timer, weight: .semibold, monospacedDigits: true)
-            .accessibilityLabel("Длительность \(time)")
+        .environment(\.audioTextScale, scale)
     }
 }
 
 private struct CaptureMeter: View {
     let name: String
     let symbol: String
+    let scale: AudioTextScale
     let barPeak: Float
     let numberPeak: Float
 
     var body: some View {
         let ratio = (decibels(barPeak) + 60) / 60
         let nearPeak = numberPeak > 0.98
-        let level = nearPeak ? "Пик" : numberPeak == 0 ? "Нет сигнала" : "\(Int(decibels(numberPeak))) дБ"
-        VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Label(name, systemImage: symbol)
-                    .labelStyle(ActionLabelStyle())
-                    .audioFont(.callout, weight: .medium)
-                Spacer(minLength: 8)
-                Text(level)
-                    .audioFont(.caption, monospacedDigits: true)
-                    .foregroundStyle(nearPeak ? accent : secondary)
+        // Шкала обновляется быстрее усреднённой подписи. Первый пришедший
+        // звук показываем немедленно, даже до следующего замера для подсказки.
+        let silent = numberPeak == 0 && barPeak == 0
+        let level = nearPeak ? "Пик" : silent ? "Нет сигнала" :
+            "\(Int(decibels(numberPeak == 0 ? barPeak : numberPeak))) дБ"
+        HStack(spacing: 6) {
+            Image(systemName: symbol).frame(width: 16)
+            Text(name).frame(width: scale.size(78), alignment: .leading)
+            if silent || nearPeak {
+                Spacer(minLength: 0)
+                Text(level).foregroundStyle(nearPeak ? accent : secondary)
+            } else {
+                GeometryReader { geometry in
+                    Capsule().fill(stroke)
+                        .overlay(alignment: .leading) {
+                            Capsule().fill(barPeak > 0.55 ? accent : positive)
+                                .frame(width: geometry.size.width * ratio)
+                        }
+                }
+                .frame(height: 6)
             }
-            GeometryReader { geometry in
-                Capsule().fill(stroke)
-                    .overlay(alignment: .leading) {
-                        // The track follows live peaks. Text keeps the slower
-                        // reading from the capture engine so the dB stays legible.
-                        Rectangle().fill(barPeak > 0.55 ? accent : positive)
-                            .frame(width: geometry.size.width * ratio)
-                    }
-                    .clipShape(Capsule())
-            }
-            .frame(height: 5)
         }
+        .frame(height: scale.size(17))
+        .font(.system(size: scale.size(12), weight: .medium))
+        .help("\(name) · \(level)")
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(name)
         .accessibilityValue(level)

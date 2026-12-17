@@ -87,6 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         scaleChanges = model.$textScale.dropFirst().sink { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                if self.dictationPanel?.isVisible == true { self.refreshDictationPanel() }
                 for panel in [self.capture, self.meeting].compactMap({ $0 }) where panel.isVisible {
                     self.fitFloatingPanel(panel, screen: panel.screen)
                 }
@@ -570,7 +571,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc private func showCapture() {
         if capture == nil {
             let window = makeCapturePanel()
-            window.contentViewController = NSHostingController(rootView: CaptureView(model: model))
+            // Скрытие не останавливает захват. Команда в строке меню снова
+            // показывает этот же контроллер, в том числе при сохранении.
+            window.contentViewController = NSHostingController(rootView: CaptureView(model: model) { [weak window] in
+                window?.orderOut(nil)
+            })
             capture = window
         }
         if let capture { fitFloatingPanel(capture) }
@@ -638,9 +643,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         } else {
             recovery = nil
         }
-        panel.actionAreaHeight = recovery == nil ? 0 : DictationBadge.actionAreaHeight
+        panel.actionAreaHeight = recovery == nil ? 0 : DictationBadge.actionAreaHeight(model.textScale)
         panel.contentView = DictationBadgeHostingView(rootView: DictationBadge(
-            phase: dictation.phase, feedback: dictation.feedback, scale: model.textScale, recovery: recovery))
+            phase: dictation.phase, feedback: dictation.feedback, scale: model.textScale, recovery: recovery,
+            signal: { [weak self] in self?.dictation.signal ?? DictationSignal() }))
         positionDictationPanel(panel)
         panel.orderFrontRegardless()
         if dictation.phase == .idle && recovery == nil {
@@ -676,10 +682,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func makeCapturePanel() -> NSPanel {
-        let window = NSPanel(contentRect: .zero,
-                             styleMask: [.titled, .closable, .utilityWindow, .nonactivatingPanel],
+        let window = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                              backing: .buffered, defer: false)
-        window.title = "Audio2TXT"
+        window.backgroundColor = .clear
+        window.isOpaque = false
+        window.hasShadow = true
+        window.isMovableByWindowBackground = true
         window.setAccessibilityLabel("Запись Audio2TXT")
         configureFloatingPanel(window)
         return window

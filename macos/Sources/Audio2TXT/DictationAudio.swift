@@ -53,6 +53,14 @@ final class DictationCapture {
         self.onChunk = onChunk
     }
 
+    // Снимок читается только таймером открытой панели. Не отправляем
+    // каждый аудиобуфер в главный поток и не держим lock во время отрисовки.
+    var signal: DictationSignal {
+        lock.lock()
+        defer { lock.unlock() }
+        return chunker.signalHistory
+    }
+
     func start() throws {
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
@@ -118,7 +126,35 @@ struct DictationChunk {
     let trailingOverlap: Int
 }
 
+// Три секунды истории по 50 мс. Уровень берём из уже рассчитанной
+// энергии монофонического входа, включая тишину, которую распознаватель
+// отбрасывает. Таймер считает принятые отсчёты без повторов на стыках.
+struct DictationSignal {
+    static let columns = 60
+    private static let interval = DictationChunker.rate / 20
+    private(set) var levels: [Float] = []
+    private var frames = 0
+    private var peak: Float = 0
+    var elapsed: TimeInterval { Double(frames) / Double(DictationChunker.rate) }
+
+    mutating func append(energy: Float, count: Int) {
+        var left = count
+        while left > 0 {
+            let step = min(left, Self.interval - frames % Self.interval)
+            peak = max(peak, energy)
+            frames += step
+            left -= step
+            if frames % Self.interval == 0 {
+                if levels.count == Self.columns { levels.removeFirst() }
+                levels.append(peak)
+                peak = 0
+            }
+        }
+    }
+}
+
 struct DictationChunker {
+    private(set) var signalHistory = DictationSignal()
     static let rate = 16_000
     private static let leadingFrames = rate / 4
     private static let pauseFrames = rate * 3 / 5
@@ -144,6 +180,7 @@ struct DictationChunker {
         // survives the pause boundary. Shorter gaps also provide a safe cut
         // for long chunks near the model's normal decode window.
         let rmsSquared = samples.reduce(Float.zero) { $0 + $1 * $1 } / Float(samples.count)
+        signalHistory.append(energy: rmsSquared, count: samples.count)
         let signal = rmsSquared >= 0.000009
         let longerThanRetainedPause = previewedPause && silenceFrames >= Self.retainedPauseFrames
         if !signal && (speech.isEmpty || longerThanRetainedPause) {

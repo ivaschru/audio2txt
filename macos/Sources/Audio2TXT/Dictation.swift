@@ -89,6 +89,7 @@ final class Dictation: ObservableObject {
         let mode: DictationInsertion
         var fragments: [String] = []
         var capture: DictationCapture?
+        var finalSignal = DictationSignal()
         var pendingChunks = 0
         var pendingPastes = 0
         var inputClosed = false
@@ -122,6 +123,10 @@ final class Dictation: ObservableObject {
     @Published private(set) var assigningShortcut = false
     @Published private(set) var canInsert = AXIsProcessTrusted()
     var inProgress: Bool { phase != .idle }
+
+    // История принадлежит конкретному нажатию. Завершение старой сессии
+    // не может дорисовать волну поверх следующей диктовки.
+    var signal: DictationSignal { session?.capture?.signal ?? session?.finalSignal ?? DictationSignal() }
     var modelsAvailable: Bool {
         FileManager.default.fileExists(atPath: models.appendingPathComponent("ready").path)
     }
@@ -335,6 +340,7 @@ final class Dictation: ObservableObject {
             scheduleUnload()
             return
         }
+        session.finalSignal = capture.signal
         session.capture = nil
         phase = .recognizing
         capture.stop(flush: true) { [weak self, weak session] in

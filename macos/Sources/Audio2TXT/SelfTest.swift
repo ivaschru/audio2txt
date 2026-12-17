@@ -427,11 +427,28 @@ enum SelfTest {
             throw AppError.message("Горячая клавиша диктовки неверно обрабатывает отмену запуска или повторное нажатие.")
         }
 
+        // Полоски следуют за входным звуком, а не за порциями текста.
+        // После трёх секунд тишины прежняя речь должна уйти за левый край,
+        // хотя сам таймер продолжает учитывать и речь, и тишину.
+        let signal = Array(repeating: Float(0.1), count: 4_000)
+        var probe = DictationChunker(streaming: false)
+        _ = signal.withUnsafeBufferPointer { probe.append($0) }
+        guard probe.signalHistory.levels.count == 5,
+              probe.signalHistory.levels.allSatisfy({ $0 > 0 }) else {
+            throw AppError.message("Панель диктовки потеряла уровень входного звука.")
+        }
+        let pause = Array(repeating: Float.zero, count: 3 * DictationChunker.rate)
+        _ = pause.withUnsafeBufferPointer { probe.append($0) }
+        guard probe.signalHistory.levels.count == DictationSignal.columns,
+              probe.signalHistory.levels.allSatisfy({ $0 == 0 }),
+              probe.signalHistory.elapsed == 3.25 else {
+            throw AppError.message("Неверная длительность или история сигнала при паузе в диктовке.")
+        }
+
         // Live insertion can show stable words on a pause. A second silence
         // packet must stay with the phrase ending until speech resumes.
         var live = DictationChunker(streaming: true)
         let quiet = Array(repeating: Float.zero, count: 10_000)
-        let signal = Array(repeating: Float(0.1), count: 4_000)
         guard quiet.withUnsafeBufferPointer({ live.append($0) }) == nil,
               live.finish() == nil,
               signal.withUnsafeBufferPointer({ live.append($0) }) == nil,
@@ -495,13 +512,25 @@ enum SelfTest {
         let smallerDisplay = NSRect(x: 0, y: 0, width: 640, height: 400)
         for scale in AudioTextScale.allCases {
             let start = NSHostingController(rootView: DictationBadge(phase: .listening, feedback: nil, scale: scale))
+            let processing = NSHostingController(rootView: DictationBadge(phase: .recognizing, feedback: nil, scale: scale))
+            // При смене состояния сохраняем размеры панели. Иначе при повторном
+            // открытии из меню окно с прогрессом сдвинется относительно таймера.
+            func captureSize(saving: Bool) -> NSSize {
+                let card = CaptureCard(scale: scale, levels: MeterReading(), saving: saving,
+                                       percent: saving ? 47 : nil, elapsed: { _ in 38_888 }, hide: {}, stop: {})
+                return NSHostingController(rootView: card).view.fittingSize
+            }
+            guard start.view.fittingSize == processing.view.fittingSize,
+                  captureSize(saving: false) == captureSize(saving: true) else {
+                throw AppError.message("Размер плавающей панели меняется при распознавании или сохранении.")
+            }
             // The start and result use the same visible area, including at the
             // bottom or left edge where resizing would otherwise need clamping.
             for feedback in [Dictation.insertionFailureMessage, Dictation.partialInsertionFailureMessage] {
                 let result = NSHostingController(rootView: DictationBadge(
                     phase: .idle, feedback: feedback, scale: scale, recovery: .init(copy: {}, dismiss: {})))
                 guard start.view.fittingSize == result.view.fittingSize,
-                      result.view.fittingSize.height > DictationBadge.actionAreaHeight else {
+                      result.view.fittingSize.height > DictationBadge.actionAreaHeight(scale) else {
                     throw AppError.message("Подсказка диктовки меняет место или теряет область перетаскивания.")
                 }
             }
