@@ -1,6 +1,25 @@
 import AppKit
 import SwiftUI
 
+struct RecordingTitle: View {
+    let title: String
+    let renaming: Bool
+
+    var body: some View {
+        let label = Text(title).audioFont(.title, weight: .semibold).lineLimit(2)
+            .padding(.vertical, 4)
+        // Если скрыть выделенный заголовок только через opacity(0),
+        // AppKit может не нарисовать его после Escape.
+        // Пока открыт редактор, для расчёта высоты строки достаточно
+        // обычного текста. При выходе создаём выделяемый заголовок заново.
+        if renaming {
+            label
+        } else {
+            label.textSelection(.enabled).accessibilityAddTraits(.isHeader)
+        }
+    }
+}
+
 // У системного поля ввода область выделения расширяется при горизонтальной
 // прокрутке. В узком окне это сдвигало начало длинного названия на рамку.
 // Однострочный редактор в собственной области прокрутки сохраняет начало

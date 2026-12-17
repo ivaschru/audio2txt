@@ -30,6 +30,7 @@ struct MenuSmoke {
                 try await checkRowMenus()
                 try await checkAppShortcuts()
                 try await checkRenameField()
+                try await checkRenameCancellation()
                 print("Native menu smoke passed.")
                 exit(0)
             } catch {
@@ -77,12 +78,8 @@ struct MenuSmoke {
             window.orderFront(nil)
             defer { window.orderOut(nil) }
 
-            func findEditor(_ view: NSView) -> NSTextView? {
-                if let text = view as? NSTextView { return text }
-                return view.subviews.lazy.compactMap { findEditor($0) }.first
-            }
             host.layoutSubtreeIfNeeded()
-            guard let editor = findEditor(host), let layout = editor.layoutManager,
+            guard let editor = find(NSTextView.self, in: host), let layout = editor.layoutManager,
                   let container = editor.textContainer else { throw Failure("Поле названия не открыто.") }
             window.makeFirstResponder(editor)
             editor.selectAll(nil)
@@ -100,6 +97,75 @@ struct MenuSmoke {
                 throw Failure("При вводе поле не прокрутилось к концу названия.")
             }
         }
+    }
+
+    @MainActor
+    private static func find<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
+        if let match = view as? T { return match }
+        return view.subviews.lazy.compactMap { find(type, in: $0) }.first
+    }
+
+    @MainActor
+    private static func checkRenameCancellation() async throws {
+        let name = "Запись на iPhone"
+        var cancelled = false
+        func title(renaming: Bool) -> some View {
+            RecordingTitle(title: name, renaming: renaming)
+                .opacity(renaming ? 0 : 1)
+                .disabled(renaming)
+                .accessibilityHidden(renaming)
+                .overlay {
+                    if renaming {
+                        RenameField(title: .constant(name), save: {}, cancel: { cancelled = true })
+                    }
+                }
+                .foregroundStyle(.black)
+                .frame(width: 320, height: 64)
+                .background(.white)
+        }
+        let host = NSHostingView(rootView: title(renaming: false))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 64),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+
+        // Сбой воспроизводился при выделении текста до клика по карандашу.
+        // Простое выделение в уже открытом поле ввода его не вызывало.
+        host.layoutSubtreeIfNeeded()
+        guard let label = find(NSTextField.self, in: host), label.isSelectable else {
+            throw Failure("Название нельзя выделить перед переименованием.")
+        }
+        label.selectText(nil)
+        host.rootView = title(renaming: true)
+        host.layoutSubtreeIfNeeded()
+        guard let editor = find(NSTextView.self, in: host), window.makeFirstResponder(editor),
+              let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                            timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                            characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+                                            isARepeat: false, keyCode: 53) else {
+            throw Failure("Не удалось начать переименование.")
+        }
+        window.sendEvent(escape)
+        guard cancelled else { throw Failure("Escape не отменил переименование.") }
+        host.rootView = title(renaming: false)
+
+        // При ошибке строка и размеры поля оставались верными. Проверяем
+        // саму отрисовку на белом фоне без доступа к содержимому экрана.
+        for _ in 0..<20 {
+            try await Task.sleep(for: .milliseconds(25))
+            guard let restored = find(NSTextField.self, in: host), restored.isSelectable,
+                  restored.stringValue == name,
+                  let image = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { continue }
+            host.cacheDisplay(in: host.bounds, to: image)
+            for y in 0..<image.pixelsHigh {
+                for x in 0..<image.pixelsWide {
+                    if let pixel = image.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
+                       pixel.redComponent < 0.5 { return }
+                }
+            }
+        }
+        throw Failure("После Escape пропало исходное название.")
     }
 
     @MainActor
