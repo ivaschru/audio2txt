@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 @main
 struct Audio2TXTApp: App {
+    @UIApplicationDelegateAdaptor(ModelSessionDelegate.self) private var modelSessionDelegate
     @State private var library: Library
     @State private var recordingLink: UUID?
     @AppStorage("appearance") private var appearance = "system"

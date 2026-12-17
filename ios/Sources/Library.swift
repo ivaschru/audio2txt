@@ -239,7 +239,6 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
     private(set) var syncState: String?
     private var textSync: TextSyncPreferences?
     private(set) var modelActivity: ModelActivity?
-    @ObservationIgnored private var modelDownload: Task<Void, Error>?
     private(set) var modelsReady = false
     private(set) var speakerModelReady = false
     // Активный запрос отмечен в running. Когда он завершился, его цена
@@ -345,6 +344,15 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
             }
         }
         refreshModels()
+        // Один источник прогресса для карточки и настроек. Восстанавливаем
+        // его при запуске приложения, не дожидаясь открытия одного из экранов.
+        let downloads = ModelDownloads.shared
+        downloads.progress = { [weak self] state in self?.modelActivity = state }
+        downloads.finished = { [weak self] failure in
+            self?.refreshModels()
+            if let failure { self?.error = failure.localizedDescription }
+        }
+        downloads.restore()
         // An interruption ends the current take so the app always keeps what it
         // has already recorded. The next take can start as soon as the OS permits.
         interruption = NotificationCenter.default.addObserver(
@@ -602,7 +610,10 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         guard foreground != active else { return }
         foreground = active
         restartAutomaticSync()
-        if active { refreshBalance() }
+        if active {
+            ModelDownloads.shared.refreshProgress()
+            refreshBalance()
+        }
     }
 
     // A single response may cover both local and remote edits. Apply the
@@ -1023,50 +1034,18 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
     }
 
     func cancelModelDownload() {
-        modelDownload?.cancel()
+        ModelDownloads.shared.cancel()
     }
 
     @discardableResult
     func downloadModels(includeSpeakers: Bool = true) async -> Bool {
-        let installed = await installModels { [models] updates in
-            try await models.download(includeSpeakers: includeSpeakers, updates: updates)
+        // Только исходное нажатие в живой карточке ждёт разрешения на
+        // расшифровку. Восстановление после перезапуска ставит только модели.
+        await withCheckedContinuation { done in
+            ModelDownloads.shared.start(includeSpeakers: includeSpeakers) { installed in
+                done.resume(returning: installed)
+            }
         }
-        return installed && modelsReady && (!includeSpeakers || speakerModelReady)
-    }
-
-    // Оба экрана управляют одной попыткой. Возвращаем её исход отдельно от
-    // состояния диска, чтобы отмена у последнего файла не запустила расшифровку.
-    func installModels(_ install: @escaping @Sendable (AsyncStream<ModelActivity>.Continuation) async throws -> Void) async -> Bool {
-        guard modelDownload == nil else { return false }
-        modelActivity = ModelActivity()
-        // В карточке и настройках одно состояние. Медленный интерфейс
-        // пропускает промежуточные байты, но не накапливает очередь задач.
-        let (events, updates) = AsyncStream<ModelActivity>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        let display = Task {
-            for await state in events where state != modelActivity { modelActivity = state }
-        }
-        let download = Task { try await install(updates) }
-        modelDownload = download
-        let result = await withTaskCancellationHandler {
-            await download.result
-        } onCancel: {
-            download.cancel()
-        }
-        // Дожидаемся последнего события до сброса прогресса. Иначе после
-        // ошибки запоздалое обновление может навсегда выключить кнопку.
-        updates.finish()
-        await display.value
-        refreshModels()
-        modelActivity = nil
-        modelDownload = nil
-        // URLSession может вернуть URLError.cancelled вместо CancellationError.
-        // Скрываем только ошибку заведомо отменённой попытки.
-        guard !download.isCancelled else { return false }
-        if case .failure(let failure) = result {
-            error = failure.localizedDescription
-            return false
-        }
-        return true
     }
 
     func transcribe(_ item: Recording, speakers: Bool) async {
