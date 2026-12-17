@@ -96,7 +96,7 @@ if [[ -n "${AUDIO2TXT_PORTABLE_ENGINE:-}" ]]; then
             if [[ -f "$notice" ]]; then install -m 644 "$notice" "$engine/$directory/"; fi
         done
     done
-    install -m 644 Resources/EngineHost/{index.html,host.js,prepare.js} "$engine/"
+    install -m 644 Resources/EngineHost/{index.html,host.js,prepare.js,progress.mjs} "$engine/"
     # Descriptions of the Apple graphs are signed with the app. Their bulk
     # tensors stay in the model cache used by the existing downloader.
     graphs=NativeInference/graphs
