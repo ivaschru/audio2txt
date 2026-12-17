@@ -4,6 +4,39 @@ import Audio2TXTInference
 import AppKit
 import WebKit
 
+// У каждого этапа свои последние 32 замера в секундах на секунду аудио.
+// Например, длинная серия монологов не вытеснит замеры разделения голосов.
+// Эти данные относятся к скорости компьютера, в документ и синхронизацию
+// они не попадают. Разметка меняет нагрузку и на распознавание речи.
+@MainActor
+struct LocalProgressHistory {
+    let speakers: Bool
+    var defaults: UserDefaults = .standard
+
+    private var key: String {
+        #if arch(arm64)
+        let cpu = "arm64"
+        #else
+        let cpu = "x86_64"
+        #endif
+        return "localProgress.v1.\(cpu).\(speakers ? "speakers" : "speech")"
+    }
+
+    var samples: [String: [Double]] {
+        defaults.dictionary(forKey: key) as? [String: [Double]] ?? [:]
+    }
+
+    func append(_ sample: [String: Double]) {
+        // Пока шла расшифровка, могла завершиться другая. Читаем свежие
+        // значения и записываем их без пауз на основном потоке.
+        var updated = samples
+        for (stage, rate) in sample {
+            updated[stage] = Array(((updated[stage] ?? []) + [rate]).suffix(32))
+        }
+        defaults.set(updated, forKey: key)
+    }
+}
+
 @MainActor
 final class MacTranscriber: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     // Разные порты изолируют входные файлы в WebKit, но removeData
@@ -42,11 +75,14 @@ final class MacTranscriber: NSObject, WKScriptMessageHandler, WKNavigationDelega
     private static var cleanUp: Task<Void, Never>?
     private static var jobs = 0
     private let speakers: Bool
+    private let duration: TimeInterval?
+    private let history: LocalProgressHistory?
     private let progress: (String, Int) -> Void
     private var view: WKWebView?
     private var pending: CheckedContinuation<Data, Error>?
 
     static func transcribe(_ file: URL, models: URL, resources: URL, speakers: Bool, hotwords: String = "",
+                           duration: TimeInterval? = nil,
                            progress: @escaping (String, Int) -> Void) async throws -> Data {
         // Clear crash leftovers on first use, and never delete another
         // transcription's origin while it is still reading or writing files.
@@ -61,7 +97,7 @@ final class MacTranscriber: NSObject, WKScriptMessageHandler, WKNavigationDelega
         let server = try EngineLocalServer(resources: resources, models: models, audio: file)
         defer { server.stop() }
         let page = try await server.start()
-        let engine = MacTranscriber(speakers: speakers, progress: progress)
+        let engine = MacTranscriber(speakers: speakers, duration: duration, progress: progress)
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await engine.load(page, models: models, hotwords: hotwords)
@@ -79,8 +115,12 @@ final class MacTranscriber: NSObject, WKScriptMessageHandler, WKNavigationDelega
         }
     }
 
-    private init(speakers: Bool, progress: @escaping (String, Int) -> Void) {
+    private init(speakers: Bool, duration: TimeInterval?, progress: @escaping (String, Int) -> Void) {
         self.speakers = speakers
+        self.duration = duration
+        // Длительность из карточки есть только в библиотеке. Проверки
+        // через --transcribe-local не читают и не обучают профиль пользователя.
+        self.history = duration.map { _ in LocalProgressHistory(speakers: speakers) }
         self.progress = progress
     }
 
@@ -147,8 +187,10 @@ final class MacTranscriber: NSObject, WKScriptMessageHandler, WKNavigationDelega
               let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
         switch type {
         case "ready":
-            view?.evaluateJavaScript("window.runAudio2TXT(\(speakers ? "true" : "false")); undefined") { [weak self] _, error in
-                if let error { self?.complete(.failure(error)) }
+            view?.callAsyncJavaScript("window.runAudio2TXT(speakers, history, duration);",
+                arguments: ["speakers": speakers, "history": history?.samples ?? [:], "duration": duration ?? 0],
+                in: nil, in: .page) { [weak self] result in
+                if case .failure(let error) = result { self?.complete(.failure(error)) }
             }
         case "progress":
             if let label = body["label"] as? String, let percent = body["percent"] as? Int {
@@ -157,6 +199,11 @@ final class MacTranscriber: NSObject, WKScriptMessageHandler, WKNavigationDelega
         case "result":
             do {
                 let data = try JSONSerialization.data(withJSONObject: body["document"] ?? [:])
+                // Измерения приходят отдельно от текста только при успехе.
+                // Если уже обработали отмену, поздний ответ не учитываем.
+                if pending != nil, let timing = body["timing"] as? [String: Double] {
+                    history?.append(timing)
+                }
                 complete(.success(data))
             } catch {
                 complete(.failure(error))

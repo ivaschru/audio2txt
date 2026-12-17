@@ -1069,7 +1069,8 @@ final class Library: ObservableObject {
                 // The system WebKit process owns the WASM modules. It reads
                 // disk-backed audio from this job only, even with the UI closed.
                 data = try await MacTranscriber.transcribe(file, models: models,
-                    resources: engine, speakers: speakers, hotwords: dictionary.hotwords) { [weak self] stage, percent in
+                    resources: engine, speakers: speakers, hotwords: dictionary.hotwords,
+                    duration: item.duration) { [weak self] stage, percent in
                     let message = "\(percent)% · \(stage)"
                     if self?.working[item.id] != message { self?.working[item.id] = message }
                 }
