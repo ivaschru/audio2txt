@@ -212,7 +212,7 @@ struct TranscriptPanel: View {
             Text(error).foregroundStyle(accent).audioFont(.caption)
         }
         if history.conflict == true, let remote {
-            compareButton("Есть правки с другого устройства", .conflict, remote, history.disputed)
+            compareButton("Сравнить версии расшифровки", .conflict, remote, history.disputed)
         } else if let preview = history.preview {
             compareButton("Новая расшифровка готова", .preview, preview.withCabinetVersion(1), nil)
         } else if let legacy = item.legacyAlternative(owner) {
@@ -297,7 +297,7 @@ private enum ComparisonKind: String {
     case preview = "Новая расшифровка"
     case original = "Исходная расшифровка"
     case previous = "Предыдущая версия"
-    case conflict = "Правки с другого устройства"
+    case conflict = "Версия из кабинета"
     case legacy = "Сохранённый текст на Mac"
 }
 
@@ -501,13 +501,13 @@ private struct TranscriptSheet: View {
     }
 
     @ViewBuilder private func comparison(_ mode: ComparisonKind, other: Transcript, conflicts: [Int]?) -> some View {
-        Text(mode.rawValue).font(.title3.bold())
+        Text(mode == .conflict ? "Сравнение расшифровок" : mode.rawValue).font(.title3.bold())
         if let conflicts {
-            Text("Отметьте реплики, которые хотите взять с другого устройства. Остальные правки уже объединены.")
+            Text("Отметьте реплики, которые хотите взять из кабинета. Остальные правки уже объединены.")
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     ForEach(conflicts, id: \.self) { i in
-                        Toggle("Взять правку с другого устройства", isOn: Binding(
+                        Toggle("Взять версию из кабинета", isOn: Binding(
                             get: { selected.contains(i) }, set: { value in
                                 if value { selected.insert(i) } else { selected.remove(i) }
                             }))
@@ -541,7 +541,10 @@ private struct TranscriptSheet: View {
 
     private func column(_ title: String, _ text: Transcript) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(title).font(.headline)
+            HStack {
+                Text(title).font(.headline)
+                Text("· Реплик: \(text.cues.count)").foregroundStyle(secondary)
+            }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     ForEach(text.cues.indices, id: \.self) { i in cue(text, i) }

@@ -103,6 +103,28 @@ struct Item: Codable, Identifiable {
         reconcileMetadata(entry, owner: owner)
     }
 
+    // 1.6.2 могла принять новую машинную разбивку за конкурирующую
+    // правку и сама пометить старую как manual. В отличие от writeText,
+    // в этом случае нет оригинала, сохранённого перед первым вводом.
+    // Требуем точного воспроизведения ОБЕИХ версий из исходных фрагментов,
+    // включая время, границы, метки и имена. Сравнения слов недостаточно.
+    mutating func resolveMachineGrouping(_ owner: String) {
+        var h = history(owner)
+        guard h.conflict == true, h.disputed == nil, h.original == nil,
+              links[owner]?.documentVersion == 0, localEdited != true, let raw = localText,
+              let edit = pendingEdits?[owner], edit.baseDocumentVersion == 0,
+              let queued = edit.document, let remote = cachedDocument(owner)?.editable,
+              raw.editable.submitted.matches(remote),
+              queued.matches(Transcript(speakers: raw.speakers, cues: raw.joinedCues(legacyGrouping: true)))
+        else { return }
+
+        // Оставляем исходные фрагменты и ответ кабинета. Убираем только документ
+        // из очереди, чтобы не отправить старую разбивку как ручную правку.
+        clearTextEdit(owner)
+        h.conflict = nil
+        putHistory(h, owner)
+    }
+
     mutating func apply(_ result: CloudDocument, owner: String, sent: Transcript? = nil) {
         let entry = result.entry
         // Reconcile before replacing the last common snapshot. After this
@@ -118,6 +140,7 @@ struct Item: Codable, Identifiable {
         recordingSource = entry.recordingSource ?? recordingSource
         cabinetTexts[owner] = result.document
         detachedCabinetVersions?.removeValue(forKey: owner)
+        resolveMachineGrouping(owner)
         removedCabinetOwners?.remove(owner)
         // Sync can return an earlier transcript while a new job is pending.
         // Only the matching result retires that job.
@@ -281,7 +304,15 @@ final class Library: ObservableObject {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             let library = root.appendingPathComponent("library.json")
             if FileManager.default.fileExists(atPath: library.path) {
-                items = try JSONDecoder().decode([Item].self, from: Data(contentsOf: library))
+                var loaded = try JSONDecoder().decode([Item].self, from: Data(contentsOf: library))
+                // У уже полученной версии курсор синхронизации не изменится.
+                // Перепроверяем конфликт сразу при загрузке без запросов и записи на диск.
+                for i in loaded.indices {
+                    for (key, history) in loaded[i].histories ?? [:] where history.conflict == true {
+                        loaded[i].resolveMachineGrouping(key)
+                    }
+                }
+                items = loaded
                 cursors.load(in: root)
             }
         } catch { failure = "Не удалось открыть библиотеку. \(error.localizedDescription)" }

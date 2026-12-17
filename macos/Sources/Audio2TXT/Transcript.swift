@@ -100,8 +100,14 @@ extension Transcript {
     }
 
     var joinedCues: [Cue] {
+        joinedCues(legacyGrouping: false)
+    }
+
+    // Только для распознавания автоматически созданных черновиков старого Mac.
+    // Общая сборка текста и времён не расходится между чтением и восстановлением.
+    func joinedCues(legacyGrouping: Bool) -> [Cue] {
         if editedInCabinet { return cues }
-        return readingParagraphs.map { paragraph in
+        return paragraphs(legacyGrouping: legacyGrouping).map { paragraph in
             let parts = paragraph.cues
             let first = parts[parts.startIndex]
             // В отдельной реплике сохраняем исходное форматирование, включая
@@ -113,7 +119,18 @@ extension Transcript {
         }
     }
 
-    var readingParagraphs: [ReadingParagraph] {
+    var readingParagraphs: [ReadingParagraph] { paragraphs(legacyGrouping: false) }
+
+    // До 1.6.3 соединяли только предлог в монологе и учитывали конец
+    // непосредственного соседа, даже если раньше была более длинная реплика.
+    private func joinsLegacyPreposition(_ index: Int, monologue: Bool) -> Bool {
+        let left = cues[index], gap = cues[index + 1], right = cues[index + 2]
+        return monologue && left.end <= gap.start && gap.end <= right.start &&
+            right.speaker == left.speaker && right.start - left.end <= 3000 &&
+            Self.prepositions.contains(gap.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    private func paragraphs(legacyGrouping: Bool) -> [ReadingParagraph] {
         // После ручной правки нет надёжного способа отличить намеренное
         // деление от границы распознавания. Уважаем разбивку всего документа.
         if editedInCabinet {
@@ -146,8 +163,8 @@ extension Transcript {
                 if speaker == next.speaker, next.start - current.end <= 3_000 { continue }
                 if nextIndex + 1 < cues.endIndex,
                    next.speaker?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true,
-                   latestEnd <= next.start,
-                   Self.continuesPhrase(current, next, cues[nextIndex + 1], monologue: singleSpeaker) {
+                   legacyGrouping ? joinsLegacyPreposition(index, monologue: singleSpeaker) :
+                    (latestEnd <= next.start && Self.continuesPhrase(current, next, cues[nextIndex + 1], monologue: singleSpeaker)) {
                     // Пустая метка остаётся в исходном срезе. Если слово
                     // завершает фразу, на следующем шаге закрываем срез.
                     if !next.text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(".") {
