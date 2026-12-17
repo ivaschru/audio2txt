@@ -31,6 +31,7 @@ struct MenuSmoke {
                 try await checkAppShortcuts()
                 try await checkRenameField()
                 try await checkRenameCancellation()
+                try await checkAddedRecording()
                 print("Native menu smoke passed.")
                 exit(0)
             } catch {
@@ -103,6 +104,63 @@ struct MenuSmoke {
     private static func find<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
         if let match = view as? T { return match }
         return view.subviews.lazy.compactMap { find(type, in: $0) }.first
+    }
+
+    @MainActor
+    private static func checkAddedRecording() async throws {
+        // Длинная библиотека в небольшом окне. В первой строке важна
+        // видимость и заголовка, и нижней строки с длительностью.
+        var ids = (0..<30).map { _ in UUID() }
+        func list(addedID: UUID?, status: String = "") -> some View {
+            let snapshot = ids
+            return RecordingList(addedID: addedID) {
+                ForEach(snapshot, id: \.self) { id in
+                    Text("Длинное название записи\nиз файла\n58:55 " + (id == addedID ? status : ""))
+                        .frame(height: 80)
+                }
+            }
+        }
+        let host = NSHostingView(rootView: list(addedID: nil))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 260, height: 230),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+        host.layoutSubtreeIfNeeded()
+        guard let table = find(NSTableView.self, in: host) else {
+            throw Failure("Не найден список записей.")
+        }
+        // Сначала скрыта только часть верхней строки, затем пользователь
+        // ушёл далеко вниз. В обоих случаях новая запись должна быть видна.
+        for offsetBeforeImport in [CGFloat(40), CGFloat(800)] {
+            table.scroll(NSPoint(x: 0, y: offsetBeforeImport))
+            guard table.visibleRect.minY > 0 else { throw Failure("Список не прокрутился.") }
+            let added = UUID()
+            ids.insert(added, at: 0)
+            host.rootView = list(addedID: added)
+            // SwiftUI применяет изменения строк асинхронно. Ждём именно
+            // новую строку, а не кадр, оставшийся от предыдущего списка.
+            for _ in 0..<40 {
+                try await Task.sleep(for: .milliseconds(25))
+                if table.numberOfRows == ids.count && table.visibleRect.minY <= table.rect(ofRow: 0).minY { break }
+            }
+            let row = table.rect(ofRow: 0)
+            guard table.numberOfRows == ids.count, table.visibleRect.minY <= row.minY,
+                  row.maxY <= table.visibleRect.maxY else {
+                throw Failure("После импорта часть записи за границей списка. \(row), \(table.visibleRect)")
+            }
+
+            // После импорта можно уйти к другой записи. Процент обработки
+            // в новой строке не должен возвращать список наверх.
+            table.scrollRowToVisible(12)
+            let offset = table.visibleRect.minY
+            host.rootView = list(addedID: added, status: "22%")
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(100))
+            guard offset > 0, table.visibleRect.minY == offset else {
+                throw Failure("Изменение статуса сбросило ручную прокрутку.")
+            }
+        }
     }
 
     @MainActor

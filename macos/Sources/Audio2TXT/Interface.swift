@@ -320,7 +320,7 @@ struct LibraryView: View {
             }.padding(.horizontal, 16).padding(.vertical, 15)
             // Нативный список принимает горизонтальный жест трекпада,
             // сохраняя вертикальную прокрутку и выбор записи кнопкой.
-            List {
+            RecordingList(addedID: model.lastAddedID) {
                 ForEach(model.visibleItems) { item in
                     Button { model.selected = item.id } label: {
                         VStack(alignment: .leading, spacing: 5) {
@@ -362,9 +362,6 @@ struct LibraryView: View {
                     }
                 }
             }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .defaultScrollAnchor(.top)
             if !model.recentlyRemoved.isEmpty {
                 Button { showRecentlyRemoved = true } label: {
                     // ActionFace draws the hover background and defines the hit

@@ -168,6 +168,9 @@ extension AVAudioPlayer: LibraryAudioPlayer {}
 @MainActor
 final class Library: ObservableObject {
     @Published private(set) var items: [Item] = []
+    // Выбор меняется и при удалении, клике или синхронизации. Прокрутку
+    // запрашиваем отдельно, только после добавления локальной записи.
+    @Published private(set) var lastAddedID: UUID?
     @Published var selected: UUID? { didSet { if oldValue != selected { resetPlayer() } } }
     @Published private(set) var account: CloudAccount?
     @Published private(set) var balanceTime: String?
@@ -897,11 +900,16 @@ final class Library: ObservableObject {
             let text = started.formatted(.dateTime.day().month(.abbreviated).hour().minute().locale(Locale(identifier: "ru")))
             let item = Item(id: id, title: "Запись на Mac · \(text)", created: started,
                             duration: result.duration, audioFile: "mix.m4a", sourceAccountID: recordingOwner)
-            try transaction { $0.append(item) }
-            selected = id
+            try addRecording(item)
         } catch {
             failure = "Не удалось завершить запись. \(error.localizedDescription)\n\(capture.directory.path)"
         }
+    }
+
+    private func addRecording(_ item: Item) throws {
+        try transaction { $0.append(item) }
+        selected = item.id
+        lastAddedID = item.id
     }
 
     func importAudio() async {
@@ -932,8 +940,7 @@ final class Library: ObservableObject {
             try files.copyItem(at: source, to: directory.appendingPathComponent(name))
             let item = Item(id: id, title: source.deletingPathExtension().lastPathComponent,
                             duration: metadata.duration, audioFile: name, sourceAccountID: owner)
-            try transaction { $0.append(item) }
-            selected = id
+            try addRecording(item)
         } catch {
             // This folder belongs to the failed import; without an index entry
             // nobody could reopen the partial copy or remove it from the UI.
