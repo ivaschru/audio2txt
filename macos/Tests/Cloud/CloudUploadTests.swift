@@ -177,3 +177,195 @@ final class CloudUploadTests: XCTestCase {
         }
     }
 }
+
+// Проверяем весь обмен с временной библиотекой. URLProtocol перехватывает
+// также баланс и профиль, поэтому тест не зависит от входа и доступности сети.
+extension CloudUploadTests {
+    private var tail: Transcript {
+        Transcript(speakers: ["a": "Анна"], cues: [
+            .init(start: 100, end: 210, speaker: "a", text: "Начало."),
+            .init(start: 978, end: 1011, speaker: "a", text: "Конец.")
+        ])
+    }
+
+    private func queuedCard() -> Item {
+        var row = Item(title: "Первая", duration: 1.011, audioFile: "mix.m4a", sourceAccountID: account.accountId)
+        row.links[account.accountId] = .init(id: "one", version: 1, audio: false,
+                                             documentVersion: 0, hasTranscript: false)
+        row.offerRecognition(tail, key: account.accountId)
+        return row
+    }
+
+    private func library(_ root: URL, rows: [Item], reply: @escaping (URLRequest) -> UploadProtocol.Reply) throws -> Library {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        try JSONEncoder().encode(rows).write(to: root.appendingPathComponent("library.json"))
+        let cloud = client { request in
+            switch request.url!.lastPathComponent {
+            case "balance": return .http(200, #"{"availableTime":"5 мин"}"#)
+            case "preferences": return .http(404, "{}") // Сервер без настроек. Не меняем UserDefaults.
+            case "library": return .http(200, #"{"entries":[],"removedIds":[],"nextCursor":"a","hasMore":false,"reset":false}"#)
+            default: return reply(request)
+            }
+        }
+        return Library(libraryRoot: root, session: (cloud, account))
+    }
+
+    private func entry(_ id: String, ready: Bool) -> String {
+        #"{"id":"\#(id)","title":"Тест","duration":1000,"created":100,"version":\#(ready ? 2 : 1),"documentVersion":0,"hasTranscript":\#(ready),"audio":false}"#
+    }
+
+    private func document(_ id: String) -> String {
+        #"{"entry":\#(entry(id, ready: true)),"document":{"speakers":{"a":"Анна"},"cues":[{"start":100,"end":210,"speaker":"a","text":"Начало."},{"start":978,"end":1000,"speaker":"a","text":"Конец."}]}}"#
+    }
+
+    func testFirstSyncFitsCardAndPreservesOriginal() async throws {
+        // В старом индексе отсутствует длительность сервера, в новом она
+        // уже известна. Вместе с обоими путями проверяем оба вида запуска.
+        for automatic in [true, false] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            var row = queuedCard()
+            if !automatic { row.links[account.accountId]?.durationMs = 1000 }
+            var requests = [String]()
+            weak var active: Library?
+            let model = try library(root, rows: [row]) { [self] request in
+                XCTAssertNotNil(active?.syncStartedAt)
+                XCTAssertEqual(active?.syncBusy, true)
+                XCTAssertEqual(request.url?.lastPathComponent, "one")
+                requests.append(request.httpMethod!)
+                if request.httpMethod == "PATCH" {
+                    do {
+                        // URLSession может передать JSON в виде потока.
+                        let body: Any
+                        if let data = request.httpBody { body = try JSONSerialization.jsonObject(with: data) }
+                        else {
+                            let stream = try XCTUnwrap(request.httpBodyStream)
+                            stream.open()
+                            defer { stream.close() }
+                            body = try JSONSerialization.jsonObject(with: stream, options: [])
+                        }
+                        let patch = try XCTUnwrap(body as? [String: Any])
+                        XCTAssertEqual(patch["version"] as? Int, 1)
+                        let data = try JSONSerialization.data(withJSONObject: XCTUnwrap(patch["document"]))
+                        let text = try JSONDecoder().decode(Transcript.self, from: data)
+                        XCTAssertEqual(text.cues.map(\.start), [100, 978])
+                        XCTAssertEqual(text.cues.map(\.end), [210, 1000])
+                        XCTAssertEqual(text.cues.map(\.text), tail.cues.map(\.text))
+                        XCTAssertEqual(text.cues.map(\.speaker), tail.cues.map(\.speaker))
+                    } catch { XCTFail("Не удалось проверить PATCH: \(error)") }
+                    return .http(200, entry("one", ready: true))
+                }
+                if requests.count == 1 { return .http(200, #"{"entry":\#(entry("one", ready: false))}"#) }
+                return .http(200, document("one"))
+            }
+            active = model
+            XCTAssertNil(model.syncStartedAt)
+            await model.synchronize(automatic: automatic)
+            XCTAssertEqual(requests, automatic ? ["GET", "PATCH", "GET"] : ["PATCH", "GET"])
+            XCTAssertNil(model.syncStartedAt)
+            XCTAssertFalse(model.syncBusy)
+            XCTAssertNil(model.syncProblem)
+            let saved = try XCTUnwrap(Library(libraryRoot: root, restoreAccount: false).activeItem)
+            XCTAssertNil(saved.sendableEdit(account.accountId))
+            XCTAssertNotEqual(saved.history(account.accountId).conflict, true)
+            XCTAssertEqual(saved.links[account.accountId]?.durationMs, 1000)
+            XCTAssertEqual(saved.localText, tail)
+            XCTAssertEqual(saved.workingText(account.accountId)?.cues.last?.end, 1000)
+        }
+    }
+
+    func testRejectedEditDoesNotBlockAnotherRecording() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var first = queuedCard()
+        first.links[account.accountId]?.durationMs = 1000
+        let second = Item(title: "Вторая", duration: 1, localText: tail.fittingCard(1000), sourceAccountID: account.accountId)
+        var reject = true
+        var methods = [String]()
+        let model = try library(root, rows: [first, second]) { [self] request in
+            methods.append(request.httpMethod!)
+            let id = request.url!.lastPathComponent
+            switch request.httpMethod {
+            case "PATCH":
+                XCTAssertEqual(id, "one")
+                if reject { return .http(422, #"{"error":"Проверьте реплику."}"#) }
+                return .http(200, entry(id, ready: true))
+            case "PUT":
+                XCTAssertEqual(id, second.id.uuidString.lowercased())
+                return .http(200, entry("two", ready: true))
+            default: return .http(200, document(id))
+            }
+        }
+        await model.synchronize(automatic: true)
+        XCTAssertEqual(methods, ["PATCH", "PUT", "GET"])
+        XCTAssertNil(model.syncStartedAt)
+        XCTAssertNil(model.failure)
+        XCTAssertEqual(model.syncProblem, "Первая — Проверьте реплику.")
+        let saved = Library(libraryRoot: root, restoreAccount: false)
+        XCTAssertEqual(saved.items.first { $0.id == first.id }?.sendableEdit(account.accountId)?.document, tail)
+        XCTAssertEqual(saved.items.first { $0.id == second.id }?.links[account.accountId]?.hasTranscript, true)
+        reject = false
+        await model.synchronize()
+        XCTAssertEqual(methods, ["PATCH", "PUT", "GET", "PATCH", "GET"])
+        XCTAssertNil(model.syncProblem)
+        XCTAssertNil(model.syncStartedAt)
+        XCTAssertFalse(model.syncBusy)
+    }
+
+    func testSyncCancellationAndSingleTransfer() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let row = queuedCard()
+        weak var active: Library?
+        var automatic: Task<Void, Never>?
+        var methods = [String]()
+        let model = try library(root, rows: [row]) { [self] request in
+            methods.append(request.httpMethod!)
+            XCTAssertEqual(active?.syncBusy, true)
+            if let task = automatic {
+                // Отмена при сворачивании должна погасить индикатор, не
+                // показывая ошибку и не подтверждая неотправленный текст.
+                XCTAssertNotNil(active?.syncStartedAt)
+                task.cancel()
+            } else {
+                XCTAssertNil(active?.syncStartedAt)
+            }
+            if request.httpMethod == "PATCH" { return .http(200, entry("one", ready: true)) }
+            if methods.contains("PATCH") { return .http(200, document("one")) }
+            return .http(200, #"{"entry":\#(entry("one", ready: false))}"#)
+        }
+        active = model
+        automatic = Task { await model.synchronize(automatic: true) }
+        await automatic?.value
+        automatic = nil
+        XCTAssertEqual(methods, ["GET"])
+        XCTAssertNil(model.syncStartedAt)
+        XCTAssertNil(model.syncProblem)
+        XCTAssertFalse(model.syncBusy)
+        XCTAssertEqual(model.activeItem?.sendableEdit(account.accountId)?.document, tail)
+        await model.sendText(row)
+        XCTAssertEqual(methods, ["GET", "GET", "PATCH", "GET"])
+        XCTAssertNil(model.syncStartedAt)
+        XCTAssertFalse(model.syncBusy)
+        XCTAssertNil(model.activeItem?.sendableEdit(account.accountId))
+    }
+
+    func testFittingPreservesWordsAndConcurrentChanges() throws {
+        // Полностью вышедшую за край реплику нельзя укоротить до нуля
+        // или выбросить. При ошибке она нужна для ручного исправления.
+        XCTAssertEqual(tail.fittingCard(978), tail)
+        let owner = account.accountId
+        let saved = try JSONDecoder().decode(CloudDocument.self, from: Data(document("one").utf8))
+        var lostReply = queuedCard()
+        lostReply.apply(saved, owner: owner)
+        XCTAssertNil(lostReply.sendableEdit(owner))
+        XCTAssertNil(lostReply.history(owner).conflict)
+
+        var changed = queuedCard()
+        let newText = tail.replacing(1, with: .init(start: 978, end: 1011, speaker: "a", text: "Продолжение."))
+        changed.writeText(newText, key: owner)
+        changed.apply(saved, owner: owner, sent: tail.fittingCard(1000))
+        XCTAssertEqual(changed.sendableEdit(owner)?.document?.cues.last?.text, "Продолжение.")
+        XCTAssertNotEqual(changed.history(owner).conflict, true)
+    }
+}

@@ -263,13 +263,9 @@ struct LibraryView: View {
     }
 
     private var syncButton: some View {
-        Button("Синхронизировать", systemImage: "arrow.trianglehead.clockwise") {
+        LibrarySyncButton(startedAt: model.syncStartedAt, busy: model.syncBusy, problem: model.syncProblem) {
             Task { await model.synchronize() }
         }
-        .buttonStyle(ActionButtonStyle(.secondary))
-        .fixedSize(horizontal: true, vertical: false)
-        .disabled(model.syncBusy)
-        .help("Синхронизировать данные и проверить облачные расшифровки")
     }
 
     private func accountMenu(_ account: CloudAccount) -> some View {
@@ -641,6 +637,56 @@ struct LibraryView: View {
                                   : "Выберите обработку на Mac или в облаке Audio2TXT."))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+}
+
+// Индикатор находится внутри общей метки кнопки. В обеих компоновках
+// панели меняется только значок, а ширина надписи остаётся прежней.
+struct LibrarySyncButton: View {
+    let startedAt: Date?
+    let busy: Bool
+    var problem: String? = nil
+    let action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var arrow: Image { Image(systemName: "arrow.trianglehead.clockwise") }
+
+    private var hint: String {
+        if startedAt != nil { return "Идёт синхронизация" }
+        if let problem { return "Синхронизация не завершена. \(problem)" }
+        return "Синхронизировать данные и проверить облачные расшифровки"
+    }
+
+    var body: some View {
+        Button(action: action) {
+            Label {
+                Text("Синхронизировать")
+            } icon: {
+                if let startedAt {
+                    if reduceMotion {
+                        Image(systemName: "hourglass").foregroundStyle(accent)
+                    } else {
+                        // Обновляем только стрелку. Отсчёт от начала обмена
+                        // сохраняет угол при изменении ширины окна. В покое
+                        // TimelineView исчезает вместе с подпиской на кадры.
+                        TimelineView(.animation(minimumInterval: 1 / 30)) { frame in
+                            let turns = frame.date.timeIntervalSince(startedAt) / 0.8
+                            arrow.foregroundStyle(accent).rotationEffect(.degrees(turns * 360))
+                        }
+                    }
+                } else if problem != nil {
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(accent)
+                } else {
+                    arrow
+                }
+            }
+        }
+        .buttonStyle(ActionButtonStyle(.secondary))
+        .fixedSize(horizontal: true, vertical: false)
+        .disabled(busy)
+        .accessibilityLabel(startedAt == nil ? "Синхронизировать" : "Идёт синхронизация")
+        .accessibilityHint(hint)
+        .help(hint)
     }
 }
 
