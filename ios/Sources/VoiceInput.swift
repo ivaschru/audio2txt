@@ -506,7 +506,7 @@ extension VoiceInput {
         input.text = "Привет!"
         input.selectedRange = NSRange(location: 7, length: 0)
         var cancellations = 0
-        var document = UUID()
+        var document: UUID? = UUID()
         let key = DictationEditKey(document: { document }, deleteBackward: { input.deleteBackward() },
                                    cancelPhrase: { cancellations += 1 })
         func tap(_ label: String) throws {
@@ -538,10 +538,19 @@ extension VoiceInput {
         let erase = key.view.arrangedSubviews[0] as! UIButton
         input.text = String(repeating: "а", count: 60)
         input.selectedRange = NSRange(location: 60, length: 0)
-        erase.sendActions(for: .touchDown)
+        // Проверяем результат синхронно, до отпускания и первого тика.
+        // Проверка только итоговой длины пропустила бы задержку при нажатии.
+        func pressDelete() throws {
+            let before = input.text.count
+            erase.sendActions(for: .touchDown)
+            guard input.text.count == before - 1 else {
+                throw AppError.message("При касании ⌫ должен исчезнуть один символ.")
+            }
+        }
+        try pressDelete()
         erase.sendActions(for: .touchUpInside)
         guard input.text.count == 59 else { throw AppError.message("Короткое нажатие ⌫.") }
-        erase.sendActions(for: .touchDown)
+        try pressDelete()
         // На холодном старте симулятора главный поток может быть занят
         // созданием окна. Ждём именно серию, а не точное время анимации.
         let deadline = ContinuousClock.now + .seconds(5)
@@ -554,19 +563,36 @@ extension VoiceInput {
         try await Task.sleep(for: .milliseconds(200))
         guard input.text.count == length else { throw AppError.message("Лишнее удаление при отпускании.") }
         for action in [UIControl.Event.touchDragExit, .touchCancel, .touchUpOutside] {
-            erase.sendActions(for: .touchDown)
+            try pressDelete()
+            let afterPress = input.text.count
             erase.sendActions(for: action)
             try await Task.sleep(for: .milliseconds(500))
-            guard input.text.count == length else { throw AppError.message("Удаление после отмены жеста.") }
+            if action == .touchDragExit {
+                // Палец вернулся и отпустил клавишу после остановки повтора.
+                erase.sendActions(for: .touchUpInside)
+            }
+            guard input.text.count == afterPress else { throw AppError.message("Удаление после отмены жеста.") }
         }
-        erase.sendActions(for: .touchDown)
+        try pressDelete()
+        let beforeCancel = input.text.count
         key.showCancel(true)
         key.showCancel(false)
-        erase.sendActions(for: .touchDown)
+        try await Task.sleep(for: .milliseconds(500))
+        guard input.text.count == beforeCancel else { throw AppError.message("Повтор после смены режима.") }
+        try pressDelete()
+        let beforeSwitch = input.text.count
         document = UUID()
         try await Task.sleep(for: .milliseconds(550))
         erase.sendActions(for: .touchUpInside)
-        guard input.text.count == length else { throw AppError.message("Повтор после отмены или смены поля.") }
+        guard input.text.count == beforeSwitch else { throw AppError.message("Повтор после смены поля.") }
+        document = nil
+        try pressDelete()
+        let withoutDocument = input.text.count
+        try await Task.sleep(for: .milliseconds(500))
+        erase.sendActions(for: .touchUpInside)
+        guard input.text.count == withoutDocument else { throw AppError.message("Повтор без идентификатора поля.") }
+        try tap("Удалить символ")
+        guard input.text.count == withoutDocument - 1 else { throw AppError.message("Активация ⌫ без касания.") }
     }
 
     /// Exercise the real PCM converter and decoder with a synthetic voice.

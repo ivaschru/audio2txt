@@ -10,8 +10,9 @@ final class DictationEditKey {
     let view: UIStackView
 
     private var repeatTask: Task<Void, Never>?
-    private var heldDocument: UUID?
-    private var suppressTap = false
+    // Удаление уже произошло при касании. Даже если повтор прервали
+    // сменой поля или выходом за кнопку, отпускание не является новым вводом.
+    private var deletedOnTouchDown = false
     private let document: () -> UUID?
     private let deleteBackward: () -> Void
 
@@ -29,7 +30,7 @@ final class DictationEditKey {
             // После завершения жеста снаружи уже не придёт touchUpInside.
             // Следующая активация VoiceOver должна сработать без touchDown.
             self?.stopDeleting()
-            self?.suppressTap = false
+            self?.deletedOnTouchDown = false
         }, for: [.touchUpOutside, .touchCancel])
         cancel.setImage(UIImage(systemName: "xmark"), for: .normal)
         cancel.accessibilityLabel = "Отменить фразу"
@@ -39,11 +40,15 @@ final class DictationEditKey {
 
     private func startHolding() {
         stopDeleting()
-        suppressTap = false
-        // Без устойчивого идентификатора оставляем одиночное нажатие.
-        // Повтор не должен перейти в поле, которое открылось за время паузы.
-        guard let id = document() else { return }
-        heldDocument = id
+        deletedOnTouchDown = true
+        // Ставим повтор в очередь до вызова прокси. Если редактор сразу
+        // сменит поле в ответ на удаление, он уже сможет отменить задачу.
+        // Без идентификатора поля безопасно удалить только первый символ.
+        if let id = document() { scheduleRepeat(in: id) }
+        deleteBackward()
+    }
+
+    private func scheduleRepeat(in id: UUID) {
         repeatTask = Task { [weak self] in
             do {
                 try await Task.sleep(for: .milliseconds(400))
@@ -62,25 +67,21 @@ final class DictationEditKey {
             stopDeleting()
             return false
         }
-        suppressTap = true
         deleteBackward()
         return true
     }
 
     private func endHolding() {
-        // После серии удалений отпускание не добавляет ещё одно. Обычный
-        // touchUpInside без touchDown (активация VoiceOver) остаётся кликом.
-        let tap = !suppressTap && (heldDocument == nil || heldDocument == document())
         stopDeleting()
-        suppressTap = false
-        if tap { deleteBackward() }
+        // VoiceOver может активировать кнопку без события touchDown.
+        // Только в этом случае действие ещё не выполнено.
+        if !deletedOnTouchDown { deleteBackward() }
+        deletedOnTouchDown = false
     }
 
     func stopDeleting() {
-        if repeatTask != nil { suppressTap = true }
         repeatTask?.cancel()
         repeatTask = nil
-        heldDocument = nil
     }
 
     func showCancel(_ active: Bool) {
