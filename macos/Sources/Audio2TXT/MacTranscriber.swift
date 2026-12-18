@@ -78,6 +78,7 @@ final class MacTranscriber: NSObject, WKScriptMessageHandler, WKNavigationDelega
     private let duration: TimeInterval?
     private let history: LocalProgressHistory?
     private let progress: (String, Int) -> Void
+    private let inFlight = DispatchGroup()
     private var view: WKWebView?
     private var pending: CheckedContinuation<Data, Error>?
 
@@ -158,7 +159,7 @@ final class MacTranscriber: NSObject, WKScriptMessageHandler, WKNavigationDelega
         // A release bundle ships the native Apple graphs. Developer builds
         // without those graphs keep using the portable workers.
         if Audio2TXTUsesSharedEncoder() {
-            Audio2TXTInstallInference(configuration.userContentController, models, page, hotwords)
+            Audio2TXTInstallInference(configuration.userContentController, models, page, hotwords, inFlight)
         }
         #endif
         // This worker has no visible page. It must finish while the user
@@ -177,13 +178,16 @@ final class MacTranscriber: NSObject, WKScriptMessageHandler, WKNavigationDelega
         guard let pending else { return }
         self.pending = nil
         view?.stopLoading()
-        view?.configuration.userContentController.removeScriptMessageHandler(forName: "engine")
+        // У страницы собственный контроллер. Отключаем и progress, и
+        // inference, чтобы после отмены она не могла отправить новый блок.
+        // stopLoading сам по себе не останавливает выполняющийся нативный код.
+        view?.configuration.userContentController.removeAllScriptMessageHandlers()
         view = nil
-        pending.resume(with: result)
+        inFlight.notify(queue: .main) { pending.resume(with: result) }
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.frameInfo.isMainFrame,
+        guard pending != nil, message.frameInfo.isMainFrame,
               let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
         switch type {
         case "ready":
@@ -201,7 +205,7 @@ final class MacTranscriber: NSObject, WKScriptMessageHandler, WKNavigationDelega
                 let data = try JSONSerialization.data(withJSONObject: body["document"] ?? [:])
                 // Измерения приходят отдельно от текста только при успехе.
                 // Если уже обработали отмену, поздний ответ не учитываем.
-                if pending != nil, let timing = body["timing"] as? [String: Double] {
+                if let timing = body["timing"] as? [String: Double] {
                     history?.append(timing)
                 }
                 complete(.success(data))

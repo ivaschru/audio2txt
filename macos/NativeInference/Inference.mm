@@ -173,6 +173,7 @@ struct Models {
     @public
     NSURL *_root, *_page;
     dispatch_queue_t _speechQueue, _modelQueue;
+    dispatch_group_t _inFlight;
     Speech _speech;
     NSString *_hotwords;
     std::unique_ptr<Models> _models;
@@ -192,7 +193,9 @@ struct Models {
     NSDictionary *body = message.body;
     NSString *kind = body[@"kind"];
     BOOL asr = [kind isEqual:@"speech"];
-    dispatch_async(asr ? _speechQueue : _modelQueue, ^{
+    // Оба прохода одного файла по-прежнему идут параллельно. При
+    // отмене Swift ждёт только уже переданные в нативный движок блоки.
+    dispatch_group_async(_inFlight, asr ? _speechQueue : _modelQueue, ^{
         @autoreleasepool {
             id value = nil;
             NSString *error = nil;
@@ -225,8 +228,10 @@ bool Audio2TXTUsesSharedEncoder(void) {
 #endif
 }
 
-void Audio2TXTInstallInference(WKUserContentController *controller, NSURL *models, NSURL *page, NSString *hotwords) {
+void Audio2TXTInstallInference(WKUserContentController *controller, NSURL *models, NSURL *page, NSString *hotwords,
+                              dispatch_group_t inFlight) {
     A2Inference *engine = [A2Inference new];
+    engine->_inFlight = inFlight;
     engine->_root = models;
     engine->_page = page;
     engine->_hotwords = hotwords;

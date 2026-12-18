@@ -323,7 +323,10 @@ struct LibraryView: View {
                             HStack(alignment: .firstTextBaseline, spacing: 6) {
                                 Text(item.title).audioFont(.callout, weight: .semibold).lineLimit(2)
                                     .multilineTextAlignment(.leading)
-                                if model.recognizing(item) {
+                                if case .waiting = model.localState(for: item) {
+                                    Image(systemName: "clock").foregroundStyle(secondary)
+                                        .accessibilityHidden(true)
+                                } else if model.recognizing(item) {
                                     RecognitionIndicator()
                                         .accessibilityLabel("Идёт распознавание")
                                         .help(status(item) ?? "Идёт распознавание")
@@ -526,7 +529,7 @@ struct LibraryView: View {
     }
 
     @ViewBuilder private func actions(_ item: Item) -> some View {
-        let working = model.working[item.id] != nil
+        let working = model.isBusy(item)
         if let source = item.recordingSource {
             let label = ["macOS": "Mac", "iOS": "iPhone", "Windows": "Windows", "Android": "Android"][source] ?? source
             Text("Источник — \(label)").audioFont(.caption).foregroundStyle(secondary)
@@ -581,7 +584,9 @@ struct LibraryView: View {
                 ModelProgressView(state: model.modelSetupProgress ?? ModelActivity(),
                                   cancel: model.cancelModelDownload)
             }
-            if let message = model.transcriptionProgress(for: item) {
+            if let local = model.localState(for: item) {
+                LocalTranscriptionProgress(state: local) { model.cancelLocalTranscription(item.id) }
+            } else if let message = model.transcriptionProgress(for: item) {
                 HStack {
                     ProgressView().controlSize(.small)
                     Text(message).audioFont(.callout).foregroundStyle(secondary)
@@ -627,7 +632,7 @@ struct LibraryView: View {
         if let text = item.workingText(key) {
             TranscriptPanel(model: model, item: item, text: text, owner: key, renaming: edited != nil)
                 .id(item.id.uuidString + (model.account?.accountId ?? ""))
-        } else if model.recognizing(item) {
+        } else if model.localState(for: item) != nil || model.recognizing(item) {
             // Этап уже виден рядом с кнопками. Не предлагаем повторный запуск.
             Spacer(minLength: 0)
         } else {
@@ -687,6 +692,50 @@ struct LibrarySyncButton: View {
         .accessibilityLabel(startedAt == nil ? "Синхронизировать" : "Идёт синхронизация")
         .accessibilityHint(hint)
         .help(hint)
+    }
+}
+
+struct LocalTranscriptionProgress: View {
+    let state: LocalTranscription.State
+    let cancel: () -> Void
+
+    var body: some View {
+        // На узкой карточке или при крупном шрифте оставляем этап
+        // целиком, а кнопку переносим под него отдельной строкой.
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                status.fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 0)
+                action
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                status.fixedSize(horizontal: false, vertical: true)
+                action
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var status: some View {
+        HStack(spacing: 8) {
+            if case .waiting = state {
+                Image(systemName: "clock")
+            } else {
+                ProgressView().controlSize(.small)
+            }
+            Text(state.message).audioFont(.callout)
+        }
+        .foregroundStyle(secondary)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(state.message)
+    }
+
+    @ViewBuilder private var action: some View {
+        if let title = state.actionTitle {
+            Button(title, action: cancel)
+                .buttonStyle(ActionButtonStyle(.secondary))
+                .fixedSize()
+        }
     }
 }
 

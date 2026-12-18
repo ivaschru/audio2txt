@@ -240,7 +240,12 @@ final class Library: ObservableObject {
     @Published private(set) var position = 0.0
     @Published private(set) var modelsReady = false
     @Published private(set) var working: [UUID: String] = [:]
-    @Published private var localRecognition = Set<UUID>()
+    // Обмен с кабинетом может параллельно менять working у той же записи.
+    // Очередь и её прогресс живут отдельно, в том числе при закрытом окне.
+    @Published private var localQueue: [LocalTranscription] = []
+    @Published private var localStage: LocalTranscription.State = .running("Распознаём на Mac")
+    private var localTask: Task<Void, Never>?
+    private let recognizeLocal: LocalTranscription.Recognize
     private var saveTyping: Task<Void, Never>?
     private var syncTyping: Task<Void, Never>?
     // Отправка одной записи и скачивание звука тоже блокируют кнопку.
@@ -338,6 +343,7 @@ final class Library: ObservableObject {
 
     init(libraryRoot: URL? = nil, restoreAccount: Bool = true,
          session: (cloud: Cloud, account: CloudAccount)? = nil,
+         recognizeLocal: @escaping LocalTranscription.Recognize = LocalTranscription.recognize,
          makePlayer: @escaping (URL) throws -> any LibraryAudioPlayer = { file in
              let player = try AVAudioPlayer(contentsOf: file)
              player.prepareToPlay()
@@ -347,6 +353,7 @@ final class Library: ObservableObject {
         // одной временной библиотеке. Системную связку ключей не открываем.
         cloud = session?.cloud ?? Cloud()
         self.makePlayer = makePlayer
+        self.recognizeLocal = recognizeLocal
         root = libraryRoot ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Audio2TXT", isDirectory: true)
         do {
@@ -416,7 +423,7 @@ final class Library: ObservableObject {
     // Audio playback, recognition and file transfers run inside this
     // process. A background restart must let them finish and save first.
     var canRestartForUpdate: Bool {
-        !playing && working.isEmpty && !installingModels && !authBusy && !syncBusy
+        !playing && working.isEmpty && localQueue.isEmpty && !installingModels && !authBusy && !syncBusy
     }
 
     var updateActivityChanges: AnyPublisher<Void, Never> {
@@ -424,6 +431,7 @@ final class Library: ObservableObject {
             $recordingSince.map { $0 == nil }.removeDuplicates().eraseToAnyPublisher(),
             $captureBusy.eraseToAnyPublisher(),
             $playing.eraseToAnyPublisher(),
+            $localQueue.map(\.isEmpty).removeDuplicates().eraseToAnyPublisher(),
             $working.map(\.isEmpty).removeDuplicates().eraseToAnyPublisher(),
             $installingModels.eraseToAnyPublisher(),
             $authBusy.eraseToAnyPublisher(),
@@ -599,7 +607,7 @@ final class Library: ObservableObject {
             let hasText = item.localText?.cues.isEmpty == false || item.cabinetTexts.values.contains { !$0.cues.isEmpty }
             return item.trashedAt == nil && item.accountScope == nil && item.audioFile != nil &&
             item.audioFile != "cabinet.mp3" && hasText &&
-            working[item.id] == nil && item.cloudJobs.isEmpty &&
+            !isBusy(item) && item.cloudJobs.isEmpty &&
             !(selected == item.id && (playing || resumeAfterScrub != nil))
         }
         for item in candidates {
@@ -753,7 +761,7 @@ final class Library: ObservableObject {
     func canRemoveFromMac(_ item: Item) -> Bool {
         // Перенос ставится в очередь и доступен офлайн. Дожидаемся только
         // выполняющейся операции самой записи, чтобы сохранить её результат.
-        working[item.id] == nil && item.cloudJobs.isEmpty
+        !isBusy(item) && item.cloudJobs.isEmpty
     }
 
     func removeFromMac(_ id: UUID) {
@@ -1170,36 +1178,70 @@ final class Library: ObservableObject {
         return modelsReady
     }
 
+    func isBusy(_ item: Item) -> Bool {
+        working[item.id] != nil || localState(for: item) != nil
+    }
+
+    func localState(for item: Item) -> LocalTranscription.State? {
+        guard let index = localQueue.firstIndex(where: { $0.itemID == item.id }) else { return nil }
+        // Ведём отсчёт с текущего задания. Удаление из середины сразу
+        // меняет номера во всех представлениях без переписывания подписей.
+        return index == 0 ? localStage : .waiting(index + 1)
+    }
+
     func transcribe(_ item: Item) async {
-        guard let file = audio(item), working[item.id] == nil else { return }
-        let speakers = distinguishSpeakers
-        if !modelsReady, !(await setupModels()) { return }
-        guard modelsReady, working[item.id] == nil, visibleItems.contains(where: { $0.id == item.id }) else { return }
-        localRecognition.insert(item.id)
-        working[item.id] = "Распознаём на Mac"
-        defer { working[item.id] = nil; localRecognition.remove(item.id) }
-        let result = folder(item.id).appendingPathComponent(".transcription-incomplete.json")
-        do {
-            let owner = account?.accountId
-            let dictionary = self.dictionary.value
-            let data: Data
-            if let engine = Offline.portableEngine {
-                // The system WebKit process owns the WASM modules. It reads
-                // disk-backed audio from this job only, even with the UI closed.
-                data = try await MacTranscriber.transcribe(file, models: models,
-                    resources: engine, speakers: speakers, hotwords: dictionary.hotwords,
-                    duration: item.duration) { [weak self] stage, percent in
-                    let message = "\(percent)% · \(stage)"
-                    if self?.working[item.id] != message { self?.working[item.id] = message }
-                }
-            } else {
-                // Keep the development build without portable assets usable.
-                try await Offline.run(interpreter: models.appendingPathComponent("python/bin/python").path,
-                                      mode: "recognize", models: models,
-                                      arguments: [file.path, result.path] + (speakers ? [] : ["--no-speakers"]),
-                                      hotwords: dictionary.hotwords)
-                data = try Data(contentsOf: result)
+        guard item.audioFile != nil, !isBusy(item) else { return }
+        let job = LocalTranscription(itemID: item.id, speakers: distinguishSpeakers,
+                                     dictionary: dictionary.value, owner: account?.accountId)
+        if !modelsReady {
+            // Отмена установки отменяет и исходное нажатие. За время
+            // скачивания пользователь мог занять эту запись другой операцией.
+            guard await setupModels(), !isBusy(item) else { return }
+        }
+        localQueue.append(job)
+        if localQueue.count == 1 { startNextLocal() }
+    }
+
+    func cancelLocalTranscription(_ id: UUID) {
+        guard let index = localQueue.firstIndex(where: { $0.itemID == id }) else { return }
+        if index > 0 {
+            localQueue.remove(at: index)
+            return
+        }
+        // Голову очереди снимает только завершившаяся задача. Пока движок
+        // освобождает текущий блок, следующий файл не расходует память на модели.
+        localStage = .stopping
+        localTask?.cancel()
+    }
+
+    private func startNextLocal() {
+        guard let job = localQueue.first else { return }
+        localStage = .running("Распознаём на Mac")
+        localTask = Task {
+            defer {
+                localTask = nil
+                localQueue.removeFirst()
+                startNextLocal()
             }
+            // Запись могла попасть в корзину при синхронизации во время ожидания.
+            guard !Task.isCancelled, let item = visibleItems.first(where: { $0.id == job.itemID }),
+                  let file = audio(item) else { return }
+            await runLocal(job, item: item, file: file)
+        }
+    }
+
+    private func runLocal(_ job: LocalTranscription, item: Item, file: URL) async {
+        do {
+            let data = try await recognizeLocal(job, file, models, item.duration) { [weak self] stage, percent in
+                // Позднее событие старого запуска не должно менять статус
+                // даже при немедленном повторе той же записи.
+                guard let self, self.localQueue.first === job, self.localStage != .stopping else { return }
+                let next = LocalTranscription.State.running("\(percent)% · \(stage)")
+                if self.localStage != next { self.localStage = next }
+            }
+            // WebKit мог уже вернуть данные, когда пользователь нажал
+            // «Отменить». До записи результата больше нет точек приостановки.
+            try Task.checkCancellation()
             let decoder = JSONDecoder()
             var text = try decoder.decode(Transcript.self, from: data)
             let canonicalDuration: Int?
@@ -1216,17 +1258,20 @@ final class Library: ObservableObject {
             }
             // Only newly recognized local text needs this pass. Server
             // documents are final, including any manual edits.
-            text = dictionary.apply(to: text, distinguishSpeakers: speakers)
+            text = job.dictionary.apply(to: text, distinguishSpeakers: job.speakers)
             // The shared decoder checks timestamps against the decoded
             // frame count. Playback metadata may round an AAC tail differently.
             try update(item.id) {
                 if let canonicalDuration { $0.duration = Double(canonicalDuration) / 1000 }
-                $0.offerRecognition(text, key: $0.editorKey(owner))
+                $0.offerRecognition(text, key: $0.editorKey(job.owner))
                 $0.transcriptionSavedAt = Date()
             }
             scheduleTextSync()
-            try? FileManager.default.removeItem(at: result)
-        } catch { failure = error.localizedDescription }
+        } catch {
+            // Прерванный процесс разработки может вернуть ошибку выхода
+            // вместо CancellationError. Обе формы отмены завершаются тихо.
+            if !Task.isCancelled { failure = "\(item.title) – \(error.localizedDescription)" }
+        }
     }
 
     func signIn() {
@@ -1563,7 +1608,11 @@ final class Library: ObservableObject {
     // A sync or audio download also uses working, but only recognition gets
     // a spinner. A priced job waiting for a click has no background work.
     func recognizing(_ item: Item) -> Bool {
-        if localRecognition.contains(item.id) || cloudRequests.isActive(item.id) { return true }
+        if let local = localState(for: item) {
+            if case .waiting = local { return false }
+            return true
+        }
+        if cloudRequests.isActive(item.id) { return true }
         return cloudErrors[item.id] == nil && cloudProgress(for: item) != nil
     }
 
@@ -1586,6 +1635,7 @@ final class Library: ObservableObject {
     // После отправки файла working очищается, а задание продолжает работать
     // на сервере. Список и открытая карточка должны переключаться на него вместе.
     func transcriptionProgress(for item: Item) -> String? {
+        if let local = localState(for: item) { return local.message }
         if let activity = working[item.id] { return activity }
         guard cloudErrors[item.id] == nil else { return nil }
         return cloudProgress(for: item)
@@ -1601,7 +1651,7 @@ final class Library: ObservableObject {
     func cloudTranscribe(_ selection: Item) async {
         guard let current = account, canStartCloud,
               let item = visibleItems.first(where: { $0.id == selection.id }),
-              working[item.id] == nil, !cloudRequests.isActive(item.id) else { return }
+              !isBusy(item), !cloudRequests.isActive(item.id) else { return }
         let owner = current.accountId
         // A delayed click can arrive after the poll replaced the job with
         // its result. Compare both so a cleared job cannot look like a new one.
@@ -1903,7 +1953,9 @@ enum Offline {
         try await withTaskCancellationHandler {
             try await output.value
         } onCancel: {
-            if onProgress != nil && process.isRunning { process.interrupt() }
+            // Прерываем и распознавание в Python-сборке. output.value
+            // дождётся выхода процесса перед стартом следующей записи.
+            if process.isRunning { process.interrupt() }
         }
     }
 }
