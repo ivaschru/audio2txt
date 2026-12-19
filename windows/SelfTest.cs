@@ -351,6 +351,7 @@ internal static class SelfTest
             // Временный профиль проходит тот же путь, что и при установке.
             // Проверяем первый запуск, повторный вход, выбор в настройках
             // и обновление с сохранённой пользовательской горячей клавишей.
+            Directory.CreateDirectory(root);
             var optOut = Path.Combine(root, "disable-usage.once");
             File.WriteAllText(optOut, "");
             var firstLaunch = new Library(root);

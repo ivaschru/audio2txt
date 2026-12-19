@@ -7,11 +7,9 @@ on:
   push:
     paths:
       - .github/workflows/windows-installer.yml
-      - windows/Installer.nsi
-      - windows/Audio2TXT.csproj
-      - windows/build.sh
-      - windows/prepare_engine.py
-      - windows/engine.lock.json
+      # Главный EXE, тесты и ресурсы входят в пакет вместе с NSIS.
+      - 'windows/**'
+      - 'shared/transcription/**'
 
 permissions:
   contents: read
