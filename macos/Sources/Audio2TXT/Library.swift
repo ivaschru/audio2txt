@@ -1266,11 +1266,15 @@ final class Library: ObservableObject {
                 $0.offerRecognition(text, key: $0.editorKey(job.owner))
                 $0.transcriptionSavedAt = Date()
             }
+            UsageStatistics.shared.record(.transcriptOK)
             scheduleTextSync()
         } catch {
             // Прерванный процесс разработки может вернуть ошибку выхода
             // вместо CancellationError. Обе формы отмены завершаются тихо.
-            if !Task.isCancelled { failure = "\(item.title) – \(error.localizedDescription)" }
+            if !Task.isCancelled {
+                if !(error is CancellationError) { UsageStatistics.shared.record(.transcriptError) }
+                failure = "\(item.title) – \(error.localizedDescription)"
+            }
         }
     }
 

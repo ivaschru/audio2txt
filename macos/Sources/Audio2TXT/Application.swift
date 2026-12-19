@@ -140,6 +140,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        // Учитываем возврат в приложение на следующий день даже без перезапуска.
+        UsageStatistics.shared.record(.active)
         dictation.refreshAccess()
         updateLibraryVisibility()
     }
