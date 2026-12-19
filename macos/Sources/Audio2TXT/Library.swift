@@ -1351,11 +1351,22 @@ final class Library: ObservableObject {
         balanceRefresh?.cancel()
         let cloud = cloud
         balanceRefresh = Task { [weak self] in
-            let time = try? await cloud.availableBalanceTime(account: current)
+            let balance = try? await cloud.balance(account: current)
             // A response from a previous login or superseded request cannot
             // replace the balance for the account currently shown in the menu.
-            guard !Task.isCancelled, self?.account?.accessToken == current.accessToken else { return }
-            self?.balanceTime = time
+            guard !Task.isCancelled, let self, self.account?.accessToken == current.accessToken else { return }
+            self.balanceTime = balance?.displayTime
+
+            // Минуты в меню округлены. Для каждой записи сравниваем точную
+            // цену с доступной суммой после резервов. Пополнение снимает
+            // предупреждение, но не даёт нового согласия на списание.
+            if let available = balance?.availableKopecks {
+                for (id, issue) in self.cloudErrors {
+                    if case let .insufficientFunds(price?) = issue, available >= price {
+                        self.cloudErrors[id] = nil
+                    }
+                }
+            }
         }
     }
 
@@ -1390,7 +1401,8 @@ final class Library: ObservableObject {
     // pending uploads. A failed pull must not resurrect stale cabinet copies.
     func synchronize(automatic: Bool = false) async {
         guard let user = account, !syncBusy else { return }
-        if !automatic { refreshBalance() }
+        // Пополнить счёт можно и с другого устройства, не закрывая библиотеку.
+        if !automatic || cloudErrors.values.contains(where: \.needsFunds) { refreshBalance() }
         exchange = .sync(since: Date())
         defer {
             exchange = nil
@@ -1800,9 +1812,14 @@ final class Library: ObservableObject {
             case "priced":
                 let state = CloudTranscriptions.Status(job: job, phase: .ready)
                 if cloudRequests.statuses[id] != state { cloudRequests.setStatus(state, for: id) }
-                if item.cloudStart(for: owner) != nil { cloudErrors[id] = nil }
+                // При ручной синхронизации достаточно ответа самого задания,
+                // даже если отдельный запрос баланса не удался.
+                if item.cloudStart(for: owner) != nil ||
+                    (cloudErrors[id]?.needsFunds == true && status.shortageKopecks == 0) {
+                    cloudErrors[id] = nil
+                }
                 if mayStart && !exchangingLibrary, let intent = item.cloudStart(for: owner) {
-                    try await startCloudJob(id, with: intent, account: current)
+                    try await startCloudJob(id, with: intent, priceKopecks: status.priceKopecks, account: current)
                 }
             case "failed", "cancelled":
                 try update(id) { $0.clearCloudJob(for: owner) }
@@ -1823,7 +1840,8 @@ final class Library: ObservableObject {
         }
     }
 
-    private func startCloudJob(_ id: UUID, with intent: CloudStartIntent, account: CloudAccount) async throws {
+    private func startCloudJob(_ id: UUID, with intent: CloudStartIntent, priceKopecks: Int?,
+                               account: CloudAccount) async throws {
         guard cloudRequests.begin(id) else { return }
         defer { cloudRequests.finish(id) }
         if let card = intent.cardID {
@@ -1846,11 +1864,13 @@ final class Library: ObservableObject {
             try await cloud.start(intent.job, account: account, dictionary: intent.dictionary)
             cloudRequests.setStatus(.init(job: intent.job, phase: .processing("Расшифровываем в облаке…")), for: id)
             cloudErrors[id] = nil
+        } catch let error as HTTPFailure where error.isBalanceRejection {
+            // Сервер явно отказал до запуска. Сохраняем готовое задание
+            // для повторного клика без новой отправки аудио.
+            cloudErrors[id] = .insufficientFunds(priceKopecks: priceKopecks)
         } catch {
-            if (error as? HTTPFailure)?.status != 402 {
-                // A missing response is resolved by reading the same job.
-                cloudRequests.setStatus(nil, for: id)
-            }
+            // A missing response is resolved by reading the same job.
+            cloudRequests.setStatus(nil, for: id)
             cloudErrors[id] = .init(error.localizedDescription)
         }
     }

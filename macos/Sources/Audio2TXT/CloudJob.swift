@@ -5,6 +5,7 @@ struct CloudJob: Decodable {
     let state: String
     let message: String
     let priceKopecks: Int?
+    let shortageKopecks: Int?
     let queuePosition: Int?
     let finishSeconds: Double?
     let durationMs: Int?

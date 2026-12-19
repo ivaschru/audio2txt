@@ -16,11 +16,30 @@ struct CloudAccount: Codable {
     let email: String
 }
 
+struct CloudBalance: Decodable {
+    let availableTime: String
+    let availableKopecks: Int?
+
+    var displayTime: String {
+        // Кабинет сам округляет время, вплоть до «меньше 1 с». Вставляем
+        // узкий неразрывный пробел перед каждой тройкой цифр в числе минут.
+        // Уже сгруппированные минуты и остаток секунд остаются как пришли.
+        availableTime.replacingOccurrences(of: #"(?<=\d)(?=(?:\d{3})+ мин\b)"#,
+                                           with: "\u{202F}", options: .regularExpression)
+    }
+}
+
 struct HTTPFailure: LocalizedError {
     let status: Int
     let message: String
     let code: String?
     var errorDescription: String? { message }
+
+    // У /start пока нет отдельного кода для нехватки средств. Такой же
+    // статус 409 возвращается при занятой очереди и истёкшем задании.
+    var isBalanceRejection: Bool {
+        status == 402 || (status == 409 && message == "Недостаточно средств на балансе.")
+    }
 }
 
 @MainActor
@@ -123,12 +142,8 @@ final class Cloud {
         let _: Result = try await send("/api/v1/macos/revoke", method: "POST", account: account)
     }
 
-    func availableBalanceTime(account: CloudAccount) async throws -> String {
-        struct Balance: Decodable { let availableTime: String }
-        // Use the cabinet's tariff and rounding, including when a positive
-        // balance buys less than one second.
-        let balance: Balance = try await send("/api/v1/balance", account: account)
-        return balance.availableTime
+    func balance(account: CloudAccount) async throws -> CloudBalance {
+        try await send("/api/v1/balance", account: account)
     }
 
     func changes(account: CloudAccount, cursor: String?) async throws -> LibraryChanges {
@@ -288,6 +303,7 @@ final class Cloud {
 
     func editor(_ id: String) -> URL { url("/audio/editor/\(id)") }
     func cabinet() -> URL { url("/audio/library") }
+    func buyMinutes() -> URL { url("/audio/wallet/buy") }
 
     private func makeRequest(_ path: String, method: String = "GET", account: CloudAccount?) -> URLRequest {
         var request = URLRequest(url: url(path))
