@@ -664,6 +664,26 @@ struct LibraryView: View {
     }
 }
 
+// У системного символа наконечник выступает над окружностью, поэтому
+// центр рамки символа смещён относительно центра дуги. Строим дугу
+// вокруг центра квадрата — это же ось вращения во всех кадрах.
+private struct SyncArrow: Shape {
+    func path(in rect: CGRect) -> Path {
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let unit = min(rect.width, rect.height) / 16
+        let radius = 5.8 * unit
+        var path = Path()
+        path.addArc(center: center, radius: radius, startAngle: .degrees(-48),
+                    endAngle: .degrees(270), clockwise: false)
+        let tip = CGPoint(x: center.x + unit, y: center.y - radius)
+        path.addLine(to: tip)
+        path.move(to: CGPoint(x: tip.x - 1.6 * unit, y: tip.y - 1.6 * unit))
+        path.addLine(to: tip)
+        path.addLine(to: CGPoint(x: tip.x - 1.6 * unit, y: tip.y + 1.6 * unit))
+        return path
+    }
+}
+
 // Индикатор находится внутри общей метки кнопки. В обеих компоновках
 // панели меняется только значок, а ширина надписи остаётся прежней.
 struct LibrarySyncButton: View {
@@ -673,7 +693,16 @@ struct LibrarySyncButton: View {
     let action: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var arrow: Image { Image(systemName: "arrow.trianglehead.clockwise") }
+    @Environment(\.audioTextScale) private var scale
+
+    // В покое и при обмене используем один контур и одинаковый размер.
+    // Иначе значок мог бы смещаться на первом и последнем кадрах.
+    private var arrow: some View {
+        let side = scale.size(16)
+        return SyncArrow()
+            .stroke(style: StrokeStyle(lineWidth: side * 0.09, lineCap: .round, lineJoin: .round))
+            .frame(width: side, height: side)
+    }
 
     private var hint: String {
         if startedAt != nil { return "Идёт синхронизация" }
