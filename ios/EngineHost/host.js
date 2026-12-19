@@ -1,3 +1,5 @@
+import {LocalProgress} from "./progress.mjs";
+
 // The native app grants this page access only to one recording and the
 // bundled workers. Keep all models and worker state scoped to that job.
 const assets = "/audio/local-assets/";
@@ -68,36 +70,26 @@ async function once(name, data, report, transfer) {
 }
 
 function progress(label, percent) {
-  bridge.postMessage({type: "progress", label, percent: Math.floor(percent)});
+  bridge.postMessage({type: "progress", label, percent});
 }
 
-function fraction({loaded, total}) {
-  return total > 0 ? Math.min(1, loaded / total) : 0;
-}
-
-async function recognize(pcm, speakers, dictation) {
+async function recognize(pcm, speakers, meter, dictation) {
   const asr = new Worker(assets + "worker-pcm-v3.js");
   const diarizer = speakers ? new Worker(assets + "diarizer/worker-pcm-v3.js", {type: "module"}) : null;
-  // The models read the same immutable Blob. Neither pass chooses the
-  // other's boundaries. Combine their progress so a slower model cannot
-  // rewind the UI when it finishes loading after its neighbour.
-  let speech = 0, voices = 0;
-  function report() {
-    const done = speakers ? 9 + 49 * speech + 22 * voices : 9 + 90 * speech;
-    progress(speakers ? "Распознавание речи и разметка говорящих" : "Распознавание речи", done);
+  // Оба обработчика читают один PCM. Учитываем только их счётчики аудио.
+  // События загрузки файлов модели тоже содержат loaded и total, но в байтах.
+  async function pass(worker, options, key, label) {
+    const result = await request(worker, options, data => {
+      if (data.label === label) meter.step(key, data);
+    });
+    meter.completed(key);
+    return result;
   }
   try {
     const [draft, activity] = await Promise.all([
-      request(asr, {pcm, diarize: speakers}, data => {
-        speech = Math.max(speech, data.label === "Распознаю речь"
-          ? 0.15 + 0.85 * fraction(data) : 0.15 * fraction(data));
-        report();
-      }),
-      diarizer && request(diarizer, {pcm, turnsOnly: true}, data => {
-        voices = Math.max(voices, data.label === "Размечаю говорящих"
-          ? 0.15 + 0.85 * fraction(data) : 0.15 * fraction(data));
-        report();
-      }).finally(() => diarizer.terminate()),
+      pass(asr, {pcm, diarize: speakers}, "speech", "Распознаю речь"),
+      diarizer && pass(diarizer, {pcm, turnsOnly: true}, "voices", "Размечаю говорящих")
+        .finally(() => diarizer.terminate()),
     ]);
     if (!draft.document.cues.length) {
       // Молчание или шум при диктовке – штатный исход. Возвращаем пустой
@@ -124,7 +116,7 @@ async function recognize(pcm, speakers, dictation) {
       const result = await once("diarizer/worker-pcm-v3.js",
         {type: "separate-overlaps", pcm, words: draft.words, turns: activity.turns, asrPort: port2},
         data => {
-          if (data.label === "Разделяю наложения голосов") progress(data.label, 80 + 19 * fraction(data));
+          if (data.label === "Разделяю наложения голосов") meter.overlaps(data);
         }, [port2]);
       return result.document;
     } finally {
@@ -137,26 +129,29 @@ async function recognize(pcm, speakers, dictation) {
   }
 }
 
-window.runAudio2TXT = async (speakers, dictation = false, requireNative = false) => {
+window.runAudio2TXT = async (speakers, dictation = false, requireNative = false, history = {}, duration = 0) => {
   try {
     // У старых прототипов остаётся WebAssembly. В актуальной сборке
     // отсутствие обработчика означало бы обход Silero и другого графа.
     if (requireNative && !window.webkit.messageHandlers.inference) {
       throw new Error("Не удалось подключить локальный движок Audio2TXT.");
     }
+    const meter = new LocalProgress(speakers, history, progress);
     const root = await navigator.storage.getDirectory();
-    let document;
+    let document, timing;
     try {
       const {pcm} = await once("prepare.js", {url: new URL("recording", location.href).href},
-        data => progress("Подготовка аудио", 1 + 8 * fraction(data)));
-      document = await recognize(pcm, speakers, dictation);
+        () => meter.preparing(duration));
       // Mono s16 at 16 kHz gives 32 bytes per millisecond. Preserve the
       // decoder's end time even when container metadata rounds it differently.
+      meter.prepared(pcm.size / 32000);
+      document = await recognize(pcm, speakers, meter, dictation);
       document.duration_ms = Math.round(pcm.size / 32);
+      timing = meter.finish();
     } finally {
       await Promise.allSettled(["source", "pcm"].map(name => root.removeEntry(name)));
     }
-    bridge.postMessage({type: "result", document});
+    bridge.postMessage({type: "result", document, timing});
   } catch (error) {
     bridge.postMessage({type: "error", message: error.message});
   }

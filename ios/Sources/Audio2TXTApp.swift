@@ -466,7 +466,9 @@ struct Home: View {
                         }.font(.caption).foregroundStyle(Palette.secondary)
                     }
                     Spacer(minLength: 4)
-                    if library.recognizing(item) {
+                    if library.waitingLocally(item.id) {
+                        Image(systemName: "clock").foregroundStyle(Palette.secondary).accessibilityHidden(true)
+                    } else if library.recognizing(item) {
                         ProgressView().controlSize(.small).accessibilityLabel("Идёт распознавание")
                     } else if let copy = library.cabinetCopy(item) {
                         let ready = copy.hasTranscript != false
@@ -610,6 +612,7 @@ struct Home: View {
         if arguments.contains("--audio2txt-keyboard-smoke") { await VoiceInput.smoke(in: library) }
         if arguments.contains("--audio2txt-playback-smoke") { await IntegrationSmoke.runPlayback(library: library) }
         if arguments.contains("--audio2txt-account-smoke") { await IntegrationSmoke.runAccountDeletion(library: library) }
+        if arguments.contains("--audio2txt-queue-smoke") { await IntegrationSmoke.runQueue(library: library) }
         if arguments.contains("--audio2txt-smoke") { await IntegrationSmoke.run(library: library) }
         if arguments.contains("--audio2txt-recording-smoke") { await IntegrationSmoke.runRecordingActivity(library: library) }
         #endif
@@ -792,7 +795,20 @@ private struct RecordingDetail: View {
                     }
                 }
                 if let busy = library.running[item.id] {
-                    HStack(spacing: 10) { ProgressView(); Text(busy).font(.subheadline) }.frame(minHeight: 44)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 10) {
+                            if library.waitingLocally(item.id) {
+                                Image(systemName: "clock").accessibilityHidden(true)
+                            } else {
+                                ProgressView()
+                            }
+                            Text(busy).font(.subheadline)
+                        }.frame(minHeight: 44)
+                        if let action = library.localAction(item.id) {
+                            Button(action) { library.cancelLocalTranscription(item.id) }
+                                .buttonStyle(.bordered).frame(minHeight: 44)
+                        }
+                    }
                 } else if case .processing(let stage) = library.cloudStatus[item.id] {
                     HStack { ProgressView(); Text(stage) }
                 } else {
@@ -1001,16 +1017,8 @@ private struct RecordingDetail: View {
     private var localButton: some View {
         let needsDownload = !library.modelsReady || (speakers && !library.speakerModelReady)
         return Button {
-            // Сохраняем выбранный режим. Пока загружаются модели, настройки
-            // могут измениться. При ошибке остаётся исходное сообщение сети.
             let separateSpeakers = speakers
-            Task {
-                if needsDownload {
-                    guard await library.downloadModels(includeSpeakers: separateSpeakers) else { return }
-                }
-                guard let current = library.item(item.id), current.deletedAt == nil else { return }
-                await library.transcribe(current, speakers: separateSpeakers)
-            }
+            Task { await library.transcribe(item, speakers: separateSpeakers, download: needsDownload) }
         } label: {
             Label(needsDownload ? (library.modelsReady ? "Докачать для разделения по говорящим" : "Скачать модели") : "На iPhone", systemImage: "iphone")
                 .frame(maxWidth: .infinity, minHeight: 44)

@@ -14,12 +14,15 @@ final class LocalEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
     private static var jobs = 0
     private let speakers: Bool
     private let dictation: Bool
+    private let inFlight = DispatchGroup()
+    private let history: LocalProgressHistory?
+    private let duration: TimeInterval?
     private let progress: (String, Int) -> Void
     private var view: WKWebView?
     private var pending: CheckedContinuation<Transcript, Error>?
 
     static func transcribe(_ file: URL, models: ModelStore, speakers: Bool, dictation: Bool = false,
-                           dictionary: TranscriptionDictionary = .empty,
+                           dictionary: TranscriptionDictionary = .empty, duration: TimeInterval? = nil,
                            progress: @escaping (String, Int) -> Void) async throws -> Transcript {
         guard let resources = Bundle.main.resourceURL?.appending(path: "PortableEngine"),
               FileManager.default.fileExists(atPath: resources.appending(path: "index.html").path) else {
@@ -35,7 +38,7 @@ final class LocalEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
         let server = try EngineLocalServer(resources: resources, audio: file) { models.asset($0) }
         defer { server.stop() }
         let page = try await server.start()
-        let engine = LocalEngine(speakers: speakers, dictation: dictation, progress: progress)
+        let engine = LocalEngine(speakers: speakers, dictation: dictation, duration: duration, progress: progress)
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             // Apply exact rules once, after speaker assignment and before
@@ -56,10 +59,14 @@ final class LocalEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
         }
     }
 
-    private init(speakers: Bool, dictation: Bool, progress: @escaping (String, Int) -> Void) {
+    private init(speakers: Bool, dictation: Bool, duration: TimeInterval?, progress: @escaping (String, Int) -> Void) {
         self.speakers = speakers
         self.dictation = dictation
         self.progress = progress
+        self.duration = duration
+        // Профиль пополняют только обычные записи библиотеки. Диктовка
+        // и диагностические вызовы движка не меняют оценки времени.
+        self.history = dictation || duration == nil ? nil : LocalProgressHistory(speakers: speakers)
     }
 
     private func load(_ page: URL, models: URL, hotwords: String) async throws -> Transcript {
@@ -74,13 +81,13 @@ final class LocalEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
         #if A2_IOS_NATIVE
         // В Debug и Release используем один путь. Обязательный импорт выше
         // выявляет отсутствие библиотеки уже при сборке приложения.
-        Audio2TXTInstallInferenceForJob(configuration.userContentController, models, page, dictation, hotwords)
+        Audio2TXTInstallInferenceForJob(configuration.userContentController, models, page, dictation, hotwords, inFlight)
         #elseif canImport(Audio2TXTInference)
         // В тестовой сборке с новым графом пользователь получает тот же
         // движок, что и в автоматической проверке. В ранних прототипах
         // оставляем явный выбор, чтобы повторять предыдущие измерения.
         if Audio2TXTUsesSharedEncoder() || ProcessInfo.processInfo.arguments.contains("--audio2txt-native-smoke") {
-            Audio2TXTInstallInferenceForJob(configuration.userContentController, models, page, dictation, hotwords)
+            Audio2TXTInstallInferenceForJob(configuration.userContentController, models, page, dictation, hotwords, inFlight)
         }
         #endif
         let browser = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: configuration)
@@ -102,14 +109,16 @@ final class LocalEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
         guard let pending else { return }
         self.pending = nil
         view?.stopLoading()
-        view?.configuration.userContentController.removeScriptMessageHandler(forName: "engine")
+        // Отключаем оба канала до ожидания уже отправленных блоков.
+        // Иначе отменённая страница успеет запустить следующий проход.
+        view?.configuration.userContentController.removeAllScriptMessageHandlers()
         view?.removeFromSuperview()
         view = nil
-        pending.resume(with: result)
+        inFlight.notify(queue: .main) { pending.resume(with: result) }
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.frameInfo.isMainFrame,
+        guard pending != nil, message.frameInfo.isMainFrame,
               let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
         switch type {
         case "ready":
@@ -118,11 +127,13 @@ final class LocalEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
             #else
             let requireNative = false
             #endif
-            // Передаём только логические признаки. Данные записи и путь
-            // модели остаются внутри задания и не попадают в текст скрипта.
-            let script = "window.runAudio2TXT(\(speakers), \(dictation), \(requireNative)); undefined"
-            view?.evaluateJavaScript(script) { [weak self] _, error in
-                if let error { self?.complete(.failure(error)) }
+            // Время передаём отдельными аргументами WebKit. Оно не входит
+            // в расшифровку и не отправляется вместе с ней при синхронизации.
+            view?.callAsyncJavaScript("window.runAudio2TXT(speakers, dictation, requireNative, history, duration);",
+                arguments: ["speakers": speakers, "dictation": dictation, "requireNative": requireNative,
+                            "history": history?.samples ?? [:], "duration": duration ?? 0],
+                in: nil, in: .page) { [weak self] result in
+                if case .failure(let error) = result { self?.complete(.failure(error)) }
             }
         case "progress":
             if let label = body["label"] as? String, let percent = body["percent"] as? Int {
@@ -131,7 +142,9 @@ final class LocalEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
         case "result":
             do {
                 let data = try JSONSerialization.data(withJSONObject: body["document"] ?? [:])
-                complete(.success(try JSONDecoder().decode(Transcript.self, from: data)))
+                let document = try JSONDecoder().decode(Transcript.self, from: data)
+                if let timing = body["timing"] as? [String: Double] { history?.append(timing) }
+                complete(.success(document))
             } catch {
                 complete(.failure(error))
             }

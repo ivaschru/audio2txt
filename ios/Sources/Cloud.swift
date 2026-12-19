@@ -17,13 +17,6 @@ struct CloudAccount: Codable {
     let email: String
 }
 
-struct CloudJob: Decodable {
-    let jobId: String
-    let state: String
-    let message: String
-    let priceKopecks: Int?
-}
-
 struct HTTPFailure: LocalizedError {
     let status: Int
     let message: String

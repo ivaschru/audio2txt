@@ -214,6 +214,7 @@ struct Models {
     @public
     NSURL *_root, *_page;
     dispatch_queue_t _speechQueue, _modelQueue;
+    dispatch_group_t _inFlight;
     Speech _speech;
     bool _dictation;
     NSString *_hotwords;
@@ -235,7 +236,9 @@ struct Models {
     NSDictionary *body = message.body;
     NSString *kind = body[@"kind"];
     BOOL asr = [kind isEqual:@"speech"];
-    dispatch_async(asr ? _speechQueue : _modelQueue, ^{
+    // После закрытия страницы уже отправленные блоки не прерываются.
+    // Держим очередь записей до их выхода, не блокируя главный поток.
+    dispatch_group_async(_inFlight, asr ? _speechQueue : _modelQueue, ^{
         @autoreleasepool {
             id value = nil;
             NSString *error = nil;
@@ -283,12 +286,13 @@ bool Audio2TXTUsesSharedEncoder(void) {
 }
 
 void Audio2TXTInstallInference(WKUserContentController *controller, NSURL *models, NSURL *page) {
-    Audio2TXTInstallInferenceForJob(controller, models, page, false, @"");
+    Audio2TXTInstallInferenceForJob(controller, models, page, false, @"", dispatch_group_create());
 }
 
 void Audio2TXTInstallInferenceForJob(WKUserContentController *controller, NSURL *models,
-                                    NSURL *page, bool dictation, NSString *hotwords) {
+                                    NSURL *page, bool dictation, NSString *hotwords, dispatch_group_t inFlight) {
     A2Inference *engine = [A2Inference new];
+    engine->_inFlight = inFlight;
     engine->_root = models;
     engine->_page = page;
     engine->_dictation = dictation;

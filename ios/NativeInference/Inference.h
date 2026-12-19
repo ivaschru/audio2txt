@@ -12,7 +12,7 @@ void Audio2TXTInstallInference(WKUserContentController * _Nonnull controller,
 // говорящих в обычной записи само по себе не включает фильтрацию Silero.
 void Audio2TXTInstallInferenceForJob(WKUserContentController * _Nonnull controller,
                                     NSURL * _Nonnull models, NSURL * _Nonnull page, bool dictation,
-                                    NSString * _Nonnull hotwords);
+                                    NSString * _Nonnull hotwords, dispatch_group_t _Nonnull inFlight);
 #ifdef __cplusplus
 }
 #endif

@@ -48,6 +48,9 @@ done < "$engine/wasm.sha256"
 # У программы свой интерфейс к WKWebView. Если сюда попадёт копия от Mac
 # или старая .deps, сообщение диктовки не дойдёт до нативного обработчика.
 cp "$project/EngineHost/"{host.js,prepare.js,index.html} "$engine/"
+# Для обеих платформ берём одну формулу из текущего checkout. Скрипт
+# интерфейса не меняет закреплённые версии графов или декодеров.
+cp "$mac/Resources/EngineHost/progress.mjs" "$engine/"
 for wasm in "$engine"/*/*.wasm; do
     gzip -9 -n -c "$wasm" > "$wasm.gz"
     gzip -dc "$wasm.gz" | cmp - "$wasm"

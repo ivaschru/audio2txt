@@ -164,6 +164,12 @@ enum IntegrationSmoke {
         try! checkModelParts()
         try! await ModelDownloads.checkRecovery()
         checkPendingCloudJobs()
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let queued = try! decoder.decode(CloudJob.self, from: Data(#"{"job_id":"a","state":"queued","message":"В очереди","queue_position":2,"finish_seconds":30,"duration_ms":9000}"#.utf8))
+        precondition(queued.progressMessage == "В очереди · место 2 · до готовности около 30 с")
+        let running = try! decoder.decode(CloudJob.self, from: Data(#"{"job_id":"b","state":"running","message":"62% · Распознавание речи · около 10 с","progress_percent":62,"finish_seconds":10}"#.utf8))
+        precondition(running.progressMessage == running.message)
         checkTranscriptChanges()
         // Проверяем в том числе наличие манифеста в собранном приложении.
         let sizes = try! ModelStore.modelSizes()
@@ -352,6 +358,66 @@ enum IntegrationSmoke {
             try "ok".write(to: result, atomically: true, encoding: .utf8)
         } catch {
             try? error.localizedDescription.write(to: result, atomically: true, encoding: .utf8)
+        }
+    }
+
+    // Отдельный симулятор, реальные копии WAV, без облака. Дожидаемся
+    // событий очереди, а не пытаемся угадать скорость конкретного устройства.
+    @MainActor
+    static func runQueue(library: Library) async {
+        let root = URL.documentsDirectory
+        let output = root.appending(path: "queue-smoke.txt")
+        var fixtures = [Recording]()
+        defer { for item in fixtures { library.erase(item) } }
+        do {
+            func require(_ ok: Bool, _ why: String) throws {
+                if !ok { throw AppError.message(why) }
+            }
+            func wait(_ condition: () -> Bool) async throws {
+                let deadline = ContinuousClock.now + .seconds(90)
+                while !condition() {
+                    try require(ContinuousClock.now < deadline, "Не дождались этапа очереди.")
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+            }
+            let source = root.appending(path: "voice-test.wav")
+            for n in 1...4 {
+                let id = UUID()
+                guard await library.importAudio(source, title: "Тест очереди \(n)", id: id),
+                      let entry = library.item(id) else { throw AppError.message("Ошибка импорта WAV.") }
+                fixtures.append(entry)
+            }
+            let a = fixtures[0], b = fixtures[1], c = fixtures[2], d = fixtures[3]
+            // Ошибка чтения копии C должна пропустить вперёд D. Исходный
+            // тестовый WAV и файлы настоящей библиотеки не затрагиваем.
+            try FileManager.default.removeItem(at: library.audioURL(c)!)
+            var tasks = [Task<Void, Never>]()
+            for item in fixtures {
+                tasks.append(Task { await library.transcribe(item, speakers: false) })
+                try await wait { library.running[item.id] != nil }
+            }
+            try require(library.recognizingIDs == [a.id] && library.running[d.id] == "В очереди · №4",
+                        "Одновременный запуск или неверная нумерация.")
+            await library.transcribe(b, speakers: true)
+            library.cancelLocalTranscription(b.id)
+            try require(library.running[b.id] == nil && library.running[c.id] == "В очереди · №2" &&
+                        library.running[d.id] == "В очереди · №3", "Ошибка снятия из середины.")
+            try await wait { library.running[a.id]?.contains("Распознавание речи") == true }
+            library.cancelLocalTranscription(a.id)
+            try require(library.localAction(a.id) == nil && library.recognizingIDs == [a.id],
+                        "Отменённое задание не дождалось движка.")
+            for task in tasks { await task.value }
+            try require(library.running.isEmpty && library.recognizingIDs.isEmpty && library.error != nil,
+                        "После ошибки остались занятые записи.")
+            try require([a,b,c].allSatisfy { library.item($0.id)?.localText == nil } &&
+                        library.item(d.id)?.localText != nil, "Результат попал в другую запись.")
+            library.error = nil
+            await library.transcribe(a, speakers: false)
+            try require(library.item(a.id)?.localText == library.item(d.id)?.localText &&
+                        library.item(a.id)?.localText != nil, "Не удалось повторить распознавание.")
+            try "PASS".write(to: output, atomically: true, encoding: .utf8)
+        } catch {
+            try? error.localizedDescription.write(to: output, atomically: true, encoding: .utf8)
         }
     }
 

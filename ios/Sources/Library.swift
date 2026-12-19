@@ -529,6 +529,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
                     $0.enqueue(owner) { $0.trash = .move(date) }
                 }
             }
+            cancelLocalTranscription(item.id)
             if playbackID == item.id { closePlayer() }
             jobChecks.removeValue(forKey: item.id)?.cancel()
             return true
@@ -1057,50 +1058,146 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         }
     }
 
-    func transcribe(_ item: Recording, speakers: Bool) async {
-        guard running[item.id] == nil, let file = audioURL(item) else { return }
+    // Только расшифровки записей с кнопки «На iPhone» делят движок.
+    // Информация о задании остаётся в памяти, как на Mac. running также
+    // не даёт удалить аудио по сроку или повторно запустить ту же запись.
+    private final class LocalJob {
+        let id: UUID
+        let speakers: Bool
+        let owner: String?
+        let dictionary: TranscriptionDictionary
+        let done: CheckedContinuation<Void, Never>
+
+        init(id: UUID, speakers: Bool, owner: String?, dictionary: TranscriptionDictionary,
+             done: CheckedContinuation<Void, Never>) {
+            self.id = id
+            self.speakers = speakers
+            self.owner = owner
+            self.dictionary = dictionary
+            self.done = done
+        }
+    }
+
+    private var localQueue: [LocalJob] = []
+    private var stoppingLocal = false
+    @ObservationIgnored private var localWorker: Task<Bool, Never>?
+
+    func waitingLocally(_ id: UUID) -> Bool {
+        localQueue.dropFirst().contains { $0.id == id }
+    }
+
+    func localAction(_ id: UUID) -> String? {
+        if localQueue.first?.id == id { return stoppingLocal ? nil : "Отменить" }
+        return waitingLocally(id) ? "Убрать из очереди" : nil
+    }
+
+    func transcribe(_ item: Recording, speakers: Bool, download: Bool = false) async {
+        guard running[item.id] == nil, item.audioFile != nil else { return }
+        // Фиксируем настройки до скачивания и ожидания. Смена аккаунта
+        // не отдаёт текст и словарь другой учётной записи.
+        let owner = account?.accountId
+        let snapshot = dictionary.value
+        if download {
+            guard await downloadModels(includeSpeakers: speakers), running[item.id] == nil,
+                  let current = self.item(item.id), current.deletedAt == nil, owner == account?.accountId else { return }
+        }
         guard models.hasRecognition, !speakers || models.hasSpeakers else {
             error = "Сначала скачайте локальные модели в настройках Audio2TXT."
             return
         }
-        recognizingIDs.insert(item.id)
-        defer { recognizingIDs.remove(item.id) }
-        running[item.id] = "Подготовка аудио"
-        defer { running[item.id] = nil }
-        if #available(iOS 26, *) {
-            await BackgroundTranscription.shared.run { task in
-                await self.saveLocalTranscript(item, file: file, speakers: speakers) { status, percent in
-                    task?.updateTitle("Расшифровка Audio2TXT", subtitle: status)
-                    task?.progress.completedUnitCount = Int64(percent)
-                }
+        await withCheckedContinuation { done in
+            localQueue.append(LocalJob(id: item.id, speakers: speakers, owner: owner,
+                                       dictionary: snapshot, done: done))
+            if localQueue.count == 1 {
+                startNextLocal()
+            } else {
+                running[item.id] = "В очереди · №\(localQueue.count)"
             }
-        } else {
-            _ = await saveLocalTranscript(item, file: file, speakers: speakers) { _, _ in }
         }
     }
 
-    private func saveLocalTranscript(_ item: Recording, file: URL, speakers: Bool,
+    func cancelLocalTranscription(_ id: UUID) {
+        guard let index = localQueue.firstIndex(where: { $0.id == id }) else { return }
+        if index > 0 {
+            finishLocal(at: index)
+            return
+        }
+        // Пока iOS выдаёт фоновую задачу, worker может ещё не существовать.
+        // В этом случае флаг не даст запустить его после отмены.
+        stoppingLocal = true
+        running[id] = "Отменяем расшифровку…"
+        localWorker?.cancel()
+    }
+
+    private func finishLocal(at index: Int) {
+        let finished = localQueue.remove(at: index)
+        running[finished.id] = nil
+        recognizingIDs.remove(finished.id)
+        finished.done.resume()
+        if index == 0 {
+            stoppingLocal = false
+            startNextLocal()
+        }
+        // Первым считается активное задание. При снятии из середины
+        // меняются номера только у записей после удалённой.
+        for position in localQueue.indices.dropFirst(max(1, index)) {
+            running[localQueue[position].id] = "В очереди · №\(position + 1)"
+        }
+    }
+
+    private func startNextLocal() {
+        guard let job = localQueue.first else { return }
+        recognizingIDs.insert(job.id)
+        running[job.id] = "0% · Подготовка аудио"
+        Task {
+            // Следующая запись получает фоновый слот только после завершения
+            // предыдущей, в том числе при ошибке или системной отмене.
+            defer { finishLocal(at: 0) }
+            guard !stoppingLocal else { return }
+            if #available(iOS 26, *) {
+                await BackgroundTranscription.shared.run { task in
+                    await self.processLocal(job) { status, percent in
+                        task?.updateTitle("Расшифровка Audio2TXT", subtitle: status)
+                        task?.progress.completedUnitCount = Int64(percent)
+                    }
+                }
+            } else {
+                _ = await processLocal(job) { _, _ in }
+            }
+        }
+    }
+
+    private func processLocal(_ job: LocalJob, report: @escaping @MainActor (String, Int) -> Void) async -> Bool {
+        guard !stoppingLocal, !Task.isCancelled, let item = item(job.id), item.deletedAt == nil,
+              let file = audioURL(item) else { return false }
+        let worker = Task {
+            await saveLocalTranscript(job, file: file, duration: item.duration, report: report)
+        }
+        localWorker = worker
+        defer { localWorker = nil }
+        // Кнопка в приложении и отмена системной фоновой задачи останавливают
+        // один worker. Обе ветки ждут завершения его нативных вызовов.
+        return await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: { worker.cancel() }
+    }
+
+    private func saveLocalTranscript(_ job: LocalJob, file: URL, duration: TimeInterval,
                                      report: @escaping @MainActor (String, Int) -> Void) async -> Bool {
         do {
-            var displayedPercent = 0
-            var displayedStatus = ""
-            let owner = account?.accountId
-            let document = try await LocalEngine.transcribe(file, models: models, speakers: speakers,
-                                                          dictionary: dictionary.value) { status, percent in
-                // A worker can emit a final model-loading event without a
-                // fraction. Never move a job or the system indicator backwards.
-                let percent = max(percent, displayedPercent)
-                guard percent != displayedPercent || status != displayedStatus else { return }
-                displayedPercent = percent
-                displayedStatus = status
-                self.running[item.id] = "\(status) \(percent)%"
+            try Task.checkCancellation()
+            let document = try await LocalEngine.transcribe(file, models: models, speakers: job.speakers,
+                dictionary: job.dictionary, duration: duration) { [weak self] status, percent in
+                guard let self, self.localQueue.first === job, !self.stoppingLocal else { return }
+                self.running[job.id] = "\(percent)% · \(status)"
                 report(status, percent)
             }
             try Task.checkCancellation()
-            try change(item.id) {
-                // Во время долгой расшифровки текст мог измениться на Mac.
-                // Сравниваем с живой версией, не перезаписываем её результатом.
-                $0.offerRecognition(document, key: $0.editorKey(owner))
+            // Синхронизация может переместить запись в корзину, пока
+            // работает движок. Правки активного документа сохраняем.
+            guard let current = item(job.id), current.deletedAt == nil else { return false }
+            try change(job.id) {
+                $0.offerRecognition(document, key: $0.editorKey(job.owner))
                 $0.textSavedAt = .now
             }
             UsageStatistics.shared.record(.transcriptOK)
@@ -1108,7 +1205,8 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         } catch is CancellationError {
             return false
         } catch {
-            if !Task.isCancelled { UsageStatistics.shared.record(.transcriptError) }
+            guard !Task.isCancelled else { return false }
+            UsageStatistics.shared.record(.transcriptError)
             self.error = error.localizedDescription
             return false
         }
@@ -1594,7 +1692,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
                 try change(item.id) { $0.clearJob(accountID) }
                 throw AppError.message(job.message)
             default:
-                cloudStatus[item.id] = .processing(job.message.isEmpty ? "Расшифровываем в облаке…" : job.message)
+                cloudStatus[item.id] = .processing(job.progressMessage)
             }
         } catch {
             guard self.account?.accessToken == account.accessToken else { return }
