@@ -1094,10 +1094,12 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
                 $0.offerRecognition(document, key: $0.editorKey(owner))
                 $0.textSavedAt = .now
             }
+            UsageStatistics.shared.record(.transcriptOK)
             return true
         } catch is CancellationError {
             return false
         } catch {
+            if !Task.isCancelled { UsageStatistics.shared.record(.transcriptError) }
             self.error = error.localizedDescription
             return false
         }

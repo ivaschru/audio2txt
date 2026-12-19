@@ -404,6 +404,7 @@ struct Home: View {
             #endif
             library.setForeground(value == .active)
             if value == .active {
+                UsageStatistics.shared.record(.active)
                 library.maintenance(retentionDays: retentionDays)
                 Task { await library.openShareInbox() }
             }
@@ -1139,6 +1140,14 @@ private struct Settings: View {
                         Text("Для разделения по говорящим нужна модель Nemotron.").font(.footnote)
                     }
                 }
+                Section {
+                    @Bindable var statistics = UsageStatistics.shared
+                    Toggle("Отправлять статистику", isOn: $statistics.enabled)
+                } header: {
+                    Text("Статистика")
+                } footer: {
+                    Text("Для улучшения Audio2TXT отправляем на audio2txt.ru одно открытие в день, число успешных расшифровок на iPhone, диктовок через «+» и ошибок. Без аудио, текста и данных аккаунта. Клавиатуру не учитываем.")
+                }
                 Section("Кабинет Audio2TXT") {
                     if let account = library.account {
                         Text(account.email)
@@ -1174,6 +1183,9 @@ private struct Settings: View {
                             Section("На iPhone") {
                                 Text("Записи и тексты остаются на устройстве, пока вы не отправите их в кабинет или не поделитесь ими. Для локального распознавания нужен доступ к сети только при загрузке моделей.")
                                 Text("По умолчанию аудио хранится 365 дней после расшифровки. Срок можно изменить в настройках. Запись из «Недавно удалённых» можно восстановить в течение семи дней.")
+                            }
+                            Section("Статистика") {
+                                Text("В настройках можно отключить отправку статистики на этом iPhone. На audio2txt.ru сохраняются только общие итоги по дням. В отчёт не входят IP-адрес, идентификатор устройства, словарь и содержимое записей.")
                             }
                             Section("В облаке") {
                                 Text("Когда вы выбираете «В облаке», Audio2TXT загружает на audio2txt.ru аудиодорожку, название, дату записи и параметры обработки. Приложение передаёт словарь и запускает расшифровку с оплатой из баланса аккаунта.")
