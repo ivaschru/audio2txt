@@ -102,11 +102,92 @@ private struct IconControl: View {
     }
 }
 
+/// Кнопка открывает карточку именно установленной сборки. Там iOS
+/// обычно показывает оба переключателя, но в Dev раздел может отсутствовать.
+/// Оставляем лист открытым при переходе в Настройки и возврате в приложение.
+private struct KeyboardSetup: View {
+    let modelsReady: Bool
+    let continueInApp: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    private let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Audio2TXT"
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("В настройках приложения откройте «Клавиатуры».")
+                        Button {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                openURL(url)
+                            }
+                        } label: {
+                            Label("Настройки \(name)", systemImage: "gearshape")
+                                .font(.headline).frame(maxWidth: .infinity, minHeight: 40)
+                        }.buttonStyle(.borderedProminent).tint(Color(uiColor: Palette.action)).foregroundStyle(.white)
+
+                        Text("Включите «\(name)», затем «Разрешить полный доступ».")
+                        Text("Так клавиатура сможет использовать модели и словарь приложения.")
+                            .font(.subheadline).foregroundStyle(Palette.secondary)
+
+                        // Ручной путь доступен и без перехода в Настройки.
+                        // DisclosureGroup хранит состояние, пока открыт лист.
+                        DisclosureGroup {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("Настройки → Основные → Клавиатура → Клавиатуры → Новые клавиатуры")
+                                Text("Добавьте \(name). Нажмите на название клавиатуры в списке и разрешите полный доступ.")
+                            }
+                            .font(.subheadline).frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.bottom, 10)
+                        } label: {
+                            Text("Нет пункта «Клавиатуры»?").font(.subheadline.bold()).foregroundStyle(Palette.accent)
+                                .frame(minHeight: 44)
+                        }
+                        .padding(.horizontal, 14).padding(.vertical, 4)
+                        .background(Palette.card, in: RoundedRectangle(cornerRadius: 16))
+                    }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Как диктовать").font(.title3.bold())
+                        if !modelsReady {
+                            Text("Сначала скачайте модели в \(name).")
+                        }
+                        Text("При первом запросе разрешите доступ к микрофону.")
+                        Text("Удерживайте 🌐 и выберите \(name). Нажмите «Диктовать», скажите фразу и нажмите «Вставить текст».")
+                        if modelsReady {
+                            Text("Если микрофон недоступен, начните диктовку здесь и вернитесь в поле ввода.")
+                                .font(.subheadline).foregroundStyle(Palette.secondary)
+                        }
+                    }
+
+                    Button(action: continueInApp) {
+                        Text(modelsReady ? "Продиктовать через приложение" : "Открыть настройки моделей")
+                            .font(.headline).frame(maxWidth: .infinity, minHeight: 40)
+                    }.buttonStyle(.bordered)
+                    Text("Речь распознаётся на iPhone. Диктовка не сохраняется в «Записях».")
+                        .font(.footnote).foregroundStyle(Palette.secondary)
+                }
+                .foregroundStyle(Palette.foreground).tint(Palette.accent)
+                .padding(.horizontal, 22).padding(.vertical, 16)
+                .frame(maxWidth: 640)
+            }
+            .background(Palette.paper)
+            .navigationTitle("Диктовка с клавиатуры").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Закрыть", systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly)
+                }
+            }
+        }
+        .presentationDetents([.large])
+    }
+}
+
 struct Home: View {
     @Bindable var library: Library
     @Binding var recordingLink: UUID?
     @Environment(\.scenePhase) private var phase
-    @Environment(\.openURL) private var openURL
     @AppStorage("retentionDays") private var retentionDays = AudioRetention.defaultDays
 
     @State private var path: [UUID] = []
@@ -219,48 +300,12 @@ struct Home: View {
         .foregroundStyle(Palette.foreground)
         .tint(Palette.accent)
         .sheet(isPresented: $keyboardSetup) {
-            NavigationStack {
-                VStack(alignment: .leading, spacing: 18) {
-                    Label("Диктовка с клавиатуры", systemImage: "keyboard").font(.title2.bold())
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 14) {
-                            // iOS открывает карточку приложения. Выбор клавиатуры
-                            // и разрешение на обмен остаются за пользователем.
-                            // Не закрываем лист, чтобы после возврата из настроек
-                            // сразу можно было включить микрофон.
-                            let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Audio2TXT"
-                            Text("Один раз на iPhone").font(.headline)
-                            Text("Настройки → Основные → Клавиатура → Клавиатуры → Новые клавиатуры")
-                            Text("Выберите \(name). Сразу доступны знаки препинания, пробел, новая строка и удаление.")
-                            Text("Для диктовки скачайте модели в \(name) и разрешите приложению доступ к микрофону. В списке клавиатур нажмите на \(name) и включите «Разрешить полный доступ» для обмена с приложением.")
-                            Text("Если в настройках приложения есть пункт «Клавиатуры», включить её можно и там.")
-                                .font(.subheadline).foregroundStyle(.secondary)
-                            Button {
-                                if let url = URL(string: UIApplication.openSettingsURLString) {
-                                    openURL(url)
-                                }
-                            } label: {
-                                Label("Настройки \(name)", systemImage: "gearshape")
-                                    .font(.headline).frame(maxWidth: .infinity, minHeight: 40)
-                            }.buttonStyle(.bordered)
-                            Divider()
-                            Text("В другом приложении удерживайте 🌐 и выберите \(name). Нажмите «Диктовать», скажите фразу и нажмите «Вставить текст».")
-                            Text("Если iOS не даёт панели доступ к микрофону, запустите здесь одну фразу и вернитесь к полю ввода. GigaAM работает на iPhone. В записях фраза не сохраняется.")
-                                .foregroundStyle(.secondary)
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    Button {
-                        keyboardSetup = false
-                        if library.modelsReady {
-                            Task { await library.startVoiceInput(keyboard: true) }
-                        } else { settings = true }
-                    } label: {
-                        Text(library.modelsReady ? "Продиктовать через приложение" : "Открыть настройки моделей")
-                            .font(.headline).frame(maxWidth: .infinity, minHeight: 44)
-                    }.buttonStyle(.borderedProminent).tint(Color(uiColor: Palette.action)).foregroundStyle(.white)
-                }.padding(22)
-                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { keyboardSetup = false } } }
-            }.presentationDetents([.fraction(0.75), .large])
+            KeyboardSetup(modelsReady: library.modelsReady) {
+                keyboardSetup = false
+                if library.modelsReady {
+                    Task { await library.startVoiceInput(keyboard: true) }
+                } else { settings = true }
+            }
         }
         .sheet(isPresented: $settings) { Settings(library: library) }
         .sheet(isPresented: $showTrash) { trash }
