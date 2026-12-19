@@ -174,33 +174,42 @@ struct TranscriptPanel: View {
             }
         }.buttonStyle(ActionButtonStyle(editing ? .primary : .secondary))
         exportMenu(doc, item: item)
-        Menu {
-            if doc.speakers.count > 1 {
-                Button("Объединить говорящих…") { dialog = .merge }
-            }
-            if let original = history.original ?? (owner.isEmpty ? item.deviceText?.editable : nil) {
-                Button("Вернуть исходную расшифровку…") {
-                    dialog = .compare(.original, original.withCabinetVersion(1), nil)
-                }.disabled(doc.matches(original))
-            } else if let link = item.links[owner], (link.documentVersion ?? link.version) > 0 {
-                Button("Загрузить исходную расшифровку…") {
-                    Task {
-                        if let original = await model.fetchOriginal(item, owner: owner) {
-                            dialog = .compare(.original, original, nil)
+        moreActions(doc)
+    }
+
+    @ViewBuilder private func moreActions(_ doc: Transcript) -> some View {
+        // У расшифровки с одним говорящим и без истории переход в кабинет
+        // мог быть единственным пунктом. Не оставляем пустое меню «…».
+        let canMerge = doc.speakers.count > 1
+        let original = history.original ?? (owner.isEmpty ? item.deviceText?.editable : nil)
+        let canFetch = item.links[owner].map { ($0.documentVersion ?? $0.version) > 0 } ?? false
+        let previous = history.reviewedLegacy == false ? nil : history.previous
+        if canMerge || original != nil || canFetch || previous != nil {
+            Menu {
+                if canMerge {
+                    Button("Объединить говорящих…") { dialog = .merge }
+                }
+                if let original {
+                    Button("Вернуть исходную расшифровку…") {
+                        dialog = .compare(.original, original.withCabinetVersion(1), nil)
+                    }.disabled(doc.matches(original))
+                } else if canFetch {
+                    Button("Загрузить исходную расшифровку…") {
+                        Task {
+                            if let original = await model.fetchOriginal(item, owner: owner) {
+                                dialog = .compare(.original, original, nil)
+                            }
                         }
                     }
                 }
-            }
-            if let previous = history.previous, history.reviewedLegacy != false {
-                Button("Предыдущая версия…") { dialog = .compare(.previous, previous.withCabinetVersion(1), nil) }
-            }
-            if item.links[owner] != nil {
-                Button("Открыть в кабинете") { model.openEditor(item) }
-            }
-        } label: {
-            Image(systemName: "ellipsis.circle")
-        }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-         .help("Другие действия").accessibilityLabel("Другие действия")
+                if let previous {
+                    Button("Предыдущая версия…") { dialog = .compare(.previous, previous.withCabinetVersion(1), nil) }
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+             .help("Другие действия").accessibilityLabel("Другие действия")
+        }
     }
 
     @ViewBuilder private func feedback(_ doc: Transcript) -> some View {

@@ -530,9 +530,22 @@ struct LibraryView: View {
 
     @ViewBuilder private func actions(_ item: Item) -> some View {
         let working = model.isBusy(item)
-        if let source = item.recordingSource {
-            let label = ["macOS": "Mac", "iOS": "iPhone", "Windows": "Windows", "Android": "Android"][source] ?? source
-            Text("Источник — \(label)").audioFont(.caption).foregroundStyle(secondary)
+        // Карточка появляется в кабинете ещё до готовности текста. Оставляем
+        // переход под плеером и при смене этапа, и после получения результата.
+        let remote = model.remote(item)
+        if item.recordingSource != nil || remote != nil {
+            HStack(spacing: 8) {
+                if let source = item.recordingSource {
+                    let label = ["macOS": "Mac", "iOS": "iPhone", "Windows": "Windows", "Android": "Android"][source] ?? source
+                    Text("Источник — \(label)").audioFont(.caption).foregroundStyle(secondary)
+                }
+                if remote != nil {
+                    Spacer(minLength: 0)
+                    Button("Открыть в кабинете", systemImage: "arrow.up.right.square") { model.openEditor(item) }
+                        .buttonStyle(ActionButtonStyle(.secondary))
+                        .fixedSize()
+                }
+            }
         }
         if item.audioFile != nil || model.hasCloudJob(item) || model.cloudErrors[item.id] != nil {
             let hasText = item.localText != nil || model.cabinetText(for: item) != nil
@@ -549,12 +562,8 @@ struct LibraryView: View {
                     .onboardingTarget(.transcribe)
             }
         }
-        if model.remote(item)?.hasTranscript == false {
-            Button("Открыть в кабинете", systemImage: "arrow.up.right.square") { model.openEditor(item) }
-                .buttonStyle(ActionButtonStyle(.secondary))
-        }
         if item.workingText(item.editorKey(model.account?.accountId)) != nil, model.account != nil, !model.hasCloudJob(item),
-           model.remote(item) == nil || model.remote(item)?.hasTranscript == false {
+           remote == nil || remote?.hasTranscript == false {
             Button("Загрузить текст в Audio2TXT", systemImage: "arrow.up.to.line") { Task { await model.sendText(item) } }
                 .buttonStyle(ActionButtonStyle(.secondary))
                 .disabled(working || model.syncBusy)
