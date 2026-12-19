@@ -22,6 +22,7 @@ internal sealed class Dictation : IDisposable
         { Width = 0, Height = 0, WindowStyle = 0 });
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(75) };
     private WaveInEvent? capture;
+    private DictationSignal? signal;
     private Process? worker;
     private Task recognition = Task.CompletedTask;
     private Task posting = Task.CompletedTask;
@@ -110,6 +111,7 @@ internal sealed class Dictation : IDisposable
             var chunks = Channel.CreateUnbounded<DictationChunk>(
                 new UnboundedChannelOptions { SingleWriter = true, SingleReader = true });
             var chunker = new DictationChunker(live);
+            signal = chunker.Signal;
             source.DataAvailable += (_, e) =>
             {
                 // NAudio reuses e.Buffer immediately. All retained samples
@@ -135,6 +137,7 @@ internal sealed class Dictation : IDisposable
             unloadAt = DateTimeOffset.MaxValue;
             source.StartRecording();
             recognition = DecodeAsync(chunks.Reader);
+            badge.UpdateSignal(signal);
             badge.Display("Идёт диктовка", listening: true);
             status("Идёт диктовка");
         }
@@ -172,6 +175,7 @@ internal sealed class Dictation : IDisposable
         if (!Busy && DateTimeOffset.Now >= unloadAt) { CloseWorker(); return; }
         if (stopping || capture is null) return;
         if (settings.HoldToDictate && !Held()) { _ = StopAsync(); return; }
+        if (signal != null) badge.UpdateSignal(signal);
         // During streaming the next edit box may gain focus in the middle
         // of a pause. Never post already accepted characters a second time.
         if (live && delivery.Pending.Length > 0 && posting.IsCompleted)
@@ -243,6 +247,7 @@ internal sealed class Dictation : IDisposable
         // Диктовка бывает разбита на несколько фрагментов. Отмечаем итог
         // один раз, независимо от количества попыток вставки готового текста.
         bool recognized = false;
+        signal = null;
         badge.Display("Распознаём диктовку");
         try
         {

@@ -13,8 +13,19 @@ VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "Audio2TXT"
 
 !include "MUI2.nsh"
+!include "FileFunc.nsh"
+; NSIS generates the uninstaller inside the build. Sign its temporary
+; executable before it is embedded so upgrades preserve publisher identity.
+!ifdef SIGN_TOOL
+    !uninstfinalize '"${SIGN_TOOL}" "%1"' = 0
+!endif
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
+; После обычной установки программу можно запустить сразу. При /S
+; эта страница пропускается, повторного запуска после /UPDATE нет.
+!define MUI_FINISHPAGE_RUN "$INSTDIR\Versions\${VERSION}\Audio2TXT.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "Запустить Audio2TXT"
+!insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "Russian"
@@ -41,9 +52,23 @@ Section "Audio2TXT" SecMain
 !ifdef NEEDS_RUNTIME
     DetailPrint "Для запуска нужен Microsoft Windows Desktop Runtime 10 x64."
 !endif
+    ; Только проверенное фоновое обновление просит перезапуск. Старое
+    ; окно освобождает тот же mutex при выходе. Не запускаем два клиента.
+    ${GetParameters} $0
+    ClearErrors
+    ${GetOptions} $0 "/UPDATE" $1
+    IfErrors Done
+    System::Call 'kernel32::OpenMutexW(i 0x100000, i 0, w "Local\Audio2TXT.Library") p.r2'
+    StrCmp $2 0 Launch
+    System::Call 'kernel32::WaitForSingleObject(p r2, i 60000) i.r3'
+    System::Call 'kernel32::CloseHandle(p r2)'
+    StrCmp $3 0 Launch
+    StrCmp $3 128 Launch Done
+Launch:
+    Exec '"$INSTDIR\Versions\${VERSION}\Audio2TXT.exe" --tray'
     Goto Done
 CopyFailed:
-    MessageBox MB_OK|MB_ICONSTOP "Не удалось записать файлы Audio2TXT. Закройте приложение и повторите установку."
+    MessageBox MB_OK|MB_ICONSTOP "Не удалось записать файлы Audio2TXT. Закройте приложение и повторите установку." /SD IDOK
     Abort
 Done:
 SectionEnd

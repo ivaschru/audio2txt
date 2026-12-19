@@ -3,8 +3,41 @@ using System.Text.Json.Serialization;
 
 namespace Audio2TXT;
 
-internal sealed record CloudJob(string JobId, string State, string? Message, long? PriceKopecks)
+internal sealed record CloudJob(string JobId, string State, string? Message, long? PriceKopecks,
+    long? ShortageKopecks = null, int? QueuePosition = null, double? FinishSeconds = null,
+    int? DurationMs = null, int? ProgressPercent = null)
 {
+    [JsonPropertyName("shortage_kopecks")] public long? ShortageSnake { init => ShortageKopecks = value; }
+    [JsonPropertyName("queue_position")] public int? QueueSnake { init => QueuePosition = value; }
+    [JsonPropertyName("finish_seconds")] public double? FinishSnake { init => FinishSeconds = value; }
+    [JsonPropertyName("duration_ms")] public int? DurationSnake { init => DurationMs = value; }
+    [JsonPropertyName("progress_percent")] public int? ProgressSnake { init => ProgressPercent = value; }
+
+    internal string Progress()
+    {
+        if (State == "running" && !string.IsNullOrEmpty(Message) && (ProgressPercent != null || Message.Contains('%')))
+            return Message;
+        string text = string.IsNullOrEmpty(Message) ? "Расшифровываем в облаке…" : Message;
+        if (State == "queued" && QueuePosition != null) text += $" · место {QueuePosition}";
+        if (FinishSeconds is double seconds)
+            return text + (DurationMs == null ? " · до проверки файла " : " · до готовности ") + Estimate(seconds);
+        return State switch
+        {
+            "queued" => text + " · уточняем время ожидания",
+            "running" => text + " · уточняем время обработки",
+            _ => text
+        };
+    }
+
+    private static string Estimate(double seconds)
+    {
+        if (seconds < 5) return "меньше 5 с";
+        if (seconds <= 55) return $"около {Math.Ceiling(seconds / 5) * 5} с";
+        var m = (int)Math.Ceiling(seconds / 60);
+        if (m < 60) return $"около {m} мин";
+        return $"около {m / 60} ч" + (m % 60 == 0 ? "" : $" {m % 60} мин");
+    }
+
     // Match the native Mac client's decoder: the upload and job APIs
     // have used both camelCase and snake_case response fields.
     [JsonPropertyName("job_id")]
@@ -27,16 +60,30 @@ internal sealed partial class Recording : INotifyPropertyChanged
         {
             cloudStatus = value;
             PropertyChanged?.Invoke(this, new(nameof(CloudStatus)));
+            PropertyChanged?.Invoke(this, new(nameof(Activity)));
             PropertyChanged?.Invoke(this, new(nameof(State)));
         }
     }
 
+    internal string? StartCard => Current?.StartCard;
+    internal bool StartPreview => Current?.StartPreview ?? false;
+    internal void RememberStart(TranscriptionDictionary snapshot)
+    {
+        PendingStart = snapshot;
+        Link.StartCard = ServerId;
+        Link.StartPreview = HasServerText;
+    }
+
+    internal long? RequiredKopecks { get; set; }
+    internal long? MissingKopecks { get; set; }
     internal bool ReadyToStart { get; set; }
     internal TranscriptionDictionary? PendingStart { get => Current?.PendingStart; set => Link.PendingStart = value; }
 
     internal void ClearCloudStatus()
     {
         ReadyToStart = false;
+        RequiredKopecks = null;
+        MissingKopecks = null;
         cloudStatus = null;
         // К моменту завершения задания кабинет мог обновить название,
         // длительность и значок облака и у невыбранной строки.
@@ -73,7 +120,7 @@ internal sealed class CloudJobs(Library library, HashSet<Guid> busy, Action<Reco
         {
             item.CloudStatus = "Загрузка записи…";
             item.JobId = await upload();
-            item.PendingStart = snapshot;
+            item.RememberStart(snapshot);
             library.Save();
             item.CloudStatus = "Проверяем состояние обработки…";
         });
@@ -81,7 +128,7 @@ internal sealed class CloudJobs(Library library, HashSet<Guid> busy, Action<Reco
 
     internal Task PollAsync(Recording item, Func<string, Task<CloudJob>> poll,
         Func<string, Task<CloudDocument>> download, Func<string, TranscriptionDictionary, Task> start,
-        bool resume = false)
+        bool resume = false, Func<string, string, bool, Task>? link = null)
     {
         if (item.JobId is not { } id) return Task.CompletedTask;
         var owner = item.AccountId;
@@ -96,7 +143,14 @@ internal sealed class CloudJobs(Library library, HashSet<Guid> busy, Action<Reco
             switch (job.State)
             {
                 case "done":
-                    library.Accept(item, await download(id));
+                    var result = await download(id);
+                    if (item.AccountId != owner || item.JobId != id) return;
+                    if (result.Document == null && result.Preview == null)
+                    {
+                        item.CloudStatus = "Ждём публикации текста…";
+                        break;
+                    }
+                    library.Accept(item, result, completedJob: id);
                     break;
                 case "failed":
                 case "cancelled":
@@ -110,23 +164,58 @@ internal sealed class CloudJobs(Library library, HashSet<Guid> busy, Action<Reco
                         item.CloudStatus = "Задание ещё не готово. Проверим ещё раз.";
                         break;
                     }
+                    item.RequiredKopecks = job.PriceKopecks;
+                    if (job.ShortageKopecks > 0)
+                    {
+                        item.PendingStart = null;
+                        item.MissingKopecks = job.ShortageKopecks;
+                        item.ReadyToStart = true;
+                        item.CloudStatus = $"Не хватает {job.ShortageKopecks / 100m:0.00} ₽. Пополните баланс и повторите запуск.";
+                        library.Save();
+                        break;
+                    }
+                    if (job.ShortageKopecks == 0 || snapshot != null) item.MissingKopecks = null;
                     var dictionary = snapshot ?? item.PendingStart;
                     if (dictionary == null || item.Removed)
                     {
                         item.ReadyToStart = true;
-                        item.CloudStatus = "Можно запустить в облаке";
+                        item.CloudStatus = item.MissingKopecks != null ? "Пополните баланс и повторите запуск." :
+                            $"Можно запустить в облаке за {job.PriceKopecks / 100m:0.00} ₽";
                         break;
+                    }
+                    // Привязка воспроизводима. При потере её ответа
+                    // повторяем только привязку, сохраняя исходный выбор.
+                    if (snapshot != null) { item.RememberStart(snapshot); library.Save(); }
+                    if (link != null && item.StartCard is { } card && card != id)
+                    {
+                        try { await link(card, id, item.StartPreview); }
+                        catch (CloudHttpException ex) when ((int)ex.Status is 404 or 409)
+                        {
+                            item.PendingStart = null;
+                            item.ReadyToStart = true;
+                            library.Save();
+                            throw;
+                        }
+                        if (item.AccountId != owner || item.JobId != id) return;
                     }
                     // Снимаем намерение на диске до отправки. Даже при обрыве
                     // связи следующий опрос только прочитает состояние задания.
                     item.PendingStart = null;
                     library.Save();
                     item.CloudStatus = "Запускаем расшифровку…";
-                    await start(id, dictionary);
+                    try { await start(id, dictionary); }
+                    catch (CloudHttpException ex) when (ex.BalanceRejected)
+                    {
+                        item.ReadyToStart = true;
+                        item.MissingKopecks = 0; // Точная сумма не пришла, не показываем её как нулевую.
+                        item.CloudStatus = "Недостаточно средств. Пополните баланс и повторите запуск.";
+                        break;
+                    }
                     item.CloudStatus = "Запись в очереди.";
                     break;
                 default:
-                    item.CloudStatus = job.Message;
+                    item.MissingKopecks = null;
+                    item.CloudStatus = job.Progress();
                     break;
             }
         });

@@ -5,13 +5,17 @@ namespace Audio2TXT;
 // В запрос попадают только изменённые поля. Явный null восстанавливает
 // запись, а отсутствие ключа trashedAt оставляет корзину как есть.
 internal sealed record RecordChange(string? Title = null, Transcript? Document = null,
-    bool TrashChanged = false, double? TrashedAt = null)
+    bool TrashChanged = false, double? TrashedAt = null, bool Manual = false)
 {
-    internal Dictionary<string, object?> Patch(int version)
+    internal Dictionary<string, object?> Patch(int version, int? duration = null)
     {
         var fields = new Dictionary<string, object?> { ["version"] = version };
         if (Title != null) fields["title"] = Title;
-        if (Document != null) fields["document"] = Document;
+        if (Document != null)
+        {
+            fields["document"] = Document.Submitted(duration);
+            if (Manual) fields["edited"] = true;
+        }
         if (TrashChanged) fields["trashedAt"] = TrashedAt;
         return fields;
     }
@@ -45,13 +49,25 @@ internal sealed partial class Recording
     internal void SetLocalText(Transcript document)
     {
         Local = document;
+        LocalEdited = false;
         if (AccountId != null && (ServerId != null || JobId != null))
-            Pending = (Pending ?? new()) with { Document = document };
+            Pending = (Pending ?? new()) with { Document = document, Manual = false };
     }
 
     internal void AcceptMetadata(CloudEntry entry)
     {
+        // При первом связывании переезжают только снимки оригинала
+        // этого ПК. Чужой кэш другого аккаунта сюда не попадает.
+        if (ServerId == null && LocalOwner == AccountId && AccountScope == null)
+        {
+            Link.History.Original ??= DeviceHistory.Original;
+            Link.History.Preview ??= DeviceHistory.Preview;
+            Link.History.Previous ??= DeviceHistory.Previous;
+        }
         ServerId = entry.Id;
+        Link.HasTranscript = entry.HasTranscript;
+        Link.Duration = entry.Duration;
+        Link.RecordingSource = entry.RecordingSource ?? Link.RecordingSource;
         ServerVersion = entry.Version;
         Link.DocumentVersion = entry.DocumentVersion ?? entry.Version;
         Link.ServerTitle = entry.Title;
@@ -78,8 +94,7 @@ internal sealed partial class Recording
         // При потере ответа сервер мог уже принять ровно этот текст.
         if (change.Document is not { } doc || DocumentVersion == (entry.DocumentVersion ?? entry.Version))
             return false;
-        return !doc.Cues.SequenceEqual(remote.Document.Cues) || doc.Speakers.Count != remote.Document.Speakers.Count ||
-            doc.Speakers.Any(x => remote.Document.Speakers.GetValueOrDefault(x.Key) != x.Value);
+        return remote.Document != null && !doc.Submitted(entry.Duration).Matches(remote.Document);
     }
 }
 
@@ -95,11 +110,18 @@ internal sealed partial class Library
         Func<bool> active, HashSet<Guid> busy)
     {
         int conflicts = 0;
+        var errors = new List<string>();
         foreach (var item in Items.Where(x => x.VisibleFor(current.AccountId)).ToArray())
         {
             if (account != current.AccountId || !active()) break;
-            var change = item.Pending;
-            var create = item.ServerId == null && item.Local != null && item.AccountScope == null &&
+            var snapshot = item.Pending;
+            var change = snapshot;
+            // Пробелы в процессе набора и нерешённый конфликт остаются
+            // на ПК. Название и корзину можно отправить независимо.
+            bool hold = item.History.Conflict || item.Working?.Empty >= 0;
+            if (hold && change != null) change = change.Title == null && !change.TrashChanged ? null :
+                change with { Document = null, Manual = false };
+            var create = !hold && item.ServerId == null && item.Working != null && item.AccountScope == null &&
                 item.LocalOwner == current.AccountId &&
                 !item.CloudDeleted && (!item.Removed || change?.TrashChanged == true);
             if ((!create && (change == null || item.ServerId == null)) || item.JobId != null ||
@@ -107,31 +129,61 @@ internal sealed partial class Library
             try
             {
                 CloudEntry? entry;
-                if (create) entry = await cloud.SaveAsync(item, current);
+                if (create)
+                {
+                    var sent = item.Working;
+                    var title = item.Title;
+                    entry = await cloud.SaveAsync(item, current);
+                    if (account != current.AccountId) break;
+                    // Первый PUT мог пересечься с набором до получения ID.
+                    // Новые правки должны уехать уже через PATCH.
+                    if (sent != item.Working || title != item.Title)
+                        item.Pending = new(title != item.Title ? item.Title : null,
+                            sent != item.Working ? item.Working : null, Manual: item.Manual);
+                }
                 else
                 {
                     var id = item.ServerId!;
                     entry = item.ServerVersion is int version
-                        ? await cloud.PatchAsync(id, change!.Patch(version), current) : null;
+                        ? await cloud.PatchAsync(id, change!.Patch(version, item.CardDuration), current) : null;
                     if (entry == null)
                     {
                         // При 409 проверяем каждое затронутое поле. На сервере
                         // могли только изменить заголовок во время правки текста.
                         var remote = await cloud.DocumentAsync(id, current);
                         if (!active() || account != current.AccountId) break;
+                        if (!ReferenceEquals(item.Pending, snapshot) || item.Purged) continue;
+                        var meta = change! with { Document = null };
+                        bool metadataConflict = item.Conflicts(meta, remote);
+                        if (!metadataConflict && change is { Manual: true, Document: { } draft } && remote.Document != null &&
+                            item.DocumentVersion != (remote.Entry.DocumentVersion ?? remote.Entry.Version))
+                        {
+                            var theirs = remote.Document.Editable((remote.Entry.DocumentVersion ?? remote.Entry.Version) > 0);
+                            var basis = item.Cabinet?.Editable(item.DocumentVersion > 0);
+                            var (merged, disputed) = basis == null ? (draft, draft.Submitted().Matches(theirs) ? new List<int>() : null)
+                                : Transcript.Merge(basis, draft, theirs);
+                            change = change with { Document = merged };
+                            item.Pending = snapshot = change;
+                            Apply(item, remote);
+                            item.History.Disputed = disputed;
+                            item.History.Conflict = disputed is not { Count: 0 };
+                            Save();
+                            if (item.History.Conflict) { conflicts++; continue; }
+                        }
                         if (item.Conflicts(change!, remote))
                         {
                             // Вместо бесконечного повтора старого PATCH оставляем
                             // локальный вариант отдельной строкой этого аккаунта.
                             // Основная строка снова принимает изменения кабинета.
                             // Копию не загружаем обратно как новую расшифровку.
-                            if (ReferenceEquals(item.Pending, change) && !item.Purged)
+                            if (ReferenceEquals(item.Pending, snapshot) && !item.Purged)
                             {
                                 Items.Insert(0, new Recording
                                 {
                                     AccountId = account, AccountScope = account,
                                     Title = item.Title + " (локальная версия)",
-                                    Local = change!.Document ?? item.Local ?? item.Cabinet,
+                                    Local = snapshot!.Document ?? item.Working,
+                                    LocalEdited = item.Manual,
                                     Created = item.Created, Duration = item.Duration,
                                     Transcribed = item.Transcribed
                                 });
@@ -139,21 +191,22 @@ internal sealed partial class Library
                                 // Команда удаления могла идти вместе с правкой
                                 // текста. В основной строке отражаем состояние
                                 // корзины с сервера, даже если там не удаляли.
-                                if (change.TrashChanged) { item.Removed = false; item.Expires = null; }
+                                if (change!.TrashChanged) { item.Removed = false; item.Expires = null; }
                                 Apply(item, remote);
                                 Save();
                             }
                             conflicts++;
                             continue;
                         }
-                        entry = await cloud.PatchAsync(id, change!.Patch(remote.Entry.Version), current);
+                        entry = await cloud.PatchAsync(id, change!.Patch(remote.Entry.Version, remote.Entry.Duration), current);
                         if (entry == null) { conflicts++; continue; }
                     }
                 }
                 // Пока HTTP-запрос выполнялся, пользователь мог снова
                 // переименовать запись. Подтверждаем только отправленную правку.
                 if (account != current.AccountId) break;
-                if (ReferenceEquals(item.Pending, change)) item.Pending = null;
+                if (ReferenceEquals(item.Pending, snapshot))
+                    item.Pending = hold && snapshot?.Document != null ? new(Document: snapshot.Document, Manual: snapshot.Manual) : null;
                 if (item.Purged)
                 {
                     item.ServerVersion = entry.Version;
@@ -167,16 +220,25 @@ internal sealed partial class Library
                 bool cached = item.ServerId == entry.Id && item.Cabinet != null &&
                     item.DocumentVersion == (entry.DocumentVersion ?? entry.Version);
                 item.AcceptMetadata(entry);
-                if (!cached) item.Cabinet = null;
+                // После PATCH текст уже подтверждён сервером. Если GET
+                // прервётся, в библиотеке должна остаться эта версия, а
+                // не исходный локальный документ до редактирования.
+                if (!cached) item.Cabinet = !create ? change?.Document?.Submitted(entry.Duration) : null;
                 Save();
-                if (cached || !active()) continue;
+                if (cached || entry.HasTranscript == false || !active()) continue;
                 var saved = await cloud.DocumentAsync(entry.Id, current);
                 if (account != current.AccountId) break;
                 Apply(item, saved);
                 Save();
             }
+            catch (CloudHttpException ex) when ((int)ex.Status == 422)
+            {
+                // Отказ валидации относится только к одной записи.
+                errors.Add(item.Title + " — " + ex.Message);
+            }
             finally { busy.Remove(item.Id); }
         }
+        if (errors.Count > 0) throw new InvalidDataException(string.Join("\n", errors));
         return conflicts;
     }
 }

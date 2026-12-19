@@ -97,6 +97,11 @@ public partial class MainWindow
         else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.Q) _ = Exit();
         else if (Tour.IsVisible) return;
         else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.OemComma) ShowSettings();
+        else if (LibraryView.IsVisible && Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.F && Text != null) FindClick(this, e);
+        else if (LibraryView.IsVisible && editing != null && Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.Z) UndoEdit(this, e);
+        else if (LibraryView.IsVisible && editing != null && Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.Y) RedoEdit(this, e);
+        else if (LibraryView.IsVisible && e.Key == Key.Escape && SearchRow.IsVisible) HideFind(this, e);
+        else if (LibraryView.IsVisible && e.Key == Key.Escape && editing != null) StopEditing();
         else if (LibraryView.IsVisible && e.Key == Key.F2) RenameClick(this, e);
         else return;
         e.Handled = true;
@@ -302,7 +307,11 @@ public partial class MainWindow
         {
             Line("Audio2TXT для Windows  ·  " + VersionNumber);
             Toggle("Проверять обновления автоматически", prefs.CheckUpdates, enabled => prefs.CheckUpdates = enabled);
-            Line("Проверяется отдельный канал Windows на GitHub. Загрузка и установка выполняются по вашему выбору.", true);
+            Toggle("Устанавливать подписанные обновления в фоне", prefs.InstallUpdates, enabled => prefs.InstallUpdates = enabled);
+            Line("При включённых автопроверке и автоустановке программа обновится после завершения работы в фоне. Для автоустановки нужна подписанная версия Audio2TXT.", true);
+            Line(prefs.LastUpdateCheck is { } last ? $"Последняя проверка {last.LocalDateTime:g}" : "Проверок пока не было", true);
+            if (prefs.CheckUpdates && prefs.LastUpdateCheck is { } date)
+                Line($"Следующая проверка с {date.AddDays(1).LocalDateTime:g}", true);
             ActionButton("Проверить обновления", async (_, _) => await CheckVersion(true));
             ActionButton("Открыть выпуски на GitHub", (_, _) => Cloud.Open(new Uri(ReleasePage)));
         }
@@ -347,7 +356,7 @@ public partial class MainWindow
         dialog.ShowDialog();
     }
 
-    private const string ReleasePage = "https://github.com/ivaschru/audio2txt/releases";
+    private const string ReleasePage = WindowsRelease.Releases;
     private static Version VersionNumber => new(typeof(App).Assembly.GetName().Version!.ToString(3));
     private bool checking;
     private async Task CheckVersion(bool manual)
@@ -360,28 +369,27 @@ public partial class MainWindow
             if (manual) Status("Проверяем обновления…");
             using var client = new HttpClient();
             client.DefaultRequestHeaders.UserAgent.ParseAdd("Audio2TXT-Windows/" + VersionNumber);
-            // Never install a Mac release, draft or prerelease on Windows.
-            // Open a fixed publisher page; no executable runs on a timer.
             using var json = JsonDocument.Parse(await client.GetStringAsync("https://api.github.com/repos/ivaschru/audio2txt/releases?per_page=100"));
-            Version? latest = null;
-            const string prefix = "windows-v";
-            foreach (var release in json.RootElement.EnumerateArray())
-            {
-                var tag = release.GetProperty("tag_name").GetString()!;
-                if (release.GetProperty("draft").GetBoolean() || release.GetProperty("prerelease").GetBoolean() ||
-                    !tag.StartsWith(prefix, StringComparison.Ordinal) || !Version.TryParse(tag[prefix.Length..], out var version)) continue;
-                if (version > latest) latest = version;
-            }
+            var latest = WindowsRelease.Latest(json.RootElement);
             prefs.LastUpdateCheck = DateTimeOffset.UtcNow;
             library.SaveSettings();
-            if (latest > VersionNumber)
+            if (latest == null || latest.Version <= VersionNumber)
             {
-                Status("Доступна версия " + latest + " для Windows. Откройте настройки обновлений.");
-                if (manual) Cloud.Open(new Uri(ReleasePage + "/tag/" + prefix + latest));
+                if (manual) Status(latest == null ? "Публичных выпусков для Windows пока нет." : "Установлена актуальная версия.");
+                return;
             }
-            else if (manual) Status(latest == null ? "Публичных выпусков для Windows пока нет." : "Установлена актуальная версия.");
+            if (!manual && !prefs.CheckUpdates) return;
+            if (manual) { Cloud.Open(latest.Page); return; }
+            if (!prefs.InstallUpdates || latest.Installer == null)
+            {
+                ShowLibrary();
+                if (MessageBox.Show(this, $"Доступна версия {latest.Version} для Windows. Открыть страницу загрузки?",
+                    "Audio2TXT", MessageBoxButton.YesNo) == MessageBoxResult.Yes) Cloud.Open(latest.Page);
+                return;
+            }
+            await StageUpdate(client, latest);
         }
-        catch (Exception ex) { if (manual) Status("Не удалось проверить обновления. " + ex.Message); }
+        catch (Exception ex) { Status("Не удалось проверить обновления. " + ex.Message); }
         finally { checking = false; }
     }
 }

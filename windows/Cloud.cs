@@ -10,12 +10,7 @@ using System.Text.Json.Serialization;
 
 namespace Audio2TXT;
 
-internal sealed class CloudHttpException(HttpStatusCode status, string message) : Exception(message)
-{
-    public HttpStatusCode Status { get; } = status;
-}
-
-internal sealed class Cloud : IRecordCloud, IDictionaryCloud, IPreferenceCloud
+internal sealed class Cloud : IRecordCloud, IRecordingCards, IDictionaryCloud, IPreferenceCloud
 {
     private const string Client = "audio2txt-windows";
     private const string Native = "/api/v1/macos";
@@ -191,11 +186,23 @@ internal sealed class Cloud : IRecordCloud, IDictionaryCloud, IPreferenceCloud
         SendAsync<LibraryPage>(Native + "/library" + query, HttpMethod.Get, account);
 
     public Task<CloudDocument> DocumentAsync(string id, CloudAccount account) =>
-        SendAsync<CloudDocument>(Resource(id), HttpMethod.Get, account);
+        SendAsync<CloudDocument>(Resource(id) + "?cards=1&includeOriginal=1", HttpMethod.Get, account);
 
     public Task<CloudEntry> SaveAsync(Recording item, CloudAccount account) =>
         SendAsync<CloudEntry>(Resource(item.Id.ToString()), HttpMethod.Put, account,
-            new DocumentPayload(item.Title, item.Duration, item.Local, item.RecordedAt, item.Pending?.TrashedAt));
+            new DocumentPayload(item.Title, item.Duration, item.Working?.Submitted(item.CardDuration),
+                item.RecordedAt, item.Pending?.TrashedAt, item.Manual ? true : null));
+
+    public Task<CloudEntry> SaveCardAsync(Recording item, CloudAccount account) =>
+        SendAsync<CloudEntry>(Native + "/recordings/" + item.Id, HttpMethod.Put, account,
+            new { item.Title, item.Duration, recordedAt = item.RecordedAt, sourceClient = "Windows" });
+
+    public Task<Receipt> LinkAsync(string card, string jobId, bool preview, CloudAccount account) =>
+        SendAsync<Receipt>(Resource(card) + "/processing", HttpMethod.Post, account, new { jobId, preview });
+
+    public Uri BuyMinutes => new(origin, "/audio/wallet/buy");
+    public Task<CloudBalance> BalanceAsync(CloudAccount account) =>
+        SendAsync<CloudBalance>("/api/v1/balance", HttpMethod.Get, account);
 
     // Исправляем только метаданные. Повторный PUT затёр бы правки в кабинете.
     public Task<CloudEntry> SetRecordedAtAsync(string id, double recordedAt, CloudAccount account) =>
@@ -222,8 +229,8 @@ internal sealed class Cloud : IRecordCloud, IDictionaryCloud, IPreferenceCloud
         await using var audio = File.OpenRead(path);
         var fingerprint = Convert.ToHexStringLower(await SHA256.HashDataAsync(audio));
         var name = string.Concat(item.Title.EnumerateRunes().Take(140).Select(x => x.ToString())) + Path.GetExtension(path);
-        var upload = await SendAsync<Upload>("/api/v1/uploads", HttpMethod.Post, account,
-            new UploadPayload(name, audio.Length, fingerprint, speakers, item.RecordedAt));
+        var upload = await UploadRetry.Send(() => SendAsync<Upload>("/api/v1/uploads", HttpMethod.Post, account,
+            new UploadPayload(name, audio.Length, fingerprint, speakers, item.RecordedAt)));
         var offset = upload.Offset;
         if (offset < 0 || offset > audio.Length || upload.ChunkSize is <= 0 or > 32 * 1024 * 1024)
             throw new InvalidDataException("Сервер вернул недопустимые параметры загрузки.");
@@ -234,19 +241,22 @@ internal sealed class Cloud : IRecordCloud, IDictionaryCloud, IPreferenceCloud
             audio.Position = offset;
             var size = (int)Math.Min(buffer.Length, audio.Length - offset);
             await audio.ReadExactlyAsync(buffer.AsMemory(0, size));
-            using var request = Request(route, HttpMethod.Patch, account);
-            request.Content = new ByteArrayContent(buffer, 0, size);
-            request.Content.Headers.ContentType = new("application/octet-stream");
-            request.Headers.Add("Upload-Offset", offset.ToString(System.Globalization.CultureInfo.InvariantCulture));
-            using var response = await http.SendAsync(request);
-            if (response.StatusCode != HttpStatusCode.Conflict) await CheckAsync(response);
-            var confirmed = await response.Content.ReadFromJsonAsync<OffsetResult>(Library.Json);
+            var confirmed = await UploadRetry.Send(async () =>
+            {
+                using var request = Request(route, HttpMethod.Patch, account);
+                request.Content = new ByteArrayContent(buffer, 0, size);
+                request.Content.Headers.ContentType = new("application/octet-stream");
+                request.Headers.Add("Upload-Offset", offset.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                using var response = await http.SendAsync(request);
+                if (response.StatusCode != HttpStatusCode.Conflict) await CheckAsync(response);
+                return await response.Content.ReadFromJsonAsync<OffsetResult>(Library.Json);
+            });
             if (confirmed is null || confirmed.Offset <= offset || confirmed.Offset > audio.Length)
                 throw new InvalidDataException("Сервер не подтвердил блок. Повторите отправку.");
             offset = confirmed.Offset;
             progress((double)offset / audio.Length);
         }
-        return (await SendAsync<Finished>(route + "/finish", HttpMethod.Post, account)).JobId;
+        return (await UploadRetry.Send(() => SendAsync<Finished>(route + "/finish", HttpMethod.Post, account))).JobId;
     }
 
     private static string Resource(string id) => Native + "/library/" + Uri.EscapeDataString(id);
@@ -276,10 +286,10 @@ internal sealed class Cloud : IRecordCloud, IDictionaryCloud, IPreferenceCloud
     private static async Task CheckAsync(HttpResponseMessage response)
     {
         if (response.IsSuccessStatusCode) return;
-        string? message = null;
-        try { message = (await response.Content.ReadFromJsonAsync<ApiError>(Library.Json))?.Error; }
+        ApiError? details = null;
+        try { details = await response.Content.ReadFromJsonAsync<ApiError>(Library.Json); }
         catch (JsonException) { }
-        throw new CloudHttpException(response.StatusCode, message ?? $"Ошибка сервера ({(int)response.StatusCode}).");
+        throw new CloudHttpException(response.StatusCode, details?.Error ?? $"Ошибка сервера ({(int)response.StatusCode}).", details?.Code);
     }
 
     private sealed record Token(
@@ -292,6 +302,7 @@ internal sealed class Cloud : IRecordCloud, IDictionaryCloud, IPreferenceCloud
     {
         [System.Text.Json.Serialization.JsonPropertyName("error")]
         public string? Error { get; init; }
+        public string? Code { get; init; }
     }
     private sealed record Upload(string UploadId, long Offset, int ChunkSize)
     {

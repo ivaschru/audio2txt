@@ -101,7 +101,7 @@ def prepare(destination):
     # Воркеры, разбивка, FFT/декодер, сборка документа и обработка
     # перебиваний остаются исходными. Адаптер только переводит postMessage
     # из интерфейса WKWebView в WebView2 и подключает графы ONNX.
-    for name in ['prepare.js', 'host.js', 'index.html']:
+    for name in ['prepare.js', 'host.js', 'progress.mjs', 'index.html']:
         (engine / name).write_bytes(inputs[MAC + 'EngineHost/' + name])
     (engine / 'windows.js').write_bytes((PROJECT / 'WebViewBridge.js').read_bytes())
     page = engine / 'index.html'

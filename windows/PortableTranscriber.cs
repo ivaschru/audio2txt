@@ -13,10 +13,12 @@ namespace Audio2TXT;
 internal static class PortableTranscriber
 {
     internal static async Task<Transcript> TranscribeAsync(string resources, string models, string audio,
-        bool speakers, IProgress<EngineProgress>? progress = null, TranscriptionDictionary? dictionary = null)
+        bool speakers, IProgress<EngineProgress>? progress = null, TranscriptionDictionary? dictionary = null,
+        Settings? settings = null, int durationMs = 0, CancellationToken token = default)
     {
-        using var inference = new NativeInference(resources, models, dictionary?.Hotwords ?? "");
-        var document = await RunAsync(resources, models, audio, speakers, progress, inference, null)
+        using var inference = await Task.Run(() => new NativeInference(resources, models, dictionary?.Hotwords ?? ""), token);
+        token.ThrowIfCancellationRequested();
+        var document = await RunAsync(resources, models, audio, speakers, progress, inference, null, settings, durationMs, token)
             ?? throw new InvalidDataException("Движок не вернул расшифровку.");
         // Правила применяем к готовому локальному тексту после восстановления
         // перебиваний. Облачный текст уже обработал сервер. Диагностический
@@ -28,7 +30,8 @@ internal static class PortableTranscriber
         RunAsync(resources, models, audio, false, null, null, wave);
 
     private static async Task<Transcript?> RunAsync(string resources, string models, string audio,
-        bool speakers, IProgress<EngineProgress>? progress, NativeInference? inference, WaveFileWriter? wave)
+        bool speakers, IProgress<EngineProgress>? progress, NativeInference? inference, WaveFileWriter? wave,
+        Settings? settings = null, int durationMs = 0, CancellationToken token = default)
     {
         using var origin = new EngineOrigin(resources, models, audio);
         // Keep the top-level WPF window independent: CLI checks and jobs that
@@ -58,6 +61,10 @@ internal static class PortableTranscriber
             controller.IsVisible = false;
             var web = controller.CoreWebView2;
             var result = new TaskCompletionSource<Transcript?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            // Отмена завершает ожидание JS. Уже начатый ONNX-вызов нельзя
+            // прервать освобождением модели. Дожидаемся его перед Dispose.
+            var pending = new HashSet<Task<string>>();
+            using var registration = token.Register(() => result.TrySetCanceled(token));
             var expected = origin.Page.AbsoluteUri;
             void Fail(string message) => result.TrySetException(new InvalidDataException(message));
 
@@ -85,7 +92,9 @@ internal static class PortableTranscriber
                             // Do not await the JS promise inside ExecuteScript.
                             // The shared host sends progress and the final JSON.
                             await web.ExecuteScriptAsync(wave is null
-                                ? "void window.runAudio2TXT(" + (speakers ? "true" : "false") + ");"
+                                ? "void window.runAudio2TXT(" + JsonSerializer.Serialize(speakers) + "," +
+                                    JsonSerializer.Serialize(settings?.Rates(speakers) ?? []) + "," +
+                                    JsonSerializer.Serialize(durationMs / 1000.0) + ");"
                                 : "void window.extractCloudAudio();");
                             break;
                         case "pcm" when wave != null:
@@ -101,8 +110,14 @@ internal static class PortableTranscriber
                         case "infer" when inference != null:
                             // Keep the STA responsive during CPU inference and
                             // return the answer to this exact private page.
-                            var response = await Task.Run(() => inference.Reply(msg));
-                            if (!result.Task.IsCompleted) web.PostWebMessageAsJson(response);
+                            var request = Task.Run(() => inference.Reply(msg));
+                            pending.Add(request);
+                            try
+                            {
+                                var response = await request;
+                                if (!result.Task.IsCompleted) web.PostWebMessageAsJson(response);
+                            }
+                            finally { pending.Remove(request); }
                             break;
                         case "progress":
                             progress?.Report(new(msg.GetProperty("label").GetString() ?? "",
@@ -112,14 +127,22 @@ internal static class PortableTranscriber
                             Fail(msg.GetProperty("message").GetString() ?? "Не удалось расшифровать запись.");
                             break;
                         case "result" when wave is null:
-                            result.TrySetResult(msg.GetProperty("document").Deserialize<Transcript>(Library.Json));
+                            var document = msg.GetProperty("document").Deserialize<Transcript>(Library.Json);
+                            if (result.TrySetResult(document) && settings != null &&
+                                msg.TryGetProperty("timing", out var timing) && timing.ValueKind == JsonValueKind.Object)
+                                settings.Remember(speakers, timing.Deserialize<Dictionary<string, double>>()!);
                             break;
                     }
                 }
                 catch (Exception ex) { result.TrySetException(ex); }
             };
             web.Navigate(expected);
-            return await result.Task;
+            try { return await result.Task; }
+            finally
+            {
+                // Сообщения об ошибках передаются через result выше.
+                await ((Task)Task.WhenAll(pending.ToArray())).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            }
         }
         finally { controller.Close(); }
     }

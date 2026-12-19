@@ -21,6 +21,9 @@ internal sealed class DictationBadge : Window
     private readonly TextBlock label = new() { TextWrapping = TextWrapping.Wrap, MaxWidth = 290, FontWeight = FontWeights.SemiBold };
     private readonly StackPanel buttons = new() { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 10, 0, 0) };
     private readonly TextBlock dot = new() { Text = "●", Margin = new Thickness(0, 0, 9, 0) };
+    private readonly TextBlock duration = new() { Margin = new Thickness(10, 0, 0, 0) };
+    private readonly StackPanel waveform = new() { Orientation = Orientation.Horizontal, Height = 38,
+        HorizontalAlignment = HorizontalAlignment.Center };
     private IntPtr handle;
     private System.Drawing.Point? drag;
 
@@ -41,12 +44,26 @@ internal sealed class DictationBadge : Window
         SetResourceReference(FontSizeProperty, "BodySize");
         SetResourceReference(ForegroundProperty, "Ink");
         dot.SetResourceReference(TextBlock.ForegroundProperty, "Accent");
-        var heading = new StackPanel { Orientation = Orientation.Horizontal, Cursor = Cursors.SizeAll };
+        var heading = new DockPanel { Cursor = Cursors.SizeAll };
         heading.Children.Add(dot);
+        DockPanel.SetDock(duration, Dock.Right);
+        heading.Children.Add(duration);
         heading.Children.Add(label);
-        var body = new StackPanel();
+        // Меняем содержимое нижней строки без перемещения панели на
+        // мониторе и без захвата фокуса у активного поля ввода.
+        var body = new StackPanel { Width = 326 };
         body.Children.Add(heading);
-        body.Children.Add(buttons);
+        var lower = new Grid { MinHeight = 50 };
+        for (int i = 0; i < DictationSignal.Columns; i++)
+        {
+            var bar = new Border { Width = 3, Height = 2, Margin = new Thickness(1, 0, 1, 0),
+                CornerRadius = new CornerRadius(1.5), VerticalAlignment = VerticalAlignment.Center };
+            bar.SetResourceReference(Border.BackgroundProperty, "Accent");
+            waveform.Children.Add(bar);
+        }
+        lower.Children.Add(waveform);
+        lower.Children.Add(buttons);
+        body.Children.Add(lower);
         var frame = new Border { Child = body, BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(14), Padding = new Thickness(16, 12, 16, 12) };
         frame.SetResourceReference(Border.BackgroundProperty, "Paper");
@@ -96,6 +113,7 @@ internal sealed class DictationBadge : Window
     {
         dismiss.Stop();
         label.Text = text;
+        waveform.Visibility = duration.Visibility = listening ? Visibility.Visible : Visibility.Collapsed;
         dot.Text = listening ? "●" : copy is not null ? "!" : "◌";
         buttons.Children.Clear();
         buttons.Visibility = copy is null ? Visibility.Collapsed : Visibility.Visible;
@@ -112,6 +130,21 @@ internal sealed class DictationBadge : Window
         UpdateLayout();
         if (drag is null) Position();
         if (transient) dismiss.Start();
+    }
+
+    internal void UpdateSignal(DictationSignal source)
+    {
+        var (elapsed, levels) = source.Read();
+        duration.Text = elapsed.TotalHours >= 1
+            ? $"{(int)elapsed.TotalHours}:{elapsed.Minutes:00}:{elapsed.Seconds:00}"
+            : $"{elapsed.Minutes:00}:{elapsed.Seconds:00}";
+        for (int i = 0; i < levels.Length; i++)
+        {
+            // Отображаем мощность от –60 до 0 дБ. В тишине видна только
+            // базовая линия. На шкалу не влияет частота таймера окна.
+            double db = 10 * Math.Log10(Math.Max(1e-6, levels[i]));
+            ((Border)waveform.Children[i]).Height = 2 + 34 * Math.Clamp((db + 60) / 60, 0, 1);
+        }
     }
 
     private void Position()

@@ -1,4 +1,4 @@
-Audio2TXT for Windows 1.2.1
+Audio2TXT for Windows 1.6.8
 GigaAM-v4 RNN-T (ai-sage / Altushkins, MIT), Nemotron 3 Diarization
 (NVIDIA / ONNX Community, OpenMDW 1.1) and Conv-TasNet Libri2Mix
 (Joris Cosentino et al. / welcomyou, CC BY-SA 4.0) are downloaded

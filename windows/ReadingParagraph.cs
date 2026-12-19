@@ -7,7 +7,16 @@ namespace Audio2TXT;
 internal sealed class ReadingParagraph(string speaker, Cue segment) : INotifyPropertyChanged
 {
     public string Speaker { get; } = speaker;
-    public Cue Segment { get; } = segment;
+    public Cue Segment { get; private set; } = segment;
+
+    // Обновляем одну видимую строку без переустановки ItemsSource на каждый
+    // символ. Выделение текста и позиция курсора остаются в поле редактора.
+    internal void UpdateText(Cue value)
+    {
+        Segment = value;
+        PropertyChanged?.Invoke(this, new(nameof(Text)));
+        PropertyChanged?.Invoke(this, new(nameof(Segment)));
+    }
     public string Text => Segment.Text;
 
     // Подсветка принадлежит строке представления. При повторном создании

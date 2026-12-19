@@ -1,11 +1,11 @@
 {
-  "tag": "macos-v1.2.1",
-  "revision": "d108eb30b4c53b55e1241037942fb04d7e16ec3d",
+  "tag": "macos-v1.6.8",
+  "revision": "812a9cc7ff5d0f64582b2691263b5a2342a2584b",
   "silero": "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
   "sources": {
     "LICENSE": "43b5197607daafebffe6335cff4ad65e7c4ed8aaf237f77f7df4b47ae86802d2",
     "macos/Resources/engine.sha256": "76e7f87ed32249e740d0cc25f6fb04816d8745c7ee0547fce8f09a87131f3e41",
-    "macos/Resources/EngineHost/host.js": "3478c09807c87e807dee3bf59de501ce8639f15a45145bf564f4b6f04a35ad17",
+    "macos/Resources/EngineHost/host.js": "f4f3860ea781282748e6ab25fa09c7557d0d78a84ba88a3b59ddf767954a966f",
     "macos/Resources/EngineHost/index.html": "ee997263415d8b03aa6cabc80194c1765e8ec6b9462d6457369ad8f8707af0e5",
     "macos/Resources/EngineHost/prepare.js": "8e6a075a2c9e87343b1bb25ba078badad1d1ac47d49abdb2416e1311f52258fc",
     "shared/transcription/portable-engine/decoder/FFmpeg.LICENSE.txt": "246041b6ecf9bc32d718a62c57877c78b5eb397b6467e74ed7ae2626ab189c30",
@@ -26,8 +26,9 @@
     "shared/transcription/portable-engine/runtime/sherpa-onnx.LICENSE.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
     "shared/transcription/portable-engine/wasm.sha256": "a4b7c23ed84d63a96af2157cff4477353f5faa247e699eadc0f3a1ffe11bf555",
     "shared/transcription/portable-engine/worker-pcm-v3.js": "0fdefb60fd64f4e12dafbc3ea4800ed51d2283e5320941bedd3db11eedf1c535",
-    "macos/Resources/offline.py": "17adb97b676a5890de637de00a060d45454502edb79182984bfbc92ab8c7f1af",
+    "macos/Resources/offline.py": "f33a576be6a11181de46ec6be70b3dec9164540960be35a750be6d96fcea1e1b",
     "macos/NativeInference/graphs/gigaam-weight-only.onnx": "27f7d3d392ff5d6ec56e1489313fd39ce5b8cdfdd36c6deb0670270bcf0243e6",
-    "macos/NativeInference/graphs/nemotron-apple.onnx": "d070d3575fc14f018be4351dca5ecfe3e0d2ca5defbfccbc162d707b20e5b37b"
+    "macos/NativeInference/graphs/nemotron-apple.onnx": "d070d3575fc14f018be4351dca5ecfe3e0d2ca5defbfccbc162d707b20e5b37b",
+    "macos/Resources/EngineHost/progress.mjs": "4470bd13c4589926fa2739cf69c2c95ba970fcc51eed51dd8f9f90844186b17a"
   }
 }

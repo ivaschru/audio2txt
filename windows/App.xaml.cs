@@ -60,6 +60,7 @@ public partial class App : Application
             && Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
                 "AppsUseLightTheme", 1) is 0);
         Set("Ink", dark ? "#F2EFEB" : "#202623");
+        Set("CloudReady", dark ? "#78DFA8" : "#156743");
         Set("Accent", dark ? "#FF9876" : "#A43D1D");
         Set("Paper", dark ? "#1C1C1E" : "#FCFAF7");
         Set("Panel", dark ? "#272629" : "#F2EEE8");
