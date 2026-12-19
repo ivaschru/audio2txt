@@ -60,7 +60,21 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Margin="1,3">
                                         <DockPanel>
-                                            <TextBlock DockPanel.Dock="Right" Text="{Binding CloudMark}" Foreground="{DynamicResource Accent}"/>
+                                            <TextBlock DockPanel.Dock="Right" Text="{Binding CloudMark}" ToolTip="{Binding CloudHint}"
+                                                       AutomationProperties.Name="{Binding CloudHint}">
+                                                <TextBlock.Style>
+                                                    <Style TargetType="TextBlock">
+                                                        <Setter Property="FontFamily" Value="Segoe MDL2 Assets"/>
+                                                        <Setter Property="Foreground" Value="{DynamicResource Secondary}"/>
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding CloudReady}" Value="True">
+                                                                <Setter Property="FontFamily" Value="Segoe UI Symbol"/>
+                                                                <Setter Property="Foreground" Value="{DynamicResource CloudReady}"/>
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </TextBlock.Style>
+                                            </TextBlock>
                                             <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
                                         </DockPanel>
                                         <TextBlock Text="{Binding Subtitle}" Foreground="{DynamicResource Secondary}" FontSize="{DynamicResource SmallSize}" TextTrimming="CharacterEllipsis"/>
@@ -91,6 +105,8 @@
                         <DockPanel>
                             <Button DockPanel.Dock="Right" AutomationProperties.Name="Действия с записью" Click="DetailMenu">…</Button>
                             <Button DockPanel.Dock="Right" AutomationProperties.Name="Переименовать" ToolTip="Переименовать" FontFamily="Segoe MDL2 Assets" Click="RenameClick">&#xE70F;</Button>
+                            <ProgressBar x:Name="CardActivity" DockPanel.Dock="Right" Width="44" Height="5" Margin="4"
+                                         Visibility="Collapsed" IsIndeterminate="True" AutomationProperties.Name="Идёт обработка записи"/>
                             <TextBlock x:Name="TitleText" FontSize="{DynamicResource HeadingSize}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
                         </DockPanel>
                         <DockPanel x:Name="Player" Margin="0,8,0,4">
@@ -100,6 +116,10 @@
                                     ValueChanged="SeekChanged" Thumb.DragStarted="SeekStarted" Thumb.DragCompleted="SeekCompleted"
                                     AutomationProperties.Name="Позиция воспроизведения"/>
                         </DockPanel>
+                        <WrapPanel>
+                            <Button x:Name="BuyButton" Visibility="Collapsed" Click="BuyClick">Пополнить баланс</Button>
+                            <Button x:Name="CabinetButton" Visibility="Collapsed" Click="CabinetClick">Открыть в кабинете</Button>
+                        </WrapPanel>
                         <Border x:Name="ProcessingCard" BorderBrush="{DynamicResource Edge}" BorderThickness="1" CornerRadius="12" Margin="0,7,0,12" Padding="10">
                         <Expander x:Name="RecognizePanel" Header="Расшифровать" IsExpanded="True">
                             <StackPanel Margin="4,8,0,4">
@@ -109,7 +129,7 @@
                                     <Button x:Name="LocalButton" Style="{StaticResource Primary}" Click="LocalClick">На этом ПК</Button>
                                     <Button x:Name="CloudButton" Click="CloudClick">В облаке</Button>
                                 </WrapPanel>
-                                <TextBlock Text="{Binding SelectedItem.CloudStatus, ElementName=Recordings}"
+                                <TextBlock Text="{Binding SelectedItem.Activity, ElementName=Recordings}"
                                            Foreground="{DynamicResource Secondary}" FontSize="{DynamicResource SmallSize}"
                                            TextWrapping="Wrap">
                                     <TextBlock.Style>
@@ -126,17 +146,36 @@
                         </Expander>
                         </Border>
                         <WrapPanel x:Name="TextControls" Margin="0,0,0,4" Visibility="Collapsed">
-                            <ComboBox x:Name="TextMode" Width="143" Margin="0,0,8,6" SelectionChanged="TextModeChanged"
-                                      AutomationProperties.Name="Версия расшифровки">
-                                <ComboBoxItem>Локальная</ComboBoxItem><ComboBoxItem>Из кабинета</ComboBoxItem>
-                            </ComboBox>
+                            <Button x:Name="EditButton" Click="EditClick">Изменить</Button>
+                            <Button x:Name="Versions" Click="VersionsClick">Сравнить</Button>
+                            <Button Click="FindClick" ToolTip="Поиск по тексту и именам (Ctrl+F)">Найти</Button>
                             <Button x:Name="ExportButton" Click="ExportClick">Экспорт</Button>
 
                             <Button x:Name="UploadText" Click="UploadTextClick">В кабинет</Button>
                         </WrapPanel>
                     </StackPanel>
-                    <ListBox x:Name="TranscriptRows" Background="{DynamicResource Paper}" MouseDoubleClick="CueClick"
-                             KeyDown="CueKey" AutomationProperties.Name="Реплики расшифровки"
+                    <DockPanel DockPanel.Dock="Top" x:Name="SearchRow" Visibility="Collapsed">
+                        <Button DockPanel.Dock="Right" Click="HideFind" AutomationProperties.Name="Закрыть поиск">×</Button>
+                        <Button DockPanel.Dock="Right" Click="NextMatch">Далее</Button>
+                        <TextBox x:Name="Needle" Margin="0,0,6,6" Padding="5" AutomationProperties.Name="Поиск по расшифровке" KeyDown="FindKeys"/>
+                    </DockPanel>
+                    <ScrollViewer DockPanel.Dock="Bottom" x:Name="EditBar" Visibility="Collapsed" MaxHeight="165"
+                                  VerticalScrollBarVisibility="Auto">
+                        <StackPanel Margin="0,4,0,0">
+                            <TextBox x:Name="Draft" TextWrapping="Wrap" AcceptsReturn="True" Padding="6"
+                                     MinHeight="44" MaxHeight="78" VerticalScrollBarVisibility="Auto" TextChanged="Typed"
+                                     AutomationProperties.Name="Текст выбранной реплики"/>
+                            <WrapPanel Margin="0,5,0,0">
+                                <Button Click="SpeakerClick">Голос</Button>
+                                <Button Click="EditTime">Время</Button>
+                                <Button Click="StructureClick">Реплика</Button>
+                                <Button Click="UndoEdit" ToolTip="Отменить правку (Ctrl+Z)" AutomationProperties.Name="Отменить правку">↶</Button>
+                                <Button Click="RedoEdit" ToolTip="Вернуть правку (Ctrl+Y)" AutomationProperties.Name="Вернуть правку">↷</Button>
+                            </WrapPanel>
+                        </StackPanel>
+                    </ScrollViewer>
+                    <ListBox x:Name="TranscriptRows" SelectionChanged="ChooseRow" Background="{DynamicResource Paper}" MouseDoubleClick="CueClick"
+                             KeyDown="CueKey" PreviewMouseRightButtonUp="CueMenu" AutomationProperties.Name="Реплики расшифровки"
                              ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                         <ListBox.ItemTemplate>
                             <DataTemplate>

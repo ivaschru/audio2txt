@@ -19,7 +19,7 @@ internal sealed class LocalEngine(string root)
     public bool DictationReady => IsReady && File.Exists(Python) && File.Exists(DictationMarker);
     public event Action<EngineProgress>? Changed;
 
-    private IProgress<EngineProgress> Progress() => new Progress<EngineProgress>(p => Changed?.Invoke(p));
+
 
     // Окно, карточки и диктовка работают на одном диспетчере WPF. Повторный
     // запрос ждёт уже начатую загрузку. Остановка завершает всех ожидающих
@@ -135,10 +135,14 @@ internal sealed class LocalEngine(string root)
     public Task ExtractAudioAsync(string audio, NAudio.Wave.WaveFileWriter wave) =>
         PortableTranscriber.ExtractAudioAsync(Resources, root, audio, wave);
 
-    public async Task<Transcript> RecognizeAsync(string audio, bool speakers, TranscriptionDictionary dictionary)
+    public async Task<Transcript> RecognizeAsync(string audio, bool speakers, TranscriptionDictionary dictionary,
+        Settings settings, int duration, IProgress<EngineProgress> progress, CancellationToken token)
     {
-        await EnsureReadyAsync();
-        return await PortableTranscriber.TranscribeAsync(Resources, root, audio, speakers, Progress(), dictionary);
+        // Отмена одной карточки прекращает только её ожидание загрузки,
+        // оставляя доступ к моделям для диктовки и остальных записей.
+        await EnsureReadyAsync().WaitAsync(token);
+        return await PortableTranscriber.TranscribeAsync(Resources, root, audio, speakers, progress, dictionary,
+            settings, duration, token);
     }
 
     // The test CLI mirrors the Mac entry point. It never uses the account,

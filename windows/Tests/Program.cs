@@ -113,6 +113,8 @@ try
     SelfTest.Run(null);
     Console.WriteLine("OK dictionary hints, spelling, speaker boundaries and cloud payload");
     Console.WriteLine("OK touch tap, vertical scroll, partial and full left swipe, reversal and right swipe");
+    await CardSyncCheck.Run(Path.Combine(temporary.FullName, "cards"));
+    await ParityCheck.Run(Path.Combine(temporary.FullName, "parity"));
     await ModelDownloadCheck.Run(Path.Combine(temporary.FullName, "model-check"));
     await CloudJobsCheck.Run(Path.Combine(temporary.FullName, "jobs"));
     await LibrarySyncCheck.Run(Path.Combine(temporary.FullName, "sync"));

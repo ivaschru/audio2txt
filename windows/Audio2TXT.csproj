@@ -8,7 +8,7 @@
     <Nullable>enable</Nullable>
     <AssemblyName>Audio2TXT</AssemblyName>
     <RootNamespace>Audio2TXT</RootNamespace>
-    <Version>1.2.1</Version>
+    <Version>1.6.8</Version>
     <ApplicationIcon Condition="Exists('Resources/Audio2TXT.ico')">Resources/Audio2TXT.ico</ApplicationIcon>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>

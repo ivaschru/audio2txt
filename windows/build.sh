@@ -38,7 +38,17 @@ else
     defines+=("-DNEEDS_RUNTIME")
 fi
 
+# Подписывающая команда получает только имя файла. Ключ и настройки
+# штампа времени остаются у поставщика подписи, вне репозитория и NSIS.
+if [[ -n "${AUDIO2TXT_SIGN_TOOL:-}" ]]; then
+    "$AUDIO2TXT_SIGN_TOOL" "$work/app/Audio2TXT.exe"
+    defines+=("-DSIGN_TOOL=$AUDIO2TXT_SIGN_TOOL")
+fi
+
 # NSIS runs on Mac while generating the x64 application's Windows setup EXE.
 cd "$project"
 "$makensis" -V2 ${defines[@]+"${defines[@]}"} "-DVERSION=$version" "-DPAYLOAD=$work/app" \
     "-DOUTPUT=$destination/Audio2TXT-$version-Windows-x64-$suffix.exe" Installer.nsi
+if [[ -n "${AUDIO2TXT_SIGN_TOOL:-}" ]]; then
+    "$AUDIO2TXT_SIGN_TOOL" "$destination/Audio2TXT-$version-Windows-x64-$suffix.exe"
+fi

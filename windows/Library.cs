@@ -9,7 +9,7 @@ internal sealed record Cue(int Start, int End, string? Speaker, string Text)
     [JsonIgnore] public string Time => TimeSpan.FromMilliseconds(Start).ToString(@"hh\:mm\:ss");
 }
 
-internal sealed record Transcript(Dictionary<string, string> Speakers, List<Cue> Cues)
+internal sealed partial record Transcript(Dictionary<string, string> Speakers, List<Cue> Cues)
 {
     // Use the decoded number of samples, not the last utterance. Callers
     // use this number for trailing silence, cloud sync and the player.
@@ -24,11 +24,13 @@ internal sealed record Transcript(Dictionary<string, string> Speakers, List<Cue>
 // серверах, которые явно запрашивают её через NeedsRecordedAt.
 internal sealed record CloudEntry(string Id, string Title, int Duration, double Created, int Version,
     bool Audio, Guid? LocalId, double? RecordedAt = null, bool? NeedsRecordedAt = null,
-    double? TrashedAt = null, int? DocumentVersion = null);
+    double? TrashedAt = null, int? DocumentVersion = null, bool? HasTranscript = null,
+    string? RecordingSource = null, string? TranscriptionJobId = null);
 
 internal sealed record DocumentPayload(string Title, int Duration, Transcript? Document,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? RecordedAt,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? TrashedAt = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? TrashedAt = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Edited = null);
 internal sealed record UploadPayload(string Name, long Size, string Fingerprint, bool Speakers,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? RecordedAt);
 
@@ -36,6 +38,10 @@ internal sealed record UploadPayload(string Name, long Size, string Fingerprint,
 // содержать несколько привязок, у новых записей владелец один.
 internal sealed class CabinetCopy
 {
+    public TextHistory History { get; set; } = new();
+    public bool? HasTranscript { get; set; }
+    public int? Duration { get; set; }
+    public string? RecordingSource { get; set; }
     public Transcript? Cabinet { get; set; }
     public string? ServerId { get; set; }
     public int? ServerVersion { get; set; }
@@ -48,6 +54,8 @@ internal sealed class CabinetCopy
     public string? JobId { get; set; }
     // У старых заданий намерения нет. Обычный опрос не должен их оплачивать.
     public TranscriptionDictionary? PendingStart { get; set; }
+    public string? StartCard { get; set; }
+    public bool? StartPreview { get; set; }
 }
 
 internal sealed partial class Recording
@@ -106,6 +114,8 @@ internal sealed partial class Recording
         {
             Link.JobId = value;
             Link.PendingStart = null;
+            Link.StartCard = null;
+            Link.StartPreview = null;
             ClearCloudStatus();
         }
     }
@@ -133,7 +143,15 @@ internal sealed partial class Recording
         {
             if (change.Document != null || change.Title != null)
             {
-                if (change.Document != null) Local = change.Document;
+                if (change.Document != null)
+                {
+                    Local = change.Document;
+                    LocalEdited = change.Manual;
+                    Cabinet = change.Document;
+                    Link.DocumentVersion = change.Manual ? 1 : 0;
+                    History.Conflict = false;
+                    History.Disputed = null;
+                }
                 if (change.Title != null) Title = change.Title;
                 Removed = false;
                 Expires = null;
@@ -150,11 +168,15 @@ internal sealed partial class Recording
     public bool Purged { get; set; }
     public DateTimeOffset? Expires { get; set; }
     [JsonIgnore] public string TrashLabel => $"{Title}  ·  до {Expires:dd.MM.yyyy HH:mm}";
-    [JsonIgnore] public string CloudMark => ServerId is null ? "" : "☁";
-    [JsonIgnore] public bool HasTranscript => Local is not null || Cabinet is not null;
+    [JsonIgnore] public string CloudMark => ServerId is null ? "" : HasServerText ? "☁" : "\uE753";
+    [JsonIgnore] public bool CloudReady => HasServerText;
+    [JsonIgnore] public string CloudHint => ServerId == null ? "" : HasServerText ?
+        "Расшифровка в кабинете" : "Карточка в кабинете, расшифровки пока нет";
+    [JsonIgnore] public bool HasTranscript => Working != null;
     [JsonIgnore] public string Subtitle => (Created is { } date ? $"{date.ToLocalTime():dd.MM.yyyy HH:mm}  ·  " : "")
         + TimeSpan.FromMilliseconds(Duration).ToString(@"hh\:mm\:ss");
-    [JsonIgnore] public string State => CloudStatus ?? (HasTranscript ? "Готово" : "Аудио");
+    [JsonIgnore] public string State => LocalStatus ?? CloudStatus ?? (History.Conflict ? "Сравните правки" :
+        History.Preview != null ? "Новый вариант" : HasTranscript ? "Готово" : Current?.RecordingSource ?? "Аудио");
 }
 
 // Скрытое окно не синхронизирует библиотеку. Сброс расписания позволяет
@@ -179,6 +201,7 @@ internal sealed partial class Settings
     public bool ExportNames { get; set; } = true;
     public bool ExportTimes { get; set; }
     public bool Speakers { get; set; } = true;
+    public bool InstallUpdates { get; set; }
     public bool CheckUpdates { get; set; } = true;
     public DateTimeOffset? LastUpdateCheck { get; set; }
     public string Theme { get; set; } = "Системная";
@@ -252,6 +275,24 @@ internal sealed partial class Library
             }
         }
         Preferences = Read<Settings>(Path.Combine(Root, "settings.json")) ?? new Settings();
+        // Установщик записывает только явный отказ. Применяем его до
+        // создания главного окна и первого события открытия. Сначала
+        // сохраняем настройку, чтобы сбой не включил статистику при повторе.
+        var disableUsage = Path.Combine(Root, "disable-usage.once");
+        if (File.Exists(disableUsage))
+        {
+            Preferences.SendUsage = false;
+            try
+            {
+                Write(Path.Combine(Root, "settings.json"), Preferences);
+                File.Delete(disableUsage);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // При недоступной записи отказ остаётся в памяти и на диске
+                // в виде маркера. Повторим сохранение при следующем запуске.
+            }
+        }
     }
 
     private static T? Read<T>(string path) where T : class =>

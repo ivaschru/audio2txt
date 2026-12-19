@@ -348,7 +348,24 @@ internal static class SelfTest
             CheckDictionary();
             CheckRecordingSwipe();
             CheckPlaybackSeek();
+            // Временный профиль проходит тот же путь, что и при установке.
+            // Проверяем первый запуск, повторный вход, выбор в настройках
+            // и обновление с сохранённой пользовательской горячей клавишей.
+            Directory.CreateDirectory(root);
+            var optOut = Path.Combine(root, "disable-usage.once");
+            File.WriteAllText(optOut, "");
+            var firstLaunch = new Library(root);
+            if (firstLaunch.Preferences.SendUsage || File.Exists(optOut) || new Library(root).Preferences.SendUsage)
+                throw new InvalidDataException("После установки не сохранён отказ от статистики.");
+            firstLaunch.Preferences.SendUsage = true;
+            firstLaunch.Preferences.DictationKey = "F6";
+            firstLaunch.SaveSettings();
+            if (!new Library(root).Preferences.SendUsage)
+                throw new InvalidDataException("Выбор в настройках потерян при перезапуске.");
+            File.WriteAllText(optOut, "");
             var library = new Library(root);
+            if (library.Preferences.SendUsage || library.Preferences.DictationKey != "F6")
+                throw new InvalidDataException("Обновление изменило настройки или потеряло отказ.");
             CheckParagraphExport(root);
             var document = new Transcript(new() { ["s1"] = "Говорящий 1" },
                 Enumerable.Range(0, 120).Select(i => new Cue(i * 1200, i * 1200 + 1000, "s1", $"Реплика {i + 1}.")).ToList());
