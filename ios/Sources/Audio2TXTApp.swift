@@ -226,6 +226,18 @@ struct Home: View {
                     await library.sync(for: id, notify: false)
                 } heading: {
                     VStack(alignment: .leading, spacing: 13) {
+                        if library.sessionEnded {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Сеанс Audio2TXT завершён").font(.headline)
+                                Text("Войдите снова, чтобы синхронизировать записи.").font(.subheadline)
+                                HStack(spacing: 18) {
+                                    Button("Войти") { library.signIn() }
+                                    Button("Позже") { library.sessionEnded = false }
+                                }.buttonStyle(.bordered)
+                            }
+                            .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Palette.card, in: RoundedRectangle(cornerRadius: 16))
+                        }
                         Text("Мои записи").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
                             .accessibilityActions {
                                 if let account = library.account {
@@ -1174,7 +1186,10 @@ private struct Settings: View {
                         Button("Удалить аккаунт", role: .destructive) {
                             target = Target(id: account.accountId, email: account.email)
                         }
-                    } else { Button("Войти в Audio2TXT") { library.signIn() } }
+                    } else {
+                        if library.sessionEnded { Text("Сеанс Audio2TXT завершён.").font(.footnote) }
+                        Button("Войти в Audio2TXT") { library.signIn() }
+                    }
                     if let deletionResult { Text(deletionResult) }
                 }
                 Section("Приложение") {

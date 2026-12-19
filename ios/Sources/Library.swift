@@ -246,6 +246,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
     private(set) var cloudStatus: [UUID: CloudStatus] = [:]
     var error: String?
     var notice: String?
+    var sessionEnded = false
     private(set) var syncReceipt: UUID?
 
     func dismissSyncReceipt(_ receipt: UUID) {
@@ -332,6 +333,13 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
             recoverCaptures()
         } catch { self.error = error.localizedDescription }
         account = cloud.restore()
+        cloud.sessionRejected = { [weak self] rejected in
+            // Один и тот же аккаунт может уже войти заново. Поздний
+            // ответ на старый запрос не должен завершать новый сеанс.
+            guard let self, self.account?.accessToken == rejected.accessToken else { return }
+            self.clearLocalSession()
+            self.sessionEnded = true
+        }
         selectPreferences(account?.accountId)
         cloud.selectDictionary(dictionary, account: account, legacy: .legacy)
         textSync = TextSyncPreferences(restoredAccountID: account?.accountId)
@@ -1141,6 +1149,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
                 let previous = account
                 if previous?.accountId != result.accountId { closePlayer() }
                 account = result
+                sessionEnded = false
                 refreshBalance()
                 cloud.selectDictionary(dictionary, account: result, legacy: .empty)
                 selectPreferences(account?.accountId)
@@ -1188,17 +1197,25 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         return pending ? "Аккаунт удалён. Сервер завершает удаление файлов." : "Аккаунт удалён."
     }
 
-    func signOut() async {
-        guard let previous = account else { return }
-        // Stop local transfers before awaiting the server. A slow revoke must
-        // neither keep the old timer alive nor clear a subsequent sign-in.
-        do { try cloud.forget() }
-        catch { self.error = error.localizedDescription; return }
+    // И при ручном выходе, и при отзыве доступа сразу переходим в гостевой
+    // режим. Смена account останавливает опрос заданий и баланса. Записи,
+    // локальные модели и несинхронизированные правки остаются на устройстве.
+    private func clearLocalSession() {
         account = nil
+        syncReceipt = nil
         selectPreferences(nil)
         dictionary.select(nil)
         cloudStatus.removeAll()
         restartAutomaticSync()
+        do { try cloud.forget() }
+        catch { self.error = error.localizedDescription }
+    }
+
+    func signOut() async {
+        guard let previous = account else { return }
+        clearLocalSession()
+        // Только ручной выход требует отзыва на сервере. После 401
+        // повторный запрос уже не нужен, даже если сеть недоступна.
         try? await cloud.revoke(previous)
     }
 
@@ -1419,7 +1436,9 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
             try manager.createDirectory(at: folder, withIntermediateDirectories: true)
             try manager.moveItem(at: temp, to: folder.appending(path: file))
             try change(item.id) { $0.audioFile = file }
-        } catch { self.error = error.localizedDescription }
+        } catch {
+            if self.account?.accessToken == account.accessToken { self.error = error.localizedDescription }
+        }
     }
 
     private func stopJobChecks() {
@@ -1583,6 +1602,45 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
         }
     }
 }
+
+#if DEBUG && targetEnvironment(simulator)
+extension Library {
+    /// Смоделированные ответы без сети в симуляторе без учётной записи.
+    /// Обе попытки входа принадлежат одному пользователю, чтобы проверка
+    /// только по accountId не могла случайно пройти этот сценарий.
+    func checkRejectedSession() {
+        precondition(account == nil && cloud.restore() == nil)
+        let current = CloudAccount(accessToken: UUID().uuidString, expiresIn: 1,
+                                   accountId: "smoke", email: "smoke@example.test")
+        let older = CloudAccount(accessToken: UUID().uuidString, expiresIn: 1,
+                                 accountId: current.accountId, email: current.email)
+        let originals = items.map(\.id)
+        let installed = (modelsReady, speakerModelReady)
+        account = current
+        func respond(_ code: Int, for user: CloudAccount?) {
+            let response = HTTPURLResponse(url: cloud.origin, statusCode: code,
+                                           httpVersion: nil, headerFields: nil)!
+            do {
+                try cloud.check(response, data: nil, account: user)
+                preconditionFailure("Ожидалась ошибка HTTP")
+            } catch let failure as HTTPFailure {
+                precondition(failure.status == code)
+            } catch { preconditionFailure("Неожиданная ошибка HTTP") }
+        }
+        respond(401, for: older)
+        respond(401, for: nil)
+        respond(403, for: current)
+        respond(502, for: current)
+        precondition(account?.accessToken == current.accessToken && !sessionEnded)
+        respond(401, for: current)
+        precondition(account == nil && sessionEnded && !automaticSyncEnabled)
+        precondition(originals == items.map(\.id) && installed == (modelsReady, speakerModelReady))
+        sessionEnded = false
+        respond(401, for: current)
+        precondition(!sessionEnded)
+    }
+}
+#endif
 
 extension Library: ASWebAuthenticationPresentationContextProviding {
     // Кнопка входа расположена и в настройках, и в карточке записи. Используем

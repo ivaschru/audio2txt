@@ -39,6 +39,9 @@ final class Cloud {
     private let client = "audio2txt-ios"
     private let callback = "ru.audio2txt.ios:/oauth/callback"
     private var pendingLogin: (state: String, verifier: String)?
+    // Уведомляем библиотеку сразу при ответе, даже если вызывающий код
+    // молча обновляет баланс или словарь и не показывает сетевые ошибки.
+    var sessionRejected: ((CloudAccount) -> Void)?
 
     init() {
         origin = URL(string: Self.defaultOrigin)!
@@ -184,7 +187,7 @@ final class Cloud {
     func download(_ id: String, account: CloudAccount) async throws -> URL {
         let request = makeRequest("/api/v1/macos/library/\(id)/audio", account: account)
         let (temporary, response) = try await session.download(for: request)
-        try check(response, data: nil)
+        try check(response, data: nil, account: account)
         let safe = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp3")
         try FileManager.default.moveItem(at: temporary, to: safe)
         return safe
@@ -242,7 +245,7 @@ final class Cloud {
             if (response as? HTTPURLResponse)?.statusCode == 409, let server = try? decoder().decode(Offset.self, from: data) {
                 current = server
             } else {
-                try check(response, data: data)
+                try check(response, data: data, account: account)
                 current = try decoder().decode(Offset.self, from: data)
             }
             guard current.offset > offset, current.offset <= size else {
@@ -276,17 +279,20 @@ final class Cloud {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         let (body, response) = try await session.data(for: request)
-        try check(response, data: body)
+        try check(response, data: body, account: account)
         do { return try decoder().decode(T.self, from: body) }
         catch { throw AppError.message("Audio2TXT вернул неожиданный ответ. Проверьте версию API.") }
     }
 
-    private func check(_ response: URLResponse, data: Data?) throws {
+    func check(_ response: URLResponse, data: Data?, account: CloudAccount?) throws {
         guard let http = response as? HTTPURLResponse else { throw AppError.message("Нет ответа Audio2TXT.") }
         guard (200..<300).contains(http.statusCode) else {
+            // Обмен кода входа не использует действующий сеанс. Ошибки
+            // пароля (403), шлюза и сети также не означают отзыв доступа.
+            if http.statusCode == 401, let account { sessionRejected?(account) }
             let fields = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
             let message = switch http.statusCode {
-            case 401: "Сеанс Audio2TXT истёк. Войдите снова."
+            case 401: account == nil ? "Не удалось войти в Audio2TXT. Попробуйте снова." : "Сеанс Audio2TXT завершён. Войдите снова."
             case 404: "Запрошенная запись или функция пока недоступна на Audio2TXT."
             default: fields?["error"] as? String ?? "Audio2TXT вернул ошибку \(http.statusCode)."
             }

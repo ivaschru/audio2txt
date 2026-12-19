@@ -159,6 +159,7 @@ enum IntegrationSmoke {
     @MainActor
     static func runAccountDeletion(library: Library) async {
         checkUsageStatistics()
+        library.checkRejectedSession()
         try! await VoiceInput.checkEditKey()
         try! checkModelParts()
         try! await ModelDownloads.checkRecovery()
