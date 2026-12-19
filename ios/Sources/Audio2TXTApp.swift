@@ -1012,7 +1012,7 @@ private struct RecordingDetail: View {
                 await library.transcribe(current, speakers: separateSpeakers)
             }
         } label: {
-            Label(needsDownload ? "Скачать модели" : "На iPhone", systemImage: "iphone")
+            Label(needsDownload ? (library.modelsReady ? "Докачать для разделения по говорящим" : "Скачать модели") : "На iPhone", systemImage: "iphone")
                 .frame(maxWidth: .infinity, minHeight: 44)
         }.buttonStyle(.borderedProminent).tint(Color(uiColor: Palette.action)).foregroundStyle(.white)
             .disabled(library.modelActivity != nil)
@@ -1145,11 +1145,20 @@ private struct Settings: View {
                     NavigationLink("Словарь") { DictionarySettings(dictionary: library.dictionary) }
                 }
                 Section("Распознавание на iPhone") {
-                    if let state = library.modelActivity { ModelProgressView(state: state, cancel: library.cancelModelDownload) }
-                    else if library.modelsReady && library.speakerModelReady { Label("Модели готовы", systemImage: "checkmark.circle") }
-                    else { Button("Скачать локальные модели") { Task { await library.downloadModels() } } }
-                    if library.modelsReady && !library.speakerModelReady {
-                        Text("Для разделения по говорящим нужна модель Nemotron.").font(.footnote)
+                    if let state = library.modelActivity {
+                        ModelProgressView(state: state, cancel: library.cancelModelDownload)
+                    } else if library.modelsReady && library.speakerModelReady {
+                        Label("Модели готовы", systemImage: "checkmark.circle")
+                    } else if library.modelsReady {
+                        Label("Распознавание речи готово", systemImage: "checkmark.circle")
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Для разделения по говорящим")
+                            Button("Докачать " + library.missingSpeakerModels.joined(separator: " и ")) {
+                                Task { await library.downloadModels() }
+                            }.buttonStyle(.borderless)
+                        }
+                    } else {
+                        Button("Скачать локальные модели") { Task { await library.downloadModels() } }
                     }
                 }
                 Section {

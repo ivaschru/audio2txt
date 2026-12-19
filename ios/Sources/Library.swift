@@ -240,7 +240,8 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
     private var textSync: TextSyncPreferences?
     private(set) var modelActivity: ModelActivity?
     private(set) var modelsReady = false
-    private(set) var speakerModelReady = false
+    private(set) var missingSpeakerModels: [String] = []
+    var speakerModelReady: Bool { missingSpeakerModels.isEmpty }
     // Активный запрос отмечен в running. Когда он завершился, его цена
     // или сообщение остаются в карточке, даже если открыта другая запись.
     private(set) var cloudStatus: [UUID: CloudStatus] = [:]
@@ -1033,7 +1034,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
 
     func refreshModels() {
         modelsReady = models.hasRecognition
-        speakerModelReady = models.hasSpeakers
+        missingSpeakerModels = models.missingSpeakerModels
         if modelsReady, let channel = DictationChannel.shared {
             // Failed sharing still leaves native dictation usable. The panel
             // offers that route if the shared model is not available.
