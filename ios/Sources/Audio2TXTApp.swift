@@ -226,6 +226,18 @@ struct Home: View {
                     await library.sync(for: id, notify: false)
                 } heading: {
                     VStack(alignment: .leading, spacing: 13) {
+                        if library.sessionEnded {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Сеанс Audio2TXT завершён").font(.headline)
+                                Text("Войдите снова, чтобы синхронизировать записи.").font(.subheadline)
+                                HStack(spacing: 18) {
+                                    Button("Войти") { library.signIn() }
+                                    Button("Позже") { library.sessionEnded = false }
+                                }.buttonStyle(.bordered)
+                            }
+                            .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Palette.card, in: RoundedRectangle(cornerRadius: 16))
+                        }
                         Text("Мои записи").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
                             .accessibilityActions {
                                 if let account = library.account {
@@ -404,6 +416,7 @@ struct Home: View {
             #endif
             library.setForeground(value == .active)
             if value == .active {
+                UsageStatistics.shared.record(.active)
                 library.maintenance(retentionDays: retentionDays)
                 Task { await library.openShareInbox() }
             }
@@ -999,7 +1012,7 @@ private struct RecordingDetail: View {
                 await library.transcribe(current, speakers: separateSpeakers)
             }
         } label: {
-            Label(needsDownload ? "Скачать модели" : "На iPhone", systemImage: "iphone")
+            Label(needsDownload ? (library.modelsReady ? "Докачать для разделения по говорящим" : "Скачать модели") : "На iPhone", systemImage: "iphone")
                 .frame(maxWidth: .infinity, minHeight: 44)
         }.buttonStyle(.borderedProminent).tint(Color(uiColor: Palette.action)).foregroundStyle(.white)
             .disabled(library.modelActivity != nil)
@@ -1132,12 +1145,29 @@ private struct Settings: View {
                     NavigationLink("Словарь") { DictionarySettings(dictionary: library.dictionary) }
                 }
                 Section("Распознавание на iPhone") {
-                    if let state = library.modelActivity { ModelProgressView(state: state, cancel: library.cancelModelDownload) }
-                    else if library.modelsReady && library.speakerModelReady { Label("Модели готовы", systemImage: "checkmark.circle") }
-                    else { Button("Скачать локальные модели") { Task { await library.downloadModels() } } }
-                    if library.modelsReady && !library.speakerModelReady {
-                        Text("Для разделения по говорящим нужна модель Nemotron.").font(.footnote)
+                    if let state = library.modelActivity {
+                        ModelProgressView(state: state, cancel: library.cancelModelDownload)
+                    } else if library.modelsReady && library.speakerModelReady {
+                        Label("Модели готовы", systemImage: "checkmark.circle")
+                    } else if library.modelsReady {
+                        Label("Распознавание речи готово", systemImage: "checkmark.circle")
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Для разделения по говорящим")
+                            Button("Докачать " + library.missingSpeakerModels.joined(separator: " и ")) {
+                                Task { await library.downloadModels() }
+                            }.buttonStyle(.borderless)
+                        }
+                    } else {
+                        Button("Скачать локальные модели") { Task { await library.downloadModels() } }
                     }
+                }
+                Section {
+                    @Bindable var statistics = UsageStatistics.shared
+                    Toggle("Отправлять статистику", isOn: $statistics.enabled)
+                } header: {
+                    Text("Статистика")
+                } footer: {
+                    Text("Для улучшения Audio2TXT отправляем на audio2txt.ru одно открытие в день, число успешных расшифровок на iPhone, диктовок через «+» и ошибок. Без аудио, текста и данных аккаунта. Клавиатуру не учитываем.")
                 }
                 Section("Кабинет Audio2TXT") {
                     if let account = library.account {
@@ -1165,7 +1195,10 @@ private struct Settings: View {
                         Button("Удалить аккаунт", role: .destructive) {
                             target = Target(id: account.accountId, email: account.email)
                         }
-                    } else { Button("Войти в Audio2TXT") { library.signIn() } }
+                    } else {
+                        if library.sessionEnded { Text("Сеанс Audio2TXT завершён.").font(.footnote) }
+                        Button("Войти в Audio2TXT") { library.signIn() }
+                    }
                     if let deletionResult { Text(deletionResult) }
                 }
                 Section("Приложение") {
@@ -1174,6 +1207,9 @@ private struct Settings: View {
                             Section("На iPhone") {
                                 Text("Записи и тексты остаются на устройстве, пока вы не отправите их в кабинет или не поделитесь ими. Для локального распознавания нужен доступ к сети только при загрузке моделей.")
                                 Text("По умолчанию аудио хранится 365 дней после расшифровки. Срок можно изменить в настройках. Запись из «Недавно удалённых» можно восстановить в течение семи дней.")
+                            }
+                            Section("Статистика") {
+                                Text("В настройках можно отключить отправку статистики на этом iPhone. На audio2txt.ru сохраняются только общие итоги по дням. В отчёт не входят IP-адрес, идентификатор устройства, словарь и содержимое записей.")
                             }
                             Section("В облаке") {
                                 Text("Когда вы выбираете «В облаке», Audio2TXT загружает на audio2txt.ru аудиодорожку, название, дату записи и параметры обработки. Приложение передаёт словарь и запускает расшифровку с оплатой из баланса аккаунта.")

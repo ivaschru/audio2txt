@@ -427,6 +427,33 @@ extension ModelDownloads {
         test.cancel()
         await Task.yield()
         precondition(results == [false, false] && activity == nil && !store.hasRecognition)
+
+        // Временный каталог имитирует уже проверенные файлы старой версии.
+        // Веса не открываем и никуда не отправляем. Важно, чтобы очередь
+        // зависела от конкретного недостающего файла, а не от всей группы.
+        let all = try store.transfers(includeSpeakers: true)
+        func markInstalled(_ file: ModelTransfer) throws {
+            try manager.createDirectory(at: file.destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: file.destination)
+            try file.sha256.write(to: file.destination.appendingPathExtension("sha256"), atomically: true, encoding: .utf8)
+        }
+        try files.forEach(markInstalled)
+        precondition(store.hasRecognition && store.missingSpeakerModels == ["Nemotron", "ConvTasNet"])
+        let separator = all.first { $0.destination.lastPathComponent == "convtasnet_16k.onnx" }!
+        for file in all where !file.installed && file.sha256 != separator.sha256 { try markInstalled(file) }
+        precondition(store.missingSpeakerModels == ["ConvTasNet"])
+        test.start(includeSpeakers: true) { results.append($0) }
+        precondition(test.plan?.hashes == Set([separator.sha256]))
+        test.cancel()
+        try markInstalled(separator)
+        precondition(store.hasSpeakers)
+        let configFile = all.first { $0.destination.lastPathComponent == "config.json" }!
+        try manager.removeItem(at: configFile.destination.appendingPathExtension("sha256"))
+        precondition(store.missingSpeakerModels == ["Nemotron"] && !store.hasSpeakers)
+        test.start(includeSpeakers: true) { results.append($0) }
+        precondition(test.plan?.hashes == Set([configFile.sha256]))
+        test.cancel()
+        precondition(store.hasRecognition && separator.installed)
     }
 }
 #endif

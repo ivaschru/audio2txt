@@ -55,7 +55,17 @@ struct ModelStore: Sendable {
         try files.moveItem(at: temporary, to: destination)
     }
 
-    var hasSpeakers: Bool { Self.diarization.allSatisfy { present($0) } && present(Self.separator) }
+    // У разделения два независимых компонента. Например, после обрыва
+    // ConvTasNet может ещё скачиваться, а все файлы Nemotron уже проверены.
+    // Кнопка догрузки и готовность используют те же отметки, что и загрузчик.
+    var missingSpeakerModels: [String] {
+        var missing: [String] = []
+        if !Self.diarization.allSatisfy({ present($0) }) { missing.append("Nemotron") }
+        if !present(Self.separator) { missing.append("ConvTasNet") }
+        return missing
+    }
+
+    var hasSpeakers: Bool { missingSpeakerModels.isEmpty }
 
     func asset(_ path: String) -> URL? {
         let components = path.split(separator: "/")

@@ -297,8 +297,14 @@ final class VoiceInput {
                 } else {
                     self.stop()
                     switch result {
-                    case .success(let text): library.dictation = text
-                    case .failure(let error): library.notice = error.localizedDescription
+                    // Только диктовка из «+». Сценарий с клавиатурой
+                    // завершается в соседней ветке с каналом расширения.
+                    case .success(let text):
+                        library.dictation = text
+                        UsageStatistics.shared.record(.dictationOK)
+                    case .failure(let error):
+                        library.notice = error.localizedDescription
+                        UsageStatistics.shared.record(.dictationError)
                     }
                 }
             }

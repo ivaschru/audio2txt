@@ -124,8 +124,42 @@ enum IntegrationSmoke {
         precondition(mirror.count == 1 && mirror[0].request.value(forHTTPHeaderField: "Range") == nil)
     }
 
+    /// Временное хранилище и обычный построитель запроса. Даже если
+    /// тест оборвётся, он не меняет статистику пользователя и сервера.
+    @MainActor
+    private static func checkUsageStatistics() {
+        let suite = UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let stats = UsageStatistics(defaults: defaults)
+        let beforeMidnight = ISO8601DateFormatter().date(from: "2026-12-19T20:59:59Z")!
+        let nextDay = beforeMidnight.addingTimeInterval(1)
+        precondition(stats.enabled)
+        let names = ["active", "transcript_ok", "transcript_error", "dictation_ok", "dictation_error"]
+        precondition(UsageStatistics.Event.allCases.map(\.rawValue) == names)
+        for event in UsageStatistics.Event.allCases {
+            let r = stats.request(for: event, at: beforeMidnight)!
+            precondition(r.url?.absoluteString == "https://audio2txt.ru/api/v1/ios/usage")
+            precondition(r.httpMethod == "POST" && r.httpBody == Data(event.rawValue.utf8))
+            precondition(r.value(forHTTPHeaderField: "Content-Type") == "application/octet-stream")
+            precondition(r.value(forHTTPHeaderField: "Cookie") == nil && r.value(forHTTPHeaderField: "Authorization") == nil)
+        }
+        precondition(stats.request(for: .active, at: beforeMidnight) == nil)
+        stats.enabled = false
+        let restarted = UsageStatistics(defaults: defaults)
+        for event in UsageStatistics.Event.allCases {
+            precondition(restarted.request(for: event, at: nextDay) == nil)
+        }
+        restarted.enabled = true
+        precondition(restarted.request(for: .active, at: beforeMidnight) == nil)
+        precondition(restarted.request(for: .active, at: nextDay) != nil)
+        precondition(restarted.request(for: .active, at: nextDay) == nil)
+    }
+
     @MainActor
     static func runAccountDeletion(library: Library) async {
+        checkUsageStatistics()
+        library.checkRejectedSession()
         try! await VoiceInput.checkEditKey()
         try! checkModelParts()
         try! await ModelDownloads.checkRecovery()
