@@ -9,6 +9,26 @@ static void Require(bool condition, string message)
     if (!condition) throw new InvalidDataException(message);
 }
 
+// Проверяем тело и дедупликацию без отправки данных из тестовой сборки.
+{
+    var switches = new Settings();
+    var before = DateTimeOffset.Parse("2026-12-19T20:59:59Z");
+    using var first = UsageStatistics.Request(switches, UsageEvent.Active, before);
+    Require(first?.RequestUri?.AbsolutePath == "/api/v1/windows/usage", "usage platform");
+    Require(UsageStatistics.Request(switches, UsageEvent.Active, before) == null, "usage duplicate");
+    UsageStatistics.SetEnabled(switches, false);
+    foreach (var e in Enum.GetValues<UsageEvent>())
+        Require(UsageStatistics.Request(switches, e, before.AddSeconds(1)) == null, "usage off");
+    UsageStatistics.SetEnabled(switches, true);
+    var codes = new [] { "active", "transcript_ok", "transcript_error", "dictation_ok", "dictation_error" };
+    foreach (var e in Enum.GetValues<UsageEvent>())
+    {
+        using var req = UsageStatistics.Request(switches, e, before.AddSeconds(1))!;
+        Require(req.Method == HttpMethod.Post && req.Content!.Headers.ContentType!.MediaType == "application/octet-stream", "usage POST");
+        Require(await req.Content!.ReadAsStringAsync() == codes[(int)e] && req.Headers.Authorization == null && !req.Headers.Contains("Cookie"), "usage body");
+    }
+}
+
 if (args is ["serve", string resources, string models, string audio])
 {
     // One headless browser gets the same local origin as the WPF client.

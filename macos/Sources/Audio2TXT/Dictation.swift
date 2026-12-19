@@ -386,6 +386,9 @@ final class Dictation: ObservableObject {
         guard session.inputClosed, session.pendingChunks == 0 else { return }
         if !session.completedRecognition {
             session.completedRecognition = true
+            // Одна фраза может распознаваться и вставляться по частям.
+            // Считаем только её итог до возможного повторного входа из paste.
+            UsageStatistics.shared.record(session.fragments.isEmpty ? .dictationError : .dictationOK)
             lastFinished = ProcessInfo.processInfo.systemUptime
             let text = session.fragments.joined()
             if !text.isEmpty { lastText = text }
@@ -409,6 +412,7 @@ final class Dictation: ObservableObject {
     }
 
     private func fail(_ message: String) {
+        if let session, !session.completedRecognition { UsageStatistics.shared.record(.dictationError) }
         if let session, !session.fragments.isEmpty { lastText = session.fragments.joined() }
         abort()
         feedback = message

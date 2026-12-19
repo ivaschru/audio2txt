@@ -79,6 +79,7 @@ public partial class MainWindow : Window
         Deactivated += (_, _) => { FinishAssignment(); CloseSwipe(); };
         PreviewTouchDown += CloseOutsideSwipe;
         PreviewMouseDown += CloseOutsideSwipe;
+        Activated += (_, _) => UsageStatistics.Record(library.Preferences, UsageEvent.Active, library.SaveSettings);
         Activated += (_, _) => { if (library.Preferences.Theme == "Системная") App.Theme(library.Preferences); };
         SizeChanged += (_, _) => { if (Tour.IsVisible) DrawHint(); };
         CancelModelDownload.Click += (_, _) =>
@@ -536,13 +537,22 @@ public partial class MainWindow : Window
         await Work(item, async () =>
         {
             Status(engine.IsReady ? "Расшифровка на компьютере…" : "Загрузка локального движка и моделей…");
-            Transcript document;
-            try { document = await engine.RecognizeAsync(audio, speakers, new TranscriptionDictionary(library.Preferences)); }
-            finally { JobProgress.Visibility = Visibility.Collapsed; }
-            item.SetLocalText(document);
-            item.Duration = document.DurationMs > 0 ? document.DurationMs : Math.Max(item.Duration, document.Cues.Select(x => x.End).DefaultIfEmpty().Max());
-            item.Transcribed = DateTimeOffset.Now;
-            library.Save();
+            try
+            {
+                Transcript document;
+                try { document = await engine.RecognizeAsync(audio, speakers, new TranscriptionDictionary(library.Preferences)); }
+                finally { JobProgress.Visibility = Visibility.Collapsed; }
+                item.SetLocalText(document);
+                item.Duration = document.DurationMs > 0 ? document.DurationMs : Math.Max(item.Duration, document.Cues.Select(x => x.End).DefaultIfEmpty().Max());
+                item.Transcribed = DateTimeOffset.Now;
+                library.Save();
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                UsageStatistics.Record(library.Preferences, UsageEvent.TranscriptError);
+                throw;
+            }
+            UsageStatistics.Record(library.Preferences, UsageEvent.TranscriptOk);
             if (Item == item) TextMode.SelectedIndex = 0;
             if (Item == item) RecognizePanel.IsExpanded = false;
             Status("Расшифровка сохранена.");

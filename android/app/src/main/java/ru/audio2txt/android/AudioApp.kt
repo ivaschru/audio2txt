@@ -17,6 +17,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,6 +39,16 @@ class AudioApp : Application() {
     private val sync by lazy { Sync(library,api,UploadAudio(cacheDir,engine::extractAudio)) }
     private val vault by lazy { Vault(this) }
     private val prefs by lazy { getSharedPreferences("audio2txt",MODE_PRIVATE) }
+    private val usage by lazy { UsageStatistics(
+        { prefs.getLong("usageLastDay",0L) },
+        { day -> prefs.edit().putLong("usageLastDay",day).apply() }
+    ) }
+    // Локальная настройка устройства доступна и гостю. В профиль и обмен
+    // настроек аккаунта она не попадает. В отладочной сборке запросов нет.
+    private val sendUsage get() = prefs.getBoolean("sendUsage",true)
+    private fun reportUsage(event: UsageEvent) {
+        if (!BuildConfig.DEBUG) usage.record(event,sendUsage)
+    }
     private val dictionaries by lazy {
         DictionaryStore({ key -> prefs.getString(key,null) }) { fields ->
             val editor = prefs.edit()
@@ -138,6 +149,11 @@ class AudioApp : Application() {
                 val next = profile().json().put(key,data.get("value"))
                 prefs.edit().putString(profileKey(account?.id),next.toString()).apply()
             }
+            "sendUsage" -> {
+                val enabled = data.getBoolean("value")
+                prefs.edit().putBoolean(name,enabled).apply()
+                if (!enabled) usage.stop()
+            }
             "retention" -> {
                 prefs.edit().putInt(name,data.getInt("value")).apply()
                 maintenance()
@@ -160,6 +176,7 @@ class AudioApp : Application() {
     }
 
     fun foreground() {
+        reportUsage(UsageEvent.ACTIVE)
         // Инициализация библиотеки и вход могут завершиться, пока окно
         // свёрнуто. В таком случае запуск отложен до следующего onResume.
         if (!ready || changed == null) return
@@ -429,13 +446,22 @@ class AudioApp : Application() {
             // Повторная расшифровка берёт текущие настройки и аудио с нуля.
             // Уже сохранённый текст, включая ручные изменения, не служит входом словаря.
             val owner = account?.id
-            val result = engine.run(file,speakers,dictated,dictionary(),report)
-            val document = result.document
-            withContext(Dispatchers.IO) {
-                library.change(id) { it.copy(local=document,localEdited=false,duration=result.duration,
-                    localOwner=if (it.owner == null) owner else it.localOwner,
-                    saved=System.currentTimeMillis()).mark(owner,"document") }
+            val document = try {
+                val result = engine.run(file,speakers,dictated,dictionary(),report)
+                val document = result.document
+                withContext(Dispatchers.IO) {
+                    library.change(id) { it.copy(local=document,localEdited=false,duration=result.duration,
+                        localOwner=if (it.owner == null) owner else it.localOwner,
+                        saved=System.currentTimeMillis()).mark(owner,"document") }
+                }
+                document
+            } catch (e: Exception) {
+                // Отмена пользователем не является сбоем движка.
+                if (e !is CancellationException && kotlinx.coroutines.currentCoroutineContext().isActive)
+                    reportUsage(if (dictated) UsageEvent.DICTATION_ERROR else UsageEvent.TRANSCRIPT_ERROR)
+                throw e
             }
+            reportUsage(if (dictated) UsageEvent.DICTATION_OK else UsageEvent.TRANSCRIPT_OK)
             if (owner == account?.id) {
                 if (dictated) dictation = document.cues.joinToString(" ") { it.text }
                 open(id)
@@ -626,7 +652,7 @@ class AudioApp : Application() {
             "player" to metrics.opt("player"),
             "alert" to alert, "dictation" to dictation,
             "dictationHints" to dictionary.hints, "dictationSpelling" to dictionary.spelling,
-            "account" to me?.email,"auto" to autoEnabled(),"retention" to retention,
+            "sendUsage" to sendUsage, "account" to me?.email,"auto" to autoEnabled(),"retention" to retention,
             "giga" to models.ready(false),"models" to models.ready(true),
             "theme" to options.theme,"dark" to isDark,"textSize" to options.textSize,"diarize" to options.diarize,
             "speakerExport" to options.exportSpeakers,"timeExport" to options.exportTimes)

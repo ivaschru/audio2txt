@@ -17,7 +17,7 @@ final class UsageStatistics {
     private let lastDay = "usageStatisticsLastDay"
     @ObservationIgnored private var session: URLSession?
 
-    // Выбор действует только на этом iPhone, в том числе для гостя.
+    // Выбор действует только на этом устройстве, в том числе для гостя.
     // Смена аккаунта, синхронизация и обновления не отменяют отказ.
     var enabled: Bool {
         didSet {
@@ -35,7 +35,7 @@ final class UsageStatistics {
     }
 
     /// Пропускаем повторные открытия за московский день. Отметку хранит
-    /// только телефон. При потере ответа нет повтора, который мог бы дважды
+    /// только устройство. При потере ответа нет повтора, который мог бы дважды
     /// увеличить счётчик. Офлайн-события теряются, очереди на диске нет.
     func request(for event: Event, at now: Date) -> URLRequest? {
         guard enabled else { return nil }
@@ -48,7 +48,12 @@ final class UsageStatistics {
         }
         // Вместо свободного текста или JSON передаём одно из пяти слов.
         // Время, данные записи, ошибки и идентификаторы здесь не нужны.
-        var request = URLRequest(url: URL(string: "https://audio2txt.ru/api/v1/ios/usage")!)
+        #if os(macOS)
+        let endpoint = "https://audio2txt.ru/api/v1/macos/usage"
+        #else
+        let endpoint = "https://audio2txt.ru/api/v1/ios/usage"
+        #endif
+        var request = URLRequest(url: URL(string: endpoint)!)
         request.httpMethod = "POST"
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         request.setValue("Audio2TXT", forHTTPHeaderField: "User-Agent")

@@ -1252,7 +1252,8 @@ struct SettingsView: View {
     }
 
     private var generalSettings: some View {
-        VStack(alignment: .leading, spacing: 17) {
+        @Bindable var statistics = UsageStatistics.shared
+        return VStack(alignment: .leading, spacing: 17) {
             VStack(alignment: .leading, spacing: 7) {
                 Text("Тема").audioFont(.section, weight: .semibold)
                 ActionSegments("Тема", selection: $model.theme, options: AudioTheme.allCases) { $0.title }
@@ -1263,6 +1264,12 @@ struct SettingsView: View {
             }
             Divider()
             LaunchAtLoginSetting()
+            Divider()
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle("Отправлять статистику", isOn: $statistics.enabled).toggleStyle(.switch)
+                Text("Считаем активные установки по дням, локальные расшифровки, диктовки и ошибки. Без аудио, текста и идентификаторов.")
+                    .audioFont(.caption).foregroundStyle(secondary)
+            }
             Divider()
             VStack(alignment: .leading, spacing: 6) {
                 Toggle("Синхронизировать автоматически", isOn: Binding(get: { model.automaticSyncEnabled },

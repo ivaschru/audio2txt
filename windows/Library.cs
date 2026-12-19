@@ -184,6 +184,9 @@ internal sealed partial class Settings
     public string Theme { get; set; } = "Системная";
     public int TextSize { get; set; } = 15;
     public int Retention { get; set; } = 365;
+    // Обе настройки локальны. Они не входят в синхронизацию профиля.
+    public bool SendUsage { get; set; } = true;
+    public DateOnly UsageDay { get; set; }
     public bool MeetingDetection { get; set; } = true;
     public bool Dictation { get; set; }
     public bool HoldToDictate { get; set; } = true;

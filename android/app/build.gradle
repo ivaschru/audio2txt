@@ -4,6 +4,7 @@ apply plugin: 'org.jetbrains.kotlin.android'
 android {
     namespace 'ru.audio2txt.android'
     compileSdk 36
+    buildFeatures { buildConfig = true }
     defaultConfig {
         applicationId 'ru.audio2txt.android'
         minSdk 26

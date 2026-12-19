@@ -40,6 +40,13 @@ async function main() {
         await button("Импорт из файлов").click();
         await last("import");
         await button("Настройки").click();
+        const usage = page.getByRole("checkbox",{name:"Отправлять статистику"});
+        assert.equal(await usage.isChecked(),true);
+        await usage.uncheck();
+        await last("setting");
+        assert.deepEqual(await page.evaluate(()=>[commands.at(-1).name,commands.at(-1).value]),["sendUsage",false]);
+        await render({...empty,sendUsage:false});
+        assert.equal(await usage.isChecked(),false);
         assert.equal(await page.getByText("Модели готовы").count(),1);
         const downloading = {...empty,models:false,work:{label:"Загрузка моделей · 235 из 500 МБ",percent:47,
             modelDownload:true,cancel:true,cancelLabel:"Отменить загрузку",ticket:"attempt1"}};

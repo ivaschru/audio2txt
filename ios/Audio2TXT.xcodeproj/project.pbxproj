@@ -43,7 +43,7 @@
 		A2F10000000000000000010E = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Sources/VoiceInput.swift"; sourceTree = "<group>"; };
 		A2F100000000000000000521 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../macos/Sources/Audio2TXT/CloudJob.swift"; sourceTree = "<group>"; };
 		A2F100000000000000000511 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../macos/Sources/Audio2TXT/LocalProgressHistory.swift"; sourceTree = "<group>"; };
-		A2F100000000000000000501 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Sources/UsageStatistics.swift"; sourceTree = "<group>"; };
+		A2F100000000000000000501 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../macos/Sources/Audio2TXT/UsageStatistics.swift"; sourceTree = "<group>"; };
 		A2F10000000000000000010D = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SharedDictation.swift"; sourceTree = "<group>"; };
 		A2F100000000000000000101 = { isa = PBXFileReference; explicitFileType = wrapper.app-extension; path = Keyboard.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		A2F100000000000000000003 = { isa = PBXNativeTarget; buildConfigurationList = A2F10000000000000000004D; buildPhases = (A2F10000000000000000003F, A2F100000000000000000043, A2F100000000000000000045,); buildRules = (); dependencies = (A2F100000000000000000107, A2F100000000000000000047, A2F100000000000000000063,); name = Audio2TXT; productName = Audio2TXT; productReference = A2F100000000000000000001; productType = "com.apple.product-type.application"; };

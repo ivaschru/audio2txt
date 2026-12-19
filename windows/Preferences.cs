@@ -232,6 +232,8 @@ public partial class MainWindow
                 if (enabled) start.SetValue("Audio2TXT", "\"" + Environment.ProcessPath + "\" --tray");
                 else start.DeleteValue("Audio2TXT", false);
             });
+            Toggle("Отправлять статистику", prefs.SendUsage, enabled => UsageStatistics.SetEnabled(prefs, enabled));
+            Line("Считаем активные установки по дням, локальные расшифровки, диктовки и ошибки. Без аудио, текста и идентификаторов.", true);
             Toggle("Автодетект встреч", prefs.MeetingDetection, enabled => detection.Checked = enabled);
             var owner = account?.AccountId;
             Toggle("Синхронизировать автоматически", owner != null && prefs.AutoSyncAccounts.Contains(owner), enabled =>

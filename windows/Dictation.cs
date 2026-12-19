@@ -240,12 +240,16 @@ internal sealed class Dictation : IDisposable
     {
         if (capture is null || stopping) return;
         stopping = true;
+        // Диктовка бывает разбита на несколько фрагментов. Отмечаем итог
+        // один раз, независимо от количества попыток вставки готового текста.
+        bool recognized = false;
         badge.Display("Распознаём диктовку");
         try
         {
             if (!alreadyStopped) capture.StopRecording();
             await recognition;
             if (disposed) return;
+            recognized = failure is null && delivery.Full.Length > 0;
             if (delivery.Full.Length > 0) last = delivery.Full;
             await posting;
             // As on Mac, allow the focus to settle briefly after release.
@@ -272,6 +276,7 @@ internal sealed class Dictation : IDisposable
         catch (Exception ex) { CloseWorker(); Feedback(ex.Message); }
         finally
         {
+            if (!disposed) UsageStatistics.Record(settings, recognized ? UsageEvent.DictationOk : UsageEvent.DictationError);
             capture?.Dispose();
             capture = null;
             stopping = false;
