@@ -601,7 +601,17 @@ struct LibraryView: View {
                     Text(message).audioFont(.callout).foregroundStyle(secondary)
                 }.accessibilityLabel(message)
             } else if let error = model.cloudErrors[item.id] {
-                Text("\(error.title). \(error.detail)").audioFont(.callout).foregroundStyle(.red)
+                switch error {
+                case .failure(let title, let detail):
+                    Text("\(title). \(detail)").audioFont(.callout).foregroundStyle(.red)
+                case .insufficientFunds:
+                    Text("Не хватает минут. После пополнения нажмите «В облаке».")
+                        .audioFont(.callout).fixedSize(horizontal: false, vertical: true)
+                    Button("Пополнить баланс", systemImage: "arrow.up.right.square") {
+                        NSWorkspace.shared.open(model.cloud.buyMinutes())
+                    }
+                    .buttonStyle(ActionButtonStyle(.secondary))
+                }
             }
         }
         .padding(12)

@@ -196,12 +196,14 @@ extension CloudUploadTests {
         return row
     }
 
-    private func library(_ root: URL, rows: [Item], reply: @escaping (URLRequest) -> UploadProtocol.Reply) throws -> Library {
+    private func library(_ root: URL, rows: [Item],
+                         balance: @escaping () -> UploadProtocol.Reply = { .http(200, #"{"availableTime":"5 мин"}"#) },
+                         reply: @escaping (URLRequest) -> UploadProtocol.Reply) throws -> Library {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         try JSONEncoder().encode(rows).write(to: root.appendingPathComponent("library.json"))
         let cloud = client { request in
             switch request.url!.lastPathComponent {
-            case "balance": return .http(200, #"{"availableTime":"5 мин"}"#)
+            case "balance": return balance()
             case "preferences": return .http(404, "{}") // Сервер без настроек. Не меняем UserDefaults.
             case "library": return .http(200, #"{"entries":[],"removedIds":[],"nextCursor":"a","hasMore":false,"reset":false}"#)
             default: return reply(request)
@@ -216,6 +218,83 @@ extension CloudUploadTests {
 
     private func document(_ id: String) -> String {
         #"{"entry":\#(entry(id, ready: true)),"document":{"speakers":{"a":"Анна"},"cues":[{"start":100,"end":210,"speaker":"a","text":"Начало."},{"start":978,"end":1000,"speaker":"a","text":"Конец."}]}}"#
+    }
+
+    func testBalanceGroupsMinutesWithoutChangingServerRounding() {
+        for (original, expected) in [
+            ("100062 мин", "100\u{202F}062 мин"), ("1234567 мин 56 с", "1\u{202F}234\u{202F}567 мин 56 с"),
+            ("1000 мин", "1\u{202F}000 мин"), ("999 мин 1 с", "999 мин 1 с"),
+            ("1\u{202F}000 мин", "1\u{202F}000 мин"), ("23 с", "23 с"), ("меньше 1 с", "меньше 1 с")
+        ] {
+            XCTAssertEqual(CloudBalance(availableTime: original, availableKopecks: nil).displayTime, expected)
+        }
+    }
+
+    func testTopUpKeepsPricedJobAndRequiresExplicitRetry() async throws {
+        // Проверяем два способа узнать о пополнении. Во втором случае
+        // отдельный запрос баланса недоступен, но GET задания успешен.
+        for status in [409, 402] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            var row = Item(title: "Тест", duration: 60, audioFile: "test.m4a", sourceAccountID: account.accountId)
+            row.cloudJobs[account.accountId] = "one"
+            var balance = UploadProtocol.Reply.http(200, #"{"available_time":"0 с","available_kopecks":0}"#)
+            var shortage = 1200, starts = 0
+            let model = try library(root, rows: [row], balance: { balance }) { [self] request in
+                switch request.url!.path {
+                case "/api/v1/jobs/one":
+                    let state = starts == 2 ? "done" : "priced"
+                    return .http(200, #"{"job_id":"one","state":"\#(state)","message":"","price_kopecks":1200,"shortage_kopecks":\#(shortage)}"#)
+                case "/api/v1/macos/jobs/one/start":
+                    starts += 1
+                    if starts == 1 { return .http(status, #"{"error":"Недостаточно средств на балансе."}"#) }
+                    return .http(200, #"{"ok":true}"#)
+                case "/api/v1/macos/library/one": return .http(200, document("one"))
+                default:
+                    XCTFail("Неожиданный запрос или повторная загрузка аудио: \(request.url!.path)")
+                    return .http(404, "{}")
+                }
+            }
+            func waitForRefresh(_ condition: () -> Bool) async throws {
+                let deadline = ContinuousClock.now + .seconds(5)
+                while !condition() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+                XCTAssertTrue(condition())
+            }
+            await model.synchronize()
+            await model.cloudTranscribe(try XCTUnwrap(model.activeItem))
+            try await waitForRefresh { model.cloudErrors[row.id]?.needsFunds == true }
+            XCTAssertTrue(model.needsCloudStart(try XCTUnwrap(model.activeItem)))
+            XCTAssertNil(model.activeItem?.cloudStart(for: account.accountId))
+
+            // Сумма почти достаточна, но последней копейки ещё нет.
+            balance = .http(200, #"{"available_time":"59 с","available_kopecks":1199}"#)
+            await model.synchronize(automatic: true)
+            try await waitForRefresh { model.balanceTime == "59 с" }
+            XCTAssertEqual(model.cloudErrors[row.id]?.needsFunds, true)
+            shortage = 0
+            if status == 409 {
+                balance = .http(200, #"{"available_time":"1 мин","available_kopecks":1200}"#)
+                model.setLibraryVisible(true)
+                try await waitForRefresh { model.balanceTime == "1 мин" }
+                model.setLibraryVisible(false)
+            } else {
+                balance = .http(503, "{}")
+                await model.synchronize()
+            }
+            XCTAssertNil(model.cloudErrors[row.id])
+            let ready = try XCTUnwrap(model.activeItem)
+            XCTAssertTrue(model.needsCloudStart(ready))
+            XCTAssertEqual(starts, 1)
+            await model.cloudTranscribe(ready)
+            try await waitForRefresh { starts == 2 && !model.syncBusy }
+            await model.synchronize()
+            XCTAssertFalse(model.hasCloudJob(try XCTUnwrap(model.activeItem)))
+            XCTAssertEqual(starts, 2)
+        }
+    }
+
+    func testOtherStartConflictsDoNotOfferPayment() {
+        XCTAssertFalse(HTTPFailure(status: 409, message: "Очередь заполнена.", code: "queue_full").isBalanceRejection)
     }
 
     func testFirstSyncFitsCardAndPreservesOriginal() async throws {

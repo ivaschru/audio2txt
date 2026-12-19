@@ -14,13 +14,24 @@ struct CloudStartIntent: Codable, Equatable {
 struct CloudTranscriptions {
     // В списке показываем короткую причину, в карточке — подробности.
     // Тайм-аут передачи случается ещё до создания задания распознавания.
-    struct Issue {
-        let title: String
-        let detail: String
+    enum Issue {
+        case failure(title: String, detail: String)
+        case insufficientFunds(priceKopecks: Int?)
 
         init(_ detail: String, title: String = "Ошибка расшифровки в облаке") {
-            self.title = title
-            self.detail = detail
+            self = .failure(title: title, detail: detail)
+        }
+
+        var title: String {
+            switch self {
+            case .failure(let title, _): title
+            case .insufficientFunds: "Не хватает минут"
+            }
+        }
+
+        var needsFunds: Bool {
+            if case .insufficientFunds = self { return true }
+            return false
         }
     }
 
