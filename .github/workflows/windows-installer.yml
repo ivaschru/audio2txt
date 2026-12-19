@@ -68,6 +68,28 @@ jobs:
           $info = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Audio2TXT'
           $root = Join-Path $env:LOCALAPPDATA 'Programs\Audio2TXT'
           $app = Join-Path $root "Versions\$($info.DisplayVersion)\Audio2TXT.exe"
+
+          # Сверяем поля, которые Windows видит после упаковки. Для подписи
+          # у собственных файлов должны совпадать название и версия продукта.
+          # У зависимостей свои издатели и независимые версии.
+          $files = @(
+            $setup.FullName
+            $app
+            (Join-Path (Split-Path $app) 'Audio2TXT.dll')
+            (Join-Path $root 'Uninstall.exe')
+          )
+          foreach ($file in $files) {
+            $meta = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($file)
+            Write-Host "$(Split-Path $file -Leaf) | $($meta.ProductName) | $($meta.ProductVersion)"
+            if ($meta.ProductName -cne 'Audio2TXT' -or $meta.ProductVersion -cne $info.DisplayVersion) {
+              throw "Expected Audio2TXT $($info.DisplayVersion) in $file"
+            }
+          }
+          # При обновлении клиент отдельно сверяет строку FileVersion пакета.
+          if ($setup.VersionInfo.FileVersion -cne $info.DisplayVersion) {
+            throw "Setup FileVersion differs from $($info.DisplayVersion)"
+          }
+
           $report = Join-Path $env:RUNNER_TEMP 'audio2txt-install-test.txt'
           $result = Start-Process -FilePath $app -ArgumentList @('--self-test', ('"' + $report + '"')) -PassThru -Wait
           Get-Content -LiteralPath $report -ErrorAction Stop
