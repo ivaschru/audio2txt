@@ -40,6 +40,15 @@ async function main() {
         await button("Импорт из файлов").click();
         await last("import");
         await button("Настройки").click();
+        // Запрос должен быть доступен и без сеанса. В нативную команду
+        // подготовки письма не передаются адрес пользователя и содержимое библиотеки.
+        await button("Политика конфиденциальности").click();
+        await last("privacy");
+        await button("Удаление аккаунта").click();
+        assert(await page.getByText(/info@ravelin-ai\.ru/).isVisible());
+        await button("Подготовить письмо").click();
+        assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"requestDeletion"});
+        await button("К настройкам").click();
         const usage = page.getByRole("checkbox",{name:"Отправлять статистику"});
         assert.equal(await usage.isChecked(),true);
         await usage.uncheck();
@@ -212,6 +221,8 @@ async function main() {
         // клиента остаётся обычный выход, без второго способа входа.
         assert.equal(await button("Сменить аккаунт").count(),0);
         assert(await button("Выйти").isVisible());
+        assert(await button("Удаление аккаунта").isVisible());
+        assert(await button("Политика конфиденциальности").isVisible());
         await button("Синхронизировать").click();
         assert.deepEqual(await drain(),[{action:"sync"}]);
         await button("Готово").click();

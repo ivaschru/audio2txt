@@ -387,6 +387,21 @@ class MainActivity : ComponentActivity() {
             "login" -> browser(app.beginLogin())
             "logout" -> app.logout()
             "cabinet" -> browser("$ORIGIN/audio/library")
+            "privacy" -> browser("$ORIGIN/audio/legal/privacy")
+            "requestDeletion" -> {
+                // ACTION_SENDTO только открывает черновик. Адрес получателя задаёт
+                // приложение. Не передаём WebView выбор адресата, токен или файлы.
+                val subject = Uri.encode("Удаление аккаунта Audio2TXT")
+                val body = Uri.encode("Прошу удалить мой аккаунт Audio2TXT и связанные с ним данные, включая записи и тексты.")
+                val address = Uri.parse("mailto:info@ravelin-ai.ru?subject=$subject&body=$body")
+                try {
+                    startActivity(Intent(Intent.ACTION_SENDTO, address))
+                } catch (_: android.content.ActivityNotFoundException) {
+                    // На планшете может не быть почтового клиента. Адрес и порядок
+                    // запроса остаются на экране, чтобы письмо можно было отправить с другого устройства.
+                    Toast.makeText(this, "Напишите на info@ravelin-ai.ru из своей почты.", Toast.LENGTH_LONG).show()
+                }
+            }
             "editor" -> browser(app.editor(id))
             "sync" -> app.synchronize()
             "downloadAudio" -> app.downloadAudio(id)
