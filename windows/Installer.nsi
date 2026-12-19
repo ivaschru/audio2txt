@@ -19,7 +19,15 @@ VIAddVersionKey "LegalCopyright" "Audio2TXT"
 !ifdef SIGN_TOOL
     !uninstfinalize '"${SIGN_TOOL}" "%1"' = 0
 !endif
-!insertmacro MUI_PAGE_WELCOME
+!include "nsDialogs.nsh"
+Var DisableUsageBox
+Var DisableUsage
+
+; Вместо отдельного согласия после запуска показываем правила на первом
+; экране. Установка по умолчанию не меняет прежний выбор. В тихом режиме
+; этот экран пропускается, переменная DisableUsage остаётся пустой.
+Page custom ShowPrivacy LeavePrivacy
+
 !insertmacro MUI_PAGE_INSTFILES
 ; После обычной установки программу можно запустить сразу. При /S
 ; эта страница пропускается, повторного запуска после /UPDATE нет.
@@ -30,6 +38,31 @@ VIAddVersionKey "LegalCopyright" "Audio2TXT"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "Russian"
 
+Function ShowPrivacy
+    !insertmacro MUI_HEADER_TEXT "Установка Audio2TXT" "Программа будет доступна в вашем профиле Windows."
+    nsDialogs::Create 1018
+    Pop $0
+    ${NSD_CreateLabel} 0 0 100% 29u "Локальная расшифровка выполняется на компьютере. Звук передаётся в облако, только если вы выбрали облачную обработку."
+    Pop $0
+    ${NSD_CreateLabel} 0 32u 100% 52u "При первой установке статистика включена. При обновлении сохраняется ваш выбор. На audio2txt.ru передаётся только код события — открытие за день, успех или ошибка расшифровки или диктовки. В статистике нет звука, текста и идентификатора устройства."
+    Pop $0
+    ${NSD_CreateCheckbox} 0 87u 100% 17u "Отключить отправку статистики на этом компьютере"
+    Pop $DisableUsageBox
+    ${NSD_CreateLink} 0 111u 100% 15u "Политика конфиденциальности Audio2TXT"
+    Pop $0
+    ${NSD_OnClick} $0 OpenPolicy
+    nsDialogs::Show
+FunctionEnd
+
+Function OpenPolicy
+    Pop $0
+    ExecShell "open" "https://audio2txt.ru/audio/legal/privacy"
+FunctionEnd
+
+Function LeavePrivacy
+    ${NSD_GetState} $DisableUsageBox $DisableUsage
+FunctionEnd
+
 Section "Audio2TXT" SecMain
     SetShellVarContext current
     SetOutPath "$INSTDIR\Versions\${VERSION}"
@@ -38,6 +71,16 @@ Section "Audio2TXT" SecMain
     ; replace the shortcut to a different, working version.
     File /r "${PAYLOAD}\*"
     IfErrors CopyFailed
+    ; Статистика хранится только на этом ПК. Существующий settings.json
+    ; читает сам клиент при следующем запуске. NSIS не должен затирать
+    ; горячие клавиши и словарь и не пишет ничего при отмене мастера.
+    ${If} $DisableUsage == ${BST_CHECKED}
+        ClearErrors
+        CreateDirectory "$LOCALAPPDATA\Audio2TXT"
+        FileOpen $0 "$LOCALAPPDATA\Audio2TXT\disable-usage.once" w
+        IfErrors PrivacyFailed
+        FileClose $0
+    ${EndIf}
     WriteUninstaller "$INSTDIR\Uninstall.exe"
     ; Upgrade only an existing opt-in. Do not enable startup by installing.
     ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Audio2TXT"
@@ -67,6 +110,9 @@ Section "Audio2TXT" SecMain
 Launch:
     Exec '"$INSTDIR\Versions\${VERSION}\Audio2TXT.exe" --tray'
     Goto Done
+PrivacyFailed:
+    MessageBox MB_OK|MB_ICONSTOP "Не удалось отключить статистику. Проверьте доступ к папке данных Audio2TXT и повторите установку." /SD IDOK
+    Abort
 CopyFailed:
     MessageBox MB_OK|MB_ICONSTOP "Не удалось записать файлы Audio2TXT. Закройте приложение и повторите установку." /SD IDOK
     Abort

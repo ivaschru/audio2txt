@@ -275,6 +275,24 @@ internal sealed partial class Library
             }
         }
         Preferences = Read<Settings>(Path.Combine(Root, "settings.json")) ?? new Settings();
+        // Установщик записывает только явный отказ. Применяем его до
+        // создания главного окна и первого события открытия. Сначала
+        // сохраняем настройку, чтобы сбой не включил статистику при повторе.
+        var disableUsage = Path.Combine(Root, "disable-usage.once");
+        if (File.Exists(disableUsage))
+        {
+            Preferences.SendUsage = false;
+            try
+            {
+                Write(Path.Combine(Root, "settings.json"), Preferences);
+                File.Delete(disableUsage);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // При недоступной записи отказ остаётся в памяти и на диске
+                // в виде маркера. Повторим сохранение при следующем запуске.
+            }
+        }
     }
 
     private static T? Read<T>(string path) where T : class =>
