@@ -508,7 +508,7 @@ extension VoiceInput {
         var cancellations = 0
         var document: UUID? = UUID()
         let key = DictationEditKey(document: { document }, deleteBackward: { input.deleteBackward() },
-                                   cancelPhrase: { cancellations += 1 })
+                                   insertReturn: { input.insertText("\n") }, cancelPhrase: { cancellations += 1 })
         func tap(_ label: String) throws {
             let visible = key.view.arrangedSubviews.compactMap { $0 as? UIButton }.filter { !$0.isHidden }
             guard visible.count == 1, let button = visible.first, button.isEnabled,
@@ -523,6 +523,9 @@ extension VoiceInput {
         }
         key.showCancel(true)
         key.showCancel(true)
+        guard key.enter.isHidden, !key.enter.isEnabled else {
+            throw AppError.message("Ввод доступен до завершения фразы")
+        }
         try tap("Отменить фразу")
         guard input.text == "Привет", cancellations == 1 else {
             throw AppError.message("Отмена затронула содержимое поля")
@@ -532,6 +535,17 @@ extension VoiceInput {
         try tap("Удалить символ")
         guard input.text == "Првет", cancellations == 1 else {
             throw AppError.message("После отмены удаление перед курсором работает неверно")
+        }
+        // Проверяем отдельную ↵ после отмены. Нажатие и отпускание
+        // должны дать один перевод строки точно в позицию курсора.
+        input.selectedRange = NSRange(location: 3, length: 0)
+        key.enter.sendActions(for: .touchDown)
+        guard !key.enter.isHidden, key.enter.isEnabled, input.text == "Првет" else {
+            throw AppError.message("Ввод должен срабатывать только по завершённому нажатию")
+        }
+        key.enter.sendActions(for: .touchUpInside)
+        guard input.text == "Прв\nет", cancellations == 1 else {
+            throw AppError.message("Ввод не вставил один перевод строки перед курсором")
         }
         // Проверяем реальные события UIButton, в том числе отмену касания
         // до первого повтора и отсутствие удаления при отпускании после серии.

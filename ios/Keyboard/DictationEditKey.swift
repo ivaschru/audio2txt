@@ -1,6 +1,6 @@
 import UIKit
 
-/// Правая ячейка меняет действие, но всегда занимает одно место в строке.
+/// В верхней ячейке меняется действие, в нижней находится отдельная ↵.
 /// У каждой кнопки свой обработчик. Если распознавание завершится, пока
 /// пользователь нажимает крестик, отпускание пальца не сотрёт часть ответа.
 @MainActor
@@ -8,6 +8,8 @@ final class DictationEditKey {
     private let erase = UIButton(type: .system)
     private let cancel = UIButton(type: .system)
     let view: UIStackView
+    let enter = UIButton(type: .system)
+    static let diameter: CGFloat = 46
 
     private var repeatTask: Task<Void, Never>?
     // Удаление уже произошло при касании. Даже если повтор прервали
@@ -16,11 +18,32 @@ final class DictationEditKey {
     private let document: () -> UUID?
     private let deleteBackward: () -> Void
 
-    init(document: @escaping () -> UUID?, deleteBackward: @escaping () -> Void, cancelPhrase: @escaping () -> Void) {
+    init(document: @escaping () -> UUID?, deleteBackward: @escaping () -> Void,
+         insertReturn: @escaping () -> Void, cancelPhrase: @escaping () -> Void) {
         self.document = document
         self.deleteBackward = deleteBackward
         view = UIStackView(arrangedSubviews: [erase, cancel])
+        view.backgroundColor = UIColor { traits in
+            traits.userInterfaceStyle == .dark ? UIColor(white: 0.26, alpha: 1) : .systemGray5
+        }
         view.tintColor = .label
+        enter.backgroundColor = UIColor(red: 0.035, green: 0.39, blue: 0.85, alpha: 1)
+        enter.tintColor = .white
+        for key in [view, enter] {
+            key.layer.cornerRadius = Self.diameter / 2
+        }
+        let symbol = UIImage.SymbolConfiguration(pointSize: 19, weight: .medium)
+        for key in [erase, cancel, enter] {
+            key.setPreferredSymbolConfiguration(symbol, forImageIn: .normal)
+        }
+        enter.setImage(UIImage(systemName: "return"), for: .normal)
+        enter.accessibilityLabel = "Ввод"
+        // В отличие от ⌫ здесь нужен завершённый тап. В поле поиска или
+        // чате возврат может запустить действие, пока палец ещё на экране.
+        enter.addAction(UIAction { [weak self] _ in
+            self?.stopDeleting()
+            insertReturn()
+        }, for: .touchUpInside)
         erase.setImage(UIImage(systemName: "delete.left"), for: .normal)
         erase.accessibilityLabel = "Удалить символ"
         erase.addAction(UIAction { [weak self] _ in self?.startHolding() }, for: .touchDown)
@@ -86,6 +109,10 @@ final class DictationEditKey {
 
     func showCancel(_ active: Bool) {
         if active { stopDeleting() }
+        // Пока фраза не готова, нельзя отправить недописанное сообщение.
+        // Кнопка вне стека диктовки, поэтому его ширина не меняется.
+        enter.isEnabled = !active
+        enter.isHidden = active
         let outgoing = active ? erase : cancel
         let incoming = active ? cancel : erase
         // При опросе приложения состояние приходит повторно. Прерываем

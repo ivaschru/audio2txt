@@ -6,6 +6,7 @@ import WebKit
 /// worker in WebKit, so its inference heap never lives in the keyboard process.
 /// Диктовку через приложение пользователь может начать только там сам.
 final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWithReply, WKNavigationDelegate, WKUIDelegate {
+    private let idleStatus = "Audio2TXT · Локально"
     private let status = UILabel()
     private let globe = UIButton(type: .system)
     // Удаление выполняет редактор текущего приложения. Клавиатура не читает
@@ -13,6 +14,9 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
     private lazy var editKey = DictationEditKey(
         document: { [weak self] in self?.currentField },
         deleteBackward: { [weak self] in self?.textDocumentProxy.deleteBackward() },
+        // Как и у ручной раскладки, действие Ввода определяет само поле.
+        // Не читаем текст и не имитируем нажатие кнопки поиска в приложении.
+        insertReturn: { [weak self] in self?.textDocumentProxy.insertText("\n") },
         cancelPhrase: { [weak self] in self?.cancelPhrase() }
     )
     private lazy var manual = ManualInputKeys { [weak self] text in
@@ -21,6 +25,7 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
     private let button = UIButton(type: .system)
     private let center = UIView()
     private let buttonHeight: CGFloat = 50
+    private var editPosition: NSLayoutConstraint?
     private var channel: DictationChannel?
     private var page: WKWebView?
     private var panelURL: URL?
@@ -46,11 +51,6 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
         globe.accessibilityLabel = "Следующая клавиатура"
         globe.addTarget(self, action: #selector(handleInputModeList(from:with:)), for: .allTouchEvents)
         globe.tintColor = .label
-        // Боковые поля остаются симметричными и без кнопок. При начале
-        // записи крестик не сдвигает кнопку под пальцем.
-        let leading = UIView()
-        leading.addSubview(globe)
-        globe.translatesAutoresizingMaskIntoConstraints = false
         // Слой WebKit может рисовать за скруглённым фоном HTML-кнопки.
         // Ограничиваем всю поверхность тем же контуром, что и у UIKit.
         center.clipsToBounds = true
@@ -67,29 +67,47 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
         status.textAlignment = .center
         status.numberOfLines = 2
         status.adjustsFontSizeToFitWidth = true
-        let row = UIStackView(arrangedSubviews: [leading, center, manual.spacing, editKey.view])
-        let stack = UIStackView(arrangedSubviews: [status, manual.punctuation, row])
-        showManualInput(false)
-        stack.axis = .vertical
-        stack.spacing = 6
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(stack)
-        // Оставляем по 44 пункта и больше для касания каждой строки.
+        let row = UIStackView(arrangedSubviews: [globe, center, manual.spacing])
+        row.spacing = 12
+        row.alignment = .fill
+        let diameter = DictationEditKey.diameter
+        let globeWidth = globe.widthAnchor.constraint(equalToConstant: diameter)
+        // При наличии системного глобуса стек сам освобождает его место.
+        globeWidth.priority = .defaultHigh
         let height = view.heightAnchor.constraint(equalToConstant: 114)
         height.priority = .defaultHigh
+        let enter = editKey.enter
+        for item in [status, manual.punctuation, row, editKey.view, enter] {
+            item.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(item)
+        }
+
+        // Верхний текст центрируется по всей панели. Симметричные поля
+        // оставляют место для ⌫ даже у длинного двухстрочного сообщения.
         NSLayoutConstraint.activate([
-            height, row.heightAnchor.constraint(equalToConstant: buttonHeight),
-            leading.widthAnchor.constraint(equalToConstant: 48),
-            editKey.view.widthAnchor.constraint(equalTo: leading.widthAnchor),
-            globe.leadingAnchor.constraint(equalTo: leading.leadingAnchor),
-            globe.trailingAnchor.constraint(equalTo: leading.trailingAnchor),
-            globe.topAnchor.constraint(equalTo: leading.topAnchor),
-            globe.bottomAnchor.constraint(equalTo: leading.bottomAnchor),
-            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 6),
-            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -6),
-            stack.topAnchor.constraint(equalTo: view.topAnchor, constant: 4),
-            stack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -10)
+            height, globeWidth,
+            status.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            status.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 14 + diameter + 12),
+            status.topAnchor.constraint(equalTo: view.topAnchor, constant: 7),
+            status.heightAnchor.constraint(equalToConstant: diameter),
+            manual.punctuation.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 6),
+            manual.punctuation.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -6),
+            manual.punctuation.topAnchor.constraint(equalTo: status.topAnchor),
+            manual.punctuation.heightAnchor.constraint(equalTo: status.heightAnchor),
+
+            row.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 14),
+            row.trailingAnchor.constraint(equalTo: enter.leadingAnchor, constant: -12),
+            row.heightAnchor.constraint(equalToConstant: buttonHeight),
+            row.topAnchor.constraint(equalTo: status.bottomAnchor, constant: 6),
+            enter.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            enter.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -15),
+            enter.widthAnchor.constraint(equalToConstant: diameter),
+            enter.heightAnchor.constraint(equalToConstant: diameter),
+            editKey.view.centerXAnchor.constraint(equalTo: enter.centerXAnchor),
+            editKey.view.widthAnchor.constraint(equalTo: enter.widthAnchor),
+            editKey.view.heightAnchor.constraint(equalTo: enter.heightAnchor)
         ])
+        showManualInput(false)
     }
 
     override func viewWillLayoutSubviews() {
@@ -146,7 +164,14 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
         manual.spacing.isHidden = !manualMode
         center.isHidden = manualMode
         status.isHidden = manualMode
+        // В ручном режиме верхний ряд полностью занят пунктуацией, а ↵
+        // уже есть рядом с пробелом. Переносим туда только ⌫.
         editKey.showCancel(false)
+        editKey.enter.isHidden = manualMode
+        editPosition?.isActive = false
+        let row = manualMode ? editKey.enter.centerYAnchor : status.centerYAnchor
+        editPosition = editKey.view.centerYAnchor.constraint(equalTo: row)
+        editPosition?.isActive = true
     }
 
     private func display(_ message: String, _ title: String, enabled: Bool = true, cancellable: Bool = false) {
@@ -174,7 +199,7 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
         // Reuse the app's signed worker, runtime and BPE vocabulary in the
         // parent .app. Only an ephemeral loopback origin serves the panel.
         let app = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
-        display("Audio2TXT · На iPhone", "Подготовка…", enabled: false)
+        display(idleStatus, "Подготовка…", enabled: false)
         do {
             let source = try channel.makeServer(app: app)
             server = source
@@ -264,7 +289,7 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
         case "idle":
             snapshot = nil
             editKey.showCancel(false)
-            status.text = "Audio2TXT · На iPhone"
+            status.text = idleStatus
         case "decoding": status.text = "Распознаём на iPhone…"
         case "result":
             editKey.showCancel(false)
