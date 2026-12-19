@@ -2,8 +2,6 @@ package ru.audio2txt.android
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.Bitmap
-import android.net.Uri
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
@@ -13,11 +11,9 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import java.io.ByteArrayInputStream
 import java.io.File
-import java.io.FileInputStream
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
-import java.io.SequenceInputStream
 import java.io.OutputStream
 import java.util.Base64
 import kotlinx.coroutines.CompletableDeferred
@@ -28,11 +24,7 @@ import org.json.JSONObject
 
 const val UI_ORIGIN = "https://appassets.androidplatform.net"
 const val UI_PAGE = "$UI_ORIGIN/ui/index.html"
-private const val ENGINE_ORIGIN = "https://engine.audio2txt.invalid"
-private const val ROOT = "/audio/local-assets/"
-private const val ENGINE_PAGE = ENGINE_ORIGIN + ROOT + "index.html"
-
-/** A WebViewClient receives requests on Chromium IO threads. Serve exactly
+/** The engine serves model requests on IO threads. Serve exactly
  * the requested range: the shared model reader validates Content-Range as
  * well as the actual bytes. Never let a final read run into the next part. */
 class WindowStream(input: InputStream, private var left: Long) : FilterInputStream(input) {
@@ -52,17 +44,9 @@ class WindowStream(input: InputStream, private var left: Long) : FilterInputStre
     override fun available() = minOf(left,super.available().toLong()).toInt()
 }
 
-/** Disjoint origins separate UI commands from inference workers. The app
- * never navigates either page to a remote URL. Returning a real 404 instead
- * of null matters: null asks WebView to fall back to the public network. */
-open class PackagedClient(
-    private val context: Context,
-    private val audio: File? = null,
-    private val models: Models? = null
-) : WebViewClient() {
-    private val folder = if (audio == null) "ui" else "engine"
-    private val origin = if (audio == null) UI_ORIGIN else ENGINE_ORIGIN
-    private val prefix = if (audio == null) "/ui/" else ROOT
+/** Only the packaged interface can send native UI commands. Worker
+ * subrequests are served separately, without access to this bridge. */
+open class PackagedClient(private val context: Context) : WebViewClient() {
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
 
     private fun missing() = WebResourceResponse("text/plain","utf-8",404,"Not Found",
@@ -70,53 +54,21 @@ open class PackagedClient(
 
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse {
         val url = request.url
-        val name = url.path ?: return missing()
-        if (request.method != "GET" || url.scheme != "https" || url.encodedAuthority != origin.removePrefix("https://")
-            || !name.startsWith(prefix) || ".." in url.pathSegments || '\\' in name) return missing()
-        val key = name.removePrefix(prefix)
+        val path = url.path ?: return missing()
+        if (request.method != "GET" || url.scheme != "https" ||
+            url.encodedAuthority != UI_ORIGIN.removePrefix("https://") || !path.startsWith("/ui/") ||
+            ".." in url.pathSegments || '\\' in path) return missing()
+        val type = when (path.substringAfterLast('.')) {
+            "js" -> "text/javascript"
+            "html" -> "text/html"
+            "css" -> "text/css"
+            "svg" -> "image/svg+xml"
+            else -> return missing()
+        }
         return try {
-            when {
-                key == "recording" && audio != null -> stream(audio,request)
-                key.startsWith("model/") -> models?.asset(key.removePrefix("model/"))?.let { stream(it,request) } ?: missing()
-                else -> {
-                    val type = when (key.substringAfterLast('.')) {
-                        "js","mjs" -> "text/javascript"
-                        "html" -> "text/html"
-                        "css" -> "text/css"
-                        "wasm" -> "application/wasm"
-                        "onnx" -> "application/octet-stream"
-                        "svg" -> "image/svg+xml"
-                        else -> return missing()
-                    }
-                    val input = context.assets.open("$folder/$key")
-                    // The native store is authoritative; disable only the
-                    // worker's second Cache Storage copy of the large weights.
-                    val bytes = if (key == "model-cache-v2.js")
-                        SequenceInputStream(ByteArrayInputStream(
-                            "Object.defineProperty(globalThis,'caches',{value:undefined});\n".toByteArray()),input)
-                        else input
-                    WebResourceResponse(type,if (type.startsWith("text/")) "UTF-8" else null,
-                        200,"OK",mapOf("Cache-Control" to "no-store"),bytes)
-                }
-            }
+            WebResourceResponse(type,"UTF-8",200,"OK",mapOf("Cache-Control" to "no-store"),
+                context.assets.open(path.removePrefix("/")))
         } catch (_: IOException) { missing() }
-    }
-
-    private fun stream(file: File, request: WebResourceRequest): WebResourceResponse {
-        val size = file.length()
-        val range = request.requestHeaders.entries.firstOrNull { it.key.equals("Range",true) }
-            ?.value?.let { Regex("""bytes=(\d+)-(\d*)""").matchEntire(it) }
-        val start = range?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-        val end = range?.groupValues?.get(2)?.toLongOrNull() ?: (size - 1)
-        if (start !in 0..end || end >= size) return missing()
-        val length = end - start + 1
-        val headers = mutableMapOf("Content-Length" to length.toString(), "Accept-Ranges" to "bytes",
-            "Cache-Control" to "no-store")
-        val input = FileInputStream(file)
-        if (range == null) return WebResourceResponse("application/octet-stream",null,200,"OK",headers,input)
-        headers["Content-Range"] = "bytes $start-$end/$size"
-        input.channel.position(start)
-        return WebResourceResponse("application/octet-stream",null,206,"Partial Content",headers,WindowStream(input,length))
     }
 }
 
@@ -137,13 +89,20 @@ data class Recognized(val document: Transcript, val duration: Long)
 
 class LocalEngine(private val app: Context, private val models: Models) {
     internal suspend fun run(file: File, speakers: Boolean, dictation: Boolean,
-                             dictionary: DictationDictionary, report: Progress): Recognized {
+                             dictionary: DictationDictionary, report: Progress) =
+        recognize(file,null,speakers,dictation,dictionary,report)
+
+    internal suspend fun dictate(wav: ByteArray, dictionary: DictationDictionary) =
+        recognize(null,wav,false,true,dictionary) { _,_ -> }.document.cues.joinToString(" ") { it.text }
+
+    private suspend fun recognize(file: File?, phrase: ByteArray?, speakers: Boolean, dictation: Boolean,
+                                  dictionary: DictationDictionary, report: Progress): Recognized {
         // Подсказки выбирают декодер независимо от режима. При наличии только
         // правил написания оставляем обычный WASM, включая обработку наложений.
         val hotwords = dictionary.hotwords
         val native = if (hotwords.isNotEmpty()) NativeDictation(app, models, hotwords) else null
         try {
-            return execute(file, "window.runAudio2TXT($speakers,$dictation,${native != null})", report, native = native) { msg ->
+            return execute(file, "window.runAudio2TXT($speakers,$dictation,${native != null})", report, native = native, phrase = phrase) { msg ->
                 val doc = msg.getJSONObject("document")
                 // Замены выполняются на потоке моста один раз после сборки
                 // всех фрагментов, когда уже известны границы говорящих.
@@ -165,15 +124,24 @@ class LocalEngine(private val app: Context, private val models: Models) {
         if (Wave.finalize(wav) == 0L) throw IOException("В записи нет звука.")
     }
 
-    private suspend fun <T> execute(file: File, script: String, report: Progress,
+    private suspend fun <T> execute(file: File?, script: String, report: Progress,
                                     pcm: OutputStream? = null, native: NativeDictation? = null,
+                                    phrase: ByteArray? = null,
                                     readResult: (JSONObject) -> T) =
         withContext(Dispatchers.Main.immediate) {
             // The service owns this WebView, not the Activity. Rotation or
             // leaving the screen must not destroy an in-flight transcript.
             val result = CompletableDeferred<T>()
+            val cleaned = CompletableDeferred<Unit>()
+            var started = false
             val web = WebView(app)
-            web.localOnly(object : PackagedClient(app,file,models) {
+            val server = EngineServer(app.assets,models,file,phrase)
+            web.localOnly(object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
+                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                    if (request.url.toString().startsWith(server.base)) return null
+                    return WebResourceResponse("text/plain","utf-8",404,"Not Found",emptyMap(),ByteArrayInputStream(ByteArray(0)))
+                }
                 override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                     result.completeExceptionally(IOException("Android завершил обработку. Освободите память и повторите."))
                     return true
@@ -183,6 +151,8 @@ class LocalEngine(private val app: Context, private val models: Models) {
                 }
             })
             web.addJavascriptInterface(object {
+                @JavascriptInterface fun cleaned() { cleaned.complete(Unit) }
+
                 @JavascriptInterface fun recognizeSpeech(samples: String): String {
                     return try {
                         check(result.isActive)
@@ -200,7 +170,10 @@ class LocalEngine(private val app: Context, private val models: Models) {
                         val msg = JSONObject(raw)
                         when (msg.getString("type")) {
                             "ready" -> android.os.Handler(app.mainLooper).post {
-                                if (result.isActive) web.evaluateJavascript(script,null)
+                                if (result.isActive) {
+                                    started = true
+                                    web.evaluateJavascript(script,null)
+                                }
                             }
                             "progress" -> report(msg.getString("label"),msg.getInt("percent"))
                             "error" -> result.completeExceptionally(IOException(msg.getString("message")))
@@ -211,11 +184,24 @@ class LocalEngine(private val app: Context, private val models: Models) {
                 }
             }, "AndroidEngine")
             try {
-                web.loadUrl(ENGINE_PAGE)
+                withContext(Dispatchers.IO) { server.start() }
+                web.loadUrl(server.base+"index.html")
                 result.await()
             } finally {
+                val cancelDiskJob = started && result.isActive && phrase == null
                 result.cancel()
-                web.destroy()
+                try {
+                    // После успешного ответа host.js уже убрал PCM. При
+                    // отмене ждём подтверждения очистки, но зависший renderer
+                    // не должен остановить всю очередь следующей записи.
+                    if (cancelDiskJob) withContext(NonCancellable) {
+                        web.evaluateJavascript("window.cancelAudio()",null)
+                        kotlinx.coroutines.withTimeoutOrNull(1500L) { cleaned.await() }
+                    }
+                } finally {
+                    web.destroy()
+                    server.close()
+                }
             }
         }
 }

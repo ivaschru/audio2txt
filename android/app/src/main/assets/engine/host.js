@@ -24,10 +24,15 @@ function request(worker, data, report = () => {}, transfer = []) {
   });
 }
 
+// При отмене сначала освобождаем синхронные файловые дескрипторы
+// воркеров. Следующий запуск получает другой локальный порт и уже
+// не сможет убрать файлы этого WebView.
+const workers = new Set();
 async function once(name, data, report, transfer) {
   const worker = new Worker(assets + name, {type:"module"});
+  workers.add(worker);
   try { return await request(worker, data, report, transfer); }
-  finally { worker.terminate(); }
+  finally { worker.terminate(); workers.delete(worker); }
 }
 
 function encodeSpeech(samples) {
@@ -72,6 +77,7 @@ async function recognize(pcm, speakers, useNativeSpeech) {
   const span = speakers ? 49 : 90;
   progress("Распознавание речи", start);
   const asr = new Worker(assets + "worker-pcm-v3.js");
+  workers.add(asr);
   try {
     const draft = await speech(asr, {pcm,diarize:speakers}, useNativeSpeech, m => {
       const part = m.label === "Распознаю речь" ? .15 + .85 * ratio(m) : .15 * ratio(m);
@@ -100,14 +106,14 @@ async function recognize(pcm, speakers, useNativeSpeech) {
       }, [port2]);
       return result.document;
     } finally { port1.close(); }
-  } finally { asr.terminate(); }
+  } finally { asr.terminate(); workers.delete(asr); }
 }
 
 window.runAudio2TXT = async (speakers, dictation, useNativeSpeech = false) => {
   let response;
   try {
     progress("Подготовка аудио", 1);
-    const {pcm} = await once("prepare.js",{url:new URL("recording",location.href).href},
+    const {pcm} = await once("prepare.js",{url:new URL("recording",location.href).href,memory:dictation},
       m => progress("Подготовка аудио", 1 + 6 * ratio(m)));
     if (dictation) {
       progress("Проверка речи", 8);
@@ -120,7 +126,7 @@ window.runAudio2TXT = async (speakers, dictation, useNativeSpeech = false) => {
   } catch (e) {
     response = {type:"error",message:e.message || String(e)};
   } finally {
-    await window.clearPCM();
+    if (!dictation) await window.clearPCM();
   }
   send(response);
 };
@@ -154,10 +160,24 @@ window.extractAudio = async () => {
   send(response);
 };
 
-// Native cancellation destroys this job's renderer. A later launch also
-// clears these two scratch names, including on an aborted previous attempt.
 window.clearPCM = async () => {
   const root = await navigator.storage?.getDirectory?.().catch(() => undefined);
-  if (root) await Promise.allSettled(["source","pcm"].map(name => root.removeEntry(name)));
+  if (!root) return;
+  await Promise.all(["source","pcm"].map(async name => {
+    try { await root.removeEntry(name); }
+    catch (error) {
+      // terminate() может вернуться до снятия блокировки SyncAccessHandle.
+      if (error.name === "NoModificationAllowedError") {
+        await new Promise(resolve => setTimeout(resolve, 50));
+        await root.removeEntry(name).catch(() => {});
+      }
+    }
+  }));
+};
+window.cancelAudio = async () => {
+  for (const worker of workers) worker.terminate();
+  workers.clear();
+  try { await window.clearPCM(); }
+  finally { AndroidEngine.cleaned(); }
 };
 send({type:"ready"});

@@ -69,6 +69,11 @@ class Models(private val root: File,
     private val all = recognition + voices
     private fun present(w: Weight) = File(root,w.path).length() == w.size
     fun ready(speakers: Boolean) = (if (speakers) all else recognition).all(::present)
+    fun missing() = buildList {
+        if (!ready(false)) add("GigaAM")
+        if (voices.any { it.path.startsWith(nemo) && !present(it) }) add("Nemotron")
+        if (voices.any { !it.path.startsWith(nemo) && !present(it) }) add("ConvTasNet")
+    }
     internal fun speechModel(name: String): File =
         asset(giga + name) ?: throw IOException("Файл локальной модели GigaAM недоступен.")
     fun asset(path: String): File? = all.firstOrNull { it.path == path && present(it) }?.let { File(root,it.path) }

@@ -2,6 +2,7 @@
 const $ = id => document.getElementById(id);
 const header = $("top"), main = $("main"), bottom = $("bottom"), dialog = $("dialog"), alertBox = $("alert");
 const assets = {
+    keyboard:'<rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 9h.2M10 9h.2M14 9h.2M18 9h.2M6 12h.2M10 12h.2M14 12h.2M18 12h.2M8 15h8"/>',
     settings:'<circle cx="12" cy="12" r="3"/><path d="M10 3h4l.6 2.7 2 .9 2.4-1.3 2 3.4-2 1.8v3l2 1.8-2 3.4-2.4-1.3-2 .9L14 21h-4l-.6-2.7-2-.9L5 18.7l-2-3.4 2-1.8v-3L3 8.7l2-3.4 2.4 1.3 2-.9Z"/>',
     mic:'<rect x="9" y="2.5" width="6" height="13" rx="3" fill="currentColor"/><path d="M5 10.5v1a7 7 0 0 0 14 0v-1M12 19v3m-3 0h6"/>',
     refresh:'<path d="M20 5v6h-6M20 11a8 8 0 1 0-1.6 6" stroke-width="2.2"/>',
@@ -85,6 +86,15 @@ function search(value, label, handler) {
     input.addEventListener("input",()=>handler(input.value));
     return el("label","field",icon("search"),input);
 }
+// Результат может прийти, пока открыты настройки или редактор.
+// Сначала завершаем это действие, затем показываем отложенную фразу.
+let waitingPhrase = false;
+function revealPhrase() {
+    if (waitingPhrase && state.dictation && !sheet) {
+        waitingPhrase = false;
+        show("dictation");
+    }
+}
 function show(kind, data = {}) {
     closeRow();
     sheet = {kind,data};
@@ -92,6 +102,7 @@ function show(kind, data = {}) {
     if (!dialog.open) dialog.showModal();
 }
 function dismiss() {
+    if (sheet?.kind === "edit") { leaveEditor(); return; }
     const kind = sheet?.kind;
     sheet = null;
     if (dialog.open) dialog.close();
@@ -99,6 +110,7 @@ function dismiss() {
     // Сразу переносим прогресс из закрытых настроек на основной экран.
     if (kind === "settings" && state.work && !state.work.row) repaint();
     if (kind === "dictation") native("clearDictation");
+    else queueMicrotask(revealPhrase);
     drawAlert();
 }
 dialog.addEventListener("cancel", e => { e.preventDefault(); dismiss(); });
@@ -117,7 +129,9 @@ function brand() {
 }
 function drawHead(row) {
     if (!row) {
-        header.replaceChildren(brand(),btn("Настройки","circle",()=>show("settings"),"settings",true));
+        header.replaceChildren(brand(),el("div","row",
+            btn("Диктовка с клавиатуры","circle",()=>show("keyboard"),"keyboard",true),
+            btn("Настройки","circle",()=>show("settings"),"settings",true)));
         return;
     }
     const back = btn("Мои записи","quiet",()=>go(null),"left");
@@ -179,13 +193,22 @@ function finishSwipe(cancelled) {
 function rowButton(row) {
     const item = el("button","item");
     const meta = [clock(row.duration),displayDate.format(new Date(row.created))];
-    const job = state.cloudJobs?.[row.id];
+    if (row.sourceClient) meta.push(row.sourceClient);
+    const job = state.localJobs?.[row.id] || state.cloudJobs?.[row.id];
     if (job) meta.push(progressLabel(job));
     else if (row.job) meta.push("В облаке");
     if (row.conflicts?.length) meta.push("Разные версии");
+    let indicator = null;
+    if (job && !job.queued) {
+        indicator=el("span","job-spin",icon("refresh"));
+        indicator.setAttribute("aria-label",job.label);
+    } else if (row.cloud) {
+        indicator=el("span",row.cloudText?"cloud-ready":"cloud-card",icon("cloud"));
+        indicator.setAttribute("aria-label",row.cloudText?"Текст в кабинете":"Карточка в кабинете");
+    }
     item.append(el("span","item-icon",icon(row.text?"check":"wave")),
         el("span","item-text",el("b",null,row.title),el("small","muted numeric",meta.join(" · "))),
-        el("span","tail",row.cloud ? icon("cloud") : null,icon("right")));
+        el("span","tail",indicator,icon("right")));
     const trash = btn("В корзину","swipe-trash",()=>{
         closeRow();
         // Тот же обратимый перенос, что в меню записи.
@@ -302,12 +325,15 @@ main.addEventListener("touchend",()=>{
 main.addEventListener("touchcancel",()=>{ finishSwipe(true); clearPull(); });
 function drawBottom(row) {
     const c = state.take;
-    if (c) {
+    if (state.recognizing) {
+        bottom.replaceChildren(el("div","row spread",el("b",null,"Распознавание речи…"),call("cancelPhrase",{},"Отменить","quiet")));
+    } else if (c) {
         const title = el("div","row spread",el("div","row",el("i","live"),
             el("b",null,c.paused?"Пауза":c.dictation?"Диктовка":"Идёт запись")),
             el("span","timer numeric",clock(c.seconds*1000)));
         const actions = el("div","row",call(c.paused?"resume":"pause",{},c.paused?"Продолжить":"Пауза","secondary fill",c.paused?"play":"pause"),
             call("stop",{},"Стоп","primary active-stop fill","stop"));
+        if (c.dictation) actions.append(call("cancelPhrase",{},"Отменить","quiet"));
         bottom.replaceChildren(el("div","panel take",title,makeWave(true),actions));
     } else if (!row) {
         const start = call("record",{},"Начать запись на Android","primary fill","mic");
@@ -399,26 +425,41 @@ function hasCloudJobs() { return Object.keys(state.cloudJobs || {}).length > 0; 
 function actionPanel(row) {
     const title = row.text ? "Расшифровать заново" : "Расшифровать";
     // Опрос сервера по другой записи не занимает облачную кнопку здесь.
-    const running = state.work || state.cloudJobs?.[row.id];
+    const localQueue = Object.keys(state.localJobs || {}).length > 0;
+    const running = state.localJobs?.[row.id] || state.cloudJobs?.[row.id] || (!localQueue && state.work);
     if (!row.audio && !row.job && !running) return null;
     const details = el("details","panel");
     details.open = !row.text || redo || !!row.job || running?.row===row.id;
     details.addEventListener("toggle",()=>{ redo=details.open; });
-    const local = btn("На устройстве","primary fill",()=>{
-        if (state.giga && (!speakers || state.models)) native("transcribe",{id:row.id,speakers});
-        else show("settings");
+    const needsInstall = () => !state.giga || (speakers && !state.models);
+    const localLabel = () => needsInstall() ? (state.giga ? "Докачать модели" : "Скачать модели")
+        : localQueue && !running ? "В очередь" : "На устройстве";
+    const local = btn(localLabel(),"primary fill",()=>{
+        const fields = {id:row.id,speakers};
+        if (needsInstall()) fields.install = true;
+        native("transcribe",fields);
     });
-    local.disabled = !!running || hasCloudJobs() || !row.audio;
+    local.disabled = !!row.preview || !!running || hasCloudJobs() || !row.audio;
     const remote = btn(row.job && !row.readyToStart?"Проверить задание":"В облаке","secondary fill",()=>{
         if (state.account) native("cloud",{id:row.id,speakers});
         else show("settings");
     },"cloud");
-    remote.disabled = !!running || (!row.audio && !row.job);
+    remote.disabled = localQueue || !!running || (!row.audio && !row.job);
     details.append(el("summary",null,title));
     const data = el("div","stack");
-    if (row.audio && !row.job) data.append(check("Разделять по говорящим",speakers,selected=>{ speakers=selected; }));
-    data.append(el("div","row",local,remote));
-    if (row.audio && !state.models) data.append(el("small","muted","Для офлайн-расшифровки скачайте модели в настройках."));
+    const hint = el("small","muted");
+    const describe = () => {
+        local.textContent = localLabel();
+        hint.hidden = !row.audio || !needsInstall() || !!running;
+        hint.textContent = (state.giga ? "Без разделения по говорящим можно начать сразу. " : "") +
+            "После загрузки моделей запись расшифруется на телефоне.";
+    };
+    if (row.audio && !row.job) data.append(check("Разделять по говорящим",speakers,selected=>{
+        speakers=selected;
+        describe();
+    }));
+    describe();
+    data.append(el("div","row",local,remote),hint);
     details.append(data);
     return details;
 }
@@ -472,6 +513,16 @@ function documentPanel(row) {
     populateCues(cues,row,doc);
     const exportBtn = btn("Экспорт","circle",()=>show("export",{row}),"share",true);
     const panel = el("section","stack",el("div","row spread",el("h2",null,"Расшифровка"),exportBtn));
+    const disputed = row.conflicts?.includes("document");
+    const open = mode => {
+        editMode = mode;
+        native("openEdit",{id:row.id,alternative});
+    };
+    panel.append(el("div","options",
+        disputed ? btn("Сравнить правки","primary",()=>open("conflict")) :
+            btn("Изменить","secondary",()=>open("edit"),"edit"),
+        row.versions || row.alternative ? btn("Версии","secondary",()=>open("versions")) : null,
+        row.preview && !disputed ? btn("Новая расшифровка","quiet",()=>open("preview")) : null));
     if (row.alternative) {
         const tabs = el("div","segment");
         for (const [label,pick] of [["На Android",false],["Из кабинета",true]]) {
@@ -512,10 +563,13 @@ function conflictPanel(row) {
         call("resolve",{id:row.id,keepLocal:false},"Взять из кабинета"));
 }
 function detail(row) {
-    const running = state.cloudJobs?.[row.id] || state.work;
+    const running = state.localJobs?.[row.id] || state.cloudJobs?.[row.id] || state.work;
     return el("section","stack",el("h1","detail-title",row.title),
         el("small","muted numeric",displayDate.format(new Date(row.created))+" · "+clock(row.duration)),
         row.audio ? player(row) : row.cloudAudio ? call("downloadAudio",{id:row.id},"Скачать аудио","secondary","download") : null,
+        row.sourceClient ? el("small","muted","Источник – "+({iOS:"iPhone",macOS:"Mac"}[row.sourceClient] || row.sourceClient)) : null,
+        !row.text && !row.audio && !row.cloudAudio && row.cloud && !row.job ?
+            el("p","muted","Аудио осталось на исходном устройстве. Расшифруйте запись там и синхронизируйте библиотеку.") : null,
         running?.row === row.id ? progressCard(running) : null,
         conflictPanel(row),actionPanel(row),documentPanel(row));
 }
@@ -567,21 +621,34 @@ function group(...nodes) { return el("div","group",...nodes); }
 function drawSheet(force = false) {
     if (!sheet) return;
     const {kind,data} = sheet;
-    if (!force && !(kind === "settings" || kind === "trash" || kind === "export")) return;
+    if (!force && !(kind === "keyboard" || kind === "settings" || kind === "trash" || kind === "export")) return;
     let title, content;
     let done = "Готово";
     const close = command => () => { dismiss(); command(); };
     switch (kind) {
+        case "keyboard":
+            title="Диктовка с клавиатуры";
+            content=[
+                el("p",null,"Нажмите «Диктовать» в любом обычном поле, произнесите фразу и нажмите «Вставить текст». Звук обрабатывается на телефоне. Диктовка не попадает в записи."),
+                group(state.giga ? el("p","check","GigaAM готова") : link("Скачать модели",()=>show("settings"),"download"),
+                    state.micAllowed ? el("p","check","Микрофон разрешён") : link("Разрешить микрофон",()=>native("keyboardMic"),"mic")),
+                call("keyboardSettings",{},"Включить Audio2TXT в Android","primary"),
+                call("keyboardPicker",{},"Выбрать клавиатуру","secondary"),
+                el("small",null,"Вернуться к обычной клавиатуре можно кнопкой переключения в нижнем ряду.")];
+            break;
         case "settings":
             title="Настройки";
             content=[
                 el("h3",null,"На устройстве"),
                 group(state.work?.modelDownload ? null : state.models ? el("div","row check",icon("check"),"Модели готовы")
-                    : link("Скачать локальные модели",()=>native("models"),"download"),
+                    : [link(state.giga ? "Докачать модели" : "Скачать локальные модели",()=>native("models"),"download"),
+                        state.missingModels?.length ? el("p","muted small-row","Осталось скачать "+state.missingModels.join(", ")) : null,
+                        state.giga ? el("small",null,"Диктовка и расшифровка без разделения по говорящим доступны.") : null],
                     state.work ? progressCard(state.work) : null),
                 el("h3",null,"Кабинет Audio2TXT"),
                 group(state.account ? [
                     el("p","check",state.account),
+                    state.balanceTime ? el("p","muted","Доступно для расшифровки в облаке · "+state.balanceTime) : null,
                     link("Открыть кабинет",()=>native("cabinet"),"cloud"),
                     link("Синхронизировать",()=>native("sync"),"refresh"),
                     el("small","muted","Потяните список записей вниз, чтобы синхронизировать данные с личным кабинетом."),
@@ -705,7 +772,8 @@ function drawAlert() {
     alertBox.replaceChildren();
     if (!state.alert) return;
     const toast = el("div","toast",el("p",null,state.alert),
-        btn("Закрыть","",()=>native("dismiss"),"close",true));
+        state.expired ? [btn("Войти","",()=>{native("dismiss");native("login");}),
+            call("dismiss",{},"Позже","")] : btn("Закрыть","",()=>native("dismiss"),"close",true));
     if (sheet && dialog.querySelector(".sheet")) {
         const banner = el("div","sheet-alert",toast);
         banner.setAttribute("role","status");
@@ -716,6 +784,14 @@ function drawAlert() {
 window.updateNative = value => {
     const previous = state;
     state=value;
+    if (sheet?.kind === "edit" && (previous.account !== value.account || previous.selected?.id !== value.selected?.id))
+        closeEditor();
+    // После выхода или смены профиля не оставляем старый словарь и
+    // команды открытой записи поверх новой библиотеки.
+    if (sheet && previous.account !== value.account && !["settings","keyboard"].includes(sheet.kind)) {
+        sheet=null;
+        dialog.close();
+    }
     document.documentElement.dataset.textSize = value.textSize || "standard";
     document.documentElement.classList.toggle("dark",!!value.dark);
     // Session and library transitions drive structural updates. A metering
@@ -723,7 +799,12 @@ window.updateNative = value => {
     // В открытой записи прогресс соседей не должен пересоздавать поиск
     // или плеер. Обновляем кнопку локального запуска после последней Job.
     const cloudJobs = value.selected ? [hasCloudJobs(),value.cloudJobs?.[value.selected.id]] : value.cloudJobs;
-    const slim = JSON.stringify({...value,cloudJobs,player:undefined,take:value.take && {paused:value.take.paused,dictation:value.take.dictation}});
+    // Состояния соседей меняют только список. В открытом документе
+    // не трогаем курсор и выделение из-за их процентов или очереди.
+    const localJobs = value.selected ? [Object.keys(value.localJobs || {}).length>0,value.localJobs?.[value.selected.id]] : value.localJobs;
+    const work = value.selected && value.work?.row && value.localJobs?.[value.work.row] &&
+        value.work.row!==value.selected.id ? undefined : value.work;
+    const slim = JSON.stringify({...value,cloudJobs,localJobs,work,player:undefined,take:value.take && {paused:value.take.paused,dictation:value.take.dictation}});
     if (slim!==last) {
         last=slim;
         if (previous.selected?.id !== state.selected?.id) {
@@ -736,7 +817,8 @@ window.updateNative = value => {
                 alternative = !!state.selected?.preferCloud;
         }
         repaint();
-        if (state.dictation && !previous.dictation) show("dictation");
+        if (!state.dictation) waitingPhrase = false;
+        if (state.dictation && !previous.dictation) { waitingPhrase = true; revealPhrase(); }
         else if (!state.dictation && sheet?.kind === "dictation") {
             sheet=null; dialog.close();
         } else drawSheet();

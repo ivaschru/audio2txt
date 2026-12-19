@@ -11,6 +11,25 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class DictionarySmoke {
+    @Test fun voiceInputAndLocalTranscriptionDoNotRequireAnAccount() = runBlocking {
+        // Отдельная синтетическая фраза проходит и через путь IME без
+        // файловой записи, и через обычный движок без подсказок.
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as AudioApp
+        val fixture = File(app.cacheDir,"dictionary-smoke")
+        val audio = File(fixture,"check.wav")
+        val models = Models(File(fixture,"model"))
+        assumeTrue(audio.isFile && models.ready(true))
+        val before = app.library.items
+        val engine = LocalEngine(app,models)
+        val dictionary = DictationDictionary("","диктовки = ДИКТОВКИ")
+        val text = engine.dictate(audio.readBytes(),dictionary)
+        assertTrue("Диктовка и замены",text.contains("ДИКТОВКИ"))
+        assertTrue("Диктовка не создаёт запись",before === app.library.items)
+        val result = engine.run(audio,true,false,dictionary) { _,_ -> }
+        assertTrue("Нет реплик",result.document.cues.isNotEmpty())
+        assertTrue("Нет времени",result.duration > 0)
+    }
+
     @Test fun recognizesHintsThroughThePackagedEngine() = runBlocking {
         // A separate QA harness supplies a synthetic phrase and the four
         // verified model files. Keep these out of the APK and user library.
