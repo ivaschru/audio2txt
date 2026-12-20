@@ -521,9 +521,14 @@ private final class PanelSmoke: NSObject, WKScriptMessageHandlerWithReply {
                     if (current || stopped !== 1) throw Error("Не отменили фразу смахиванием");
                     stopped = 0;
                 }
+                // Сравниваем фон до и во время записи для обоих жестов.
+                // Эталон берём с самой кнопки, чтобы не дублировать цвет из CSS.
+                const idleBackground = getComputedStyle(button).backgroundColor;
                 touch("touchstart", 600);
                 await Promise.resolve();
                 if (current?.recorder?.state !== "recording") throw Error("Нет записи при касании");
+                if (getComputedStyle(button).backgroundColor !== idleBackground)
+                    throw Error("При записи изменился цвет кнопки диктовки");
                 touch("touchend", hold ? 1600 : 680);
                 if (!hold) {
                     if (stopped !== 0) throw Error("Тап остановил диктовку");
