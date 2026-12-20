@@ -159,6 +159,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         updateLibraryVisibility()
     }
 
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        // AppKit hides a plain title bar in full screen. A native toolbar
+        // gives AppKit a surface for the standard title and window buttons
+        // when the pointer reveals the menu bar. The library supplies its
+        // own actions, so the toolbar needs no items.
+        window.toolbar = NSToolbar(identifier: "Audio2TXT.FullScreen")
+        window.toolbarStyle = .unifiedCompact
+    }
+
+    func window(_ window: NSWindow,
+                willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions)
+        -> NSApplication.PresentationOptions {
+        // Keep macOS's menu and Dock behavior, and reveal the toolbar with
+        // the menu bar so it never takes up a permanent row in the library.
+        proposedOptions.union(.autoHideToolbar)
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        // The regular window continues to use its original title bar.
+        (notification.object as? NSWindow)?.toolbar = nil
+    }
+
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        // AppKit can reject entry while another Space animation is in flight.
+        window.toolbar = nil
+    }
+
     func windowWillClose(_ notification: Notification) {
         guard let main, notification.object as? NSWindow === main else { return }
         // Only closing the library returns to menu-bar mode. Minimizing,
