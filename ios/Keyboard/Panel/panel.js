@@ -85,21 +85,28 @@ async function decode(job, blob) {
   } catch (error) { fail(job, "failed", String(error)); }
 }
 
-button.onclick = async () => {
-  if (current) {
-    const job = current;
-    button.disabled = true;
-    button.className = "";
-    label.textContent = "Распознаём…";
-    try {
-      job.recorder.stop();
-      release(job);
-      notify("decoding");
-    } catch (error) { fail(job, "failed", String(error)); }
-    return;
-  }
-  const job = current = {};
+function cancel() {
+  // Поздний ответ getUserMedia или worker увидит, что его фраза отозвана.
+  reset();
+  notify("idle");
+}
+
+function finish(job) {
+  // Если микрофон ещё не подключился, звука для вставки нет. Не оставляем
+  // запрос активным после того, как пользователь уже отпустил кнопку.
+  if (!job.recorder) { cancel(); return; }
   button.disabled = true;
+  button.className = "";
+  label.textContent = "Распознаём…";
+  try {
+    job.recorder.stop();
+    release(job);
+    notify("decoding");
+  } catch (error) { fail(job, "failed", String(error)); }
+}
+
+async function start(press) {
+  const job = current = {press};
   label.textContent = "Подключаем…";
   // С появлением запроса на микрофон справа уже нужна отмена. Не ждём
   // ответа от Swift, чтобы не потерять жест пользователя до getUserMedia.
@@ -113,7 +120,12 @@ button.onclick = async () => {
     const recorder = job.recorder = new MediaRecorder(stream);
     const chunks = [];
     recorder.ondataavailable = e => chunks.push(e.data);
-    recorder.onstop = () => decode(job, new Blob(chunks, {type: recorder.mimeType}));
+    recorder.onstop = async () => {
+      // При быстром отпускании останавливаем микрофон сразу. Распознавать
+      // собранный звук можно только после получения словаря из приложения.
+      await job.ready;
+      if (current === job) decode(job, new Blob(chunks, {type: recorder.mimeType}));
+    };
     recorder.onerror = () => fail(job, "interrupted");
     stream.getAudioTracks()[0].onended = () => fail(job, "interrupted");
     recorder.start();
@@ -121,13 +133,50 @@ button.onclick = async () => {
     button.className = "active";
     // Read the snapshot only after permission. Do not expose the original
     // input field, account or spelling rules to the web content process.
-    const hints = await notify("listening");
-    if (job !== current) return;
-    prepare(job, hints);
-    button.disabled = false;
+    job.ready = notify("listening").then(hints => prepare(job, hints))
+      .catch(error => fail(job, "failed", String(error)));
   } catch (error) {
     fail(job, error.name === "NotAllowedError" ? "denied" : "unavailable");
   }
+}
+
+// Длительность определяет действие при отпускании, а не момент запуска
+// микрофона. Поэтому начало слова не теряется в ожидании длинного нажатия.
+const holdMs = 400;
+const swipeDistance = 64;
+button.addEventListener("touchstart", event => {
+  if (button.disabled) return;
+  // Повторный тап «Вставить текст» обрабатывает обычный click. Во время
+  // удержания второй палец не должен закончить или перезапустить фразу.
+  if (current && !current.press) return;
+  event.preventDefault();
+  if (current) return;
+  const touch = event.changedTouches[0];
+  start({id: touch.identifier, x: touch.clientX, time: event.timeStamp});
+}, {passive: false});
+
+function trackPress(event) {
+  const job = current;
+  const press = job?.press;
+  if (!press) return;
+  const touch = Array.from(event.changedTouches).find(t => t.identifier === press.id);
+  if (!touch) return;
+  if (event.type === "touchcancel" || Math.abs(touch.clientX - press.x) >= swipeDistance) {
+    cancel();
+  } else if (event.type === "touchend") {
+    job.press = null;
+    if (event.timeStamp - press.time >= holdMs) finish(job);
+  }
+}
+for (const type of ["touchmove", "touchend", "touchcancel"]) {
+  button.addEventListener(type, trackPress);
+}
+
+// Для первого касания preventDefault исключает синтетический click.
+// Активация через VoiceOver и указатель сохраняет режим двух нажатий.
+button.onclick = () => {
+  if (!current) start();
+  else if (!current.press) finish(current);
 };
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) { preload(); return; }

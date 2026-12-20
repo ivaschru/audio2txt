@@ -357,11 +357,17 @@ import WebKit
 private final class PanelSmoke: NSObject, WKScriptMessageHandlerWithReply {
     var loaded = false
     var answer: String?
+    var hints = ""
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
                                replyHandler: @escaping (Any?, String?) -> Void) {
         let body = message.body as? [String: String]
-        if body?["type"] == "ready" { loaded = true }
-        else { answer = body?["type"] == "result" ? body?["text"] : "Ошибка панели " + (body?["text"] ?? "") }
+        switch body?["type"] {
+        case "ready": loaded = true
+        case "starting", "decoding", "idle": break
+        case "listening": replyHandler(hints, nil); return
+        case "result": answer = body?["text"]
+        default: answer = "Ошибка панели " + (body?["text"] ?? "")
+        }
         replyHandler(nil, nil)
     }
 
@@ -468,6 +474,7 @@ private final class PanelSmoke: NSObject, WKScriptMessageHandlerWithReply {
             let start = ProcessInfo.processInfo.systemUptime
             #endif
             answer = nil
+            #if AUDIO2TXT_KEYBOARD_BENCH
             _ = try await view.callAsyncJavaScript("""
                 const job = current = {};
                 prepare(job, hints);
@@ -475,6 +482,56 @@ private final class PanelSmoke: NSObject, WKScriptMessageHandlerWithReply {
                 worker.addEventListener("message", event => { window.stage = event.data.label || event.data.type; });
                 await decode(job, new Blob([Uint8Array.from(atob(wav), c => c.charCodeAt(0))], {type:"audio/wav"}));
                 """, arguments: ["wav": bytes, "hints": hints], in: nil, contentWorld: .page)
+            #else
+            // В симуляторе подменяем только источник звука этой тестовой страницы.
+            // Оба жеста проходят через обработчики панели, словарь и настоящий
+            // worker. Тест не запрашивает доступ к системному микрофону.
+            self.hints = hints
+            _ = try await view.callAsyncJavaScript("""
+                const bytes = Uint8Array.from(atob(wav), c => c.charCodeAt(0));
+                let stopped = 0;
+                const track = {stop() { stopped++; }};
+                const stream = {getTracks: () => [track], getAudioTracks: () => [track]};
+                Object.defineProperty(navigator, "mediaDevices", {
+                    configurable: true, value: {getUserMedia: async () => stream}
+                });
+                window.MediaRecorder = class {
+                    start() { this.state = "recording"; }
+                    stop() {
+                        this.state = "inactive";
+                        this.mimeType = "audio/wav";
+                        this.ondataavailable({data: bytes});
+                        this.onstop();
+                    }
+                };
+                function touch(type, ms, x = 120) {
+                    const e = new Event(type, {cancelable: true});
+                    Object.defineProperty(e, "changedTouches", {value:[{identifier: 1, clientX:x}]});
+                    Object.defineProperty(e, "timeStamp", {value:ms});
+                    button.dispatchEvent(e);
+                    if (type === "touchstart" && !e.defaultPrevented) throw Error("Лишний click");
+                }
+                // Между двумя успешными фразами сохраняем worker, чтобы
+                // проверить смену словаря на той же странице.
+                if (!hold) {
+                    touch("touchstart", 0);
+                    await Promise.resolve();
+                    touch("touchmove", 500, 42);
+                    touch("touchend", 520, 42);
+                    if (current || stopped !== 1) throw Error("Не отменили фразу смахиванием");
+                    stopped = 0;
+                }
+                touch("touchstart", 600);
+                await Promise.resolve();
+                if (current?.recorder?.state !== "recording") throw Error("Нет записи при касании");
+                touch("touchend", hold ? 1600 : 680);
+                if (!hold) {
+                    if (stopped !== 0) throw Error("Тап остановил диктовку");
+                    button.click();
+                }
+                if (stopped !== 1 || !button.disabled) throw Error("Микрофон не остановлен");
+                """, arguments: ["wav": bytes, "hold": index == 1], in: nil, contentWorld: .page)
+            #endif
             for _ in 0..<30000 where answer == nil { try await Task.sleep(for: .milliseconds(5)) }
             #if AUDIO2TXT_KEYBOARD_BENCH
             KeyboardBenchmark.log("web \(index) \(KeyboardBenchmark.ms(start)) ms")
@@ -516,7 +573,7 @@ extension VoiceInput {
         let key = DictationEditKey(document: { document }, deleteBackward: { input.deleteBackward() },
                                    insertReturn: { input.insertText("\n") }, cancelPhrase: { cancellations += 1 })
         func tap(_ label: String) throws {
-            let visible = key.view.arrangedSubviews.compactMap { $0 as? UIButton }.filter { !$0.isHidden }
+            let visible = [key.erase, key.cancel].filter { !$0.isHidden }
             guard visible.count == 1, let button = visible.first, button.isEnabled,
                   button.accessibilityLabel == label, button.currentImage != nil else {
                 throw AppError.message("Неверная правая кнопка – ожидалась «" + label + "»")
@@ -555,7 +612,7 @@ extension VoiceInput {
         }
         // Проверяем реальные события UIButton, в том числе отмену касания
         // до первого повтора и отсутствие удаления при отпускании после серии.
-        let erase = key.view.arrangedSubviews[0] as! UIButton
+        let erase = key.erase
         input.text = String(repeating: "а", count: 60)
         input.selectedRange = NSRange(location: 60, length: 0)
         // Проверяем результат синхронно, до отпускания и первого тика.
