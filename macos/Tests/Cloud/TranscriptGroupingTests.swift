@@ -12,7 +12,9 @@ final class TranscriptGroupingTests: XCTestCase {
         let expected = [left, .init(start: 16600, end: 20840, speaker: "a", text: "Вот прямо здесь."), reply]
         XCTAssertEqual(raw.joinedCues, expected)
         XCTAssertEqual(raw.readingParagraphs.map(\.speaker), ["a", "a", "b"])
-        XCTAssertEqual(raw.withCabinetVersion(1).joinedCues, raw.cues)
+        let manual = raw.withCabinetVersion(1)
+        XCTAssertEqual(manual.joinedCues, raw.cues)
+        XCTAssertEqual(manual.readingParagraphs.map(\.text), raw.cues.map(\.text))
         XCTAssertEqual(raw.joinedCues(legacyGrouping: true), raw.cues)
         XCTAssertEqual(raw.joinedCues(legacyGrouping: false, repairLeadingWords: false), raw.cues)
 

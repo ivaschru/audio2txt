@@ -168,7 +168,9 @@ extension Transcript {
         // После ручной правки нет надёжного способа отличить намеренное
         // деление от границы распознавания. Уважаем разбивку всего документа.
         if editedInCabinet {
-            return cues.indices.map { ReadingParagraph(cues: cues[$0...$0], text: cues[$0].text) }
+            return self.cues.indices.map { index in
+                ReadingParagraph(cues: self.cues[index...index], text: self.cues[index].text)
+            }
         }
         let cues = !legacyGrouping && repairLeadingWords ? withLeadingWords() : self.cues
         // Смотрим на метки реальных реплик, включая старые расшифровки.
