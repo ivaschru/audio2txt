@@ -297,6 +297,28 @@ internal static class SelfTest
             if (!ReadingParagraph.Segments(call with { Cues = unchanged }, false).SequenceEqual(unchanged))
                 throw new InvalidDataException("Самостоятельная реплика присоединена к соседней.");
 
+        var sentence = new Cue(5000, 16160, "1", "«Договорились.»");
+        var lead = new Cue(16600, 16640, null, "Вот");
+        var rest = new Cue(16760, 20840, "1", "прямо здесь.");
+        var reply = new Cue(21000, 21320, "2", "Угу,");
+        foreach (var prefix in new[] { "Вот", "Тогда" })
+        {
+            var raw = call with { Cues = [sentence, lead with { Text = prefix }, rest, reply] };
+            var expected = rest with { Start = lead.Start, Text = prefix + " " + rest.Text };
+            if (!ReadingParagraph.Segments(raw, false).SequenceEqual([sentence, expected, reply]) ||
+                !ReadingParagraph.Segments(raw, true).SequenceEqual(raw.Cues))
+                throw new InvalidDataException("Первое слово должно войти в следующую машинную реплику.");
+        }
+        foreach (var separate in new List<Cue>[]
+        {
+            [sentence, lead with { Text = "Угу" }, rest],
+            [sentence, lead with { Speaker = "2" }, rest],
+            [sentence, lead, rest with { Start = 16841 }],
+            [question with { End = lead.Start + 1 }, sentence, lead, rest]
+        })
+            if (!ReadingParagraph.Segments(call with { Cues = separate }, false).SequenceEqual(separate))
+                throw new InvalidDataException("Отдельное слово получило чужую метку.");
+
         foreach (var ending in new[] { ".", "!", "?", "…", ".»", "?”", "!’", "…\"", ".'", "?)", "!»)] " })
         {
             var split = new Transcript(new(), [new(0, 500, "1", "Слово" + ending), new(500, 1000, "1", "Дальше")]);
