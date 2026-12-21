@@ -32,10 +32,13 @@ struct TranscriptExport: Sendable {
         }
     }
 
-    var fileName: String {
+    // Панель сохранения и буфер обмена получают одно и то же имя из
+    // снимка записи. В самом документе сохраняем исходный заголовок.
+    func fileName(for format: ExportFormat) -> String {
         let name = title.components(separatedBy: CharacterSet(charactersIn: "/:").union(.newlines))
             .joined(separator: " ").trimmingCharacters(in: .whitespaces)
-        return name.isEmpty ? "Расшифровка" : name
+        let base = name.isEmpty ? "Расшифровка" : name
+        return "\(base).\(format.rawValue)"
     }
 
     var plainText: String {

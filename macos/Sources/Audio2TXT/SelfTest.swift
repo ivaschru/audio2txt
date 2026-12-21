@@ -933,7 +933,8 @@ enum SelfTest {
         let model = Library(libraryRoot: library, restoreAccount: false)
         let id = UUID()
         let recording = library.appendingPathComponent(id.uuidString)
-        let target = recording.appendingPathComponent("Расшифровка.txt")
+        let copies = recording.appendingPathComponent("Clipboard", isDirectory: true)
+        let target = copies.appendingPathComponent("Встреча.txt")
         let clipboard = NSPasteboard.withUniqueName()
         defer { clipboard.releaseGlobally() }
         func pastedFiles() -> [URL]? {
@@ -950,14 +951,35 @@ enum SelfTest {
             throw AppError.message("Буфер обмена должен содержать TXT-файл с выбранными настройками экспорта.")
         }
 
-        // A later click updates the same file with the currently shown text
-        // and options, including after the recording has been renamed.
-        let updated = TranscriptExport(input, title: "Новое название", includeSpeakers: false, includeTimes: false)
+        // Повторное копирование обновляет содержимое по тому же пути,
+        // даже если изменились только настройки экспорта.
+        let updated = TranscriptExport(input, title: first.title, includeSpeakers: false, includeTimes: false)
         model.copyTranscriptFile(updated, for: id, clipboard: clipboard)
         guard pastedFiles() == [target],
-              try String(contentsOf: target, encoding: .utf8) == updated.plainText,
-              try FileManager.default.contentsOfDirectory(atPath: recording.path) == [target.lastPathComponent] else {
+              try String(contentsOf: target, encoding: .utf8) == updated.plainText else {
             throw AppError.message("Повторное копирование должно обновить тот же TXT.")
+        }
+
+        // После переименования в буфер попадает новое имя без разделителей
+        // пути. Менять можно только копию TXT, даже если рядом лежит аудио.
+        let audio = recording.appendingPathComponent("mix.m4a")
+        let audioBytes = Data([1, 2, 3])
+        try audioBytes.write(to: audio)
+        let renamed = TranscriptExport(input, title: " План/май:итоги\n2026 ", includeSpeakers: true, includeTimes: false)
+        let newTarget = copies.appendingPathComponent("План май итоги 2026.txt")
+        model.copyTranscriptFile(renamed, for: id, clipboard: clipboard)
+        guard pastedFiles() == [newTarget],
+              try FileManager.default.contentsOfDirectory(atPath: copies.path) == [newTarget.lastPathComponent],
+              try String(contentsOf: newTarget, encoding: .utf8) == renamed.plainText,
+              try Data(contentsOf: audio) == audioBytes else {
+            throw AppError.message("При копировании TXT после переименования должно использоваться новое имя записи.")
+        }
+
+        let unnamed = TranscriptExport(input, title: " /:\n ", includeSpeakers: false, includeTimes: false)
+        let fallback = copies.appendingPathComponent("Расшифровка.txt")
+        model.copyTranscriptFile(unnamed, for: id, clipboard: clipboard)
+        guard pastedFiles() == [fallback], try String(contentsOf: fallback, encoding: .utf8) == unnamed.plainText else {
+            throw AppError.message("Для пустого имени нужен запасной вариант «Расшифровка.txt».")
         }
 
         // Block just the destination directory. A failed save must not put
@@ -965,7 +987,7 @@ enum SelfTest {
         let invalid = UUID()
         try Data().write(to: library.appendingPathComponent(invalid.uuidString))
         model.copyTranscriptFile(first, for: invalid, clipboard: clipboard)
-        guard pastedFiles() == [target], model.failure != nil else {
+        guard pastedFiles() == [fallback], model.failure != nil else {
             throw AppError.message("Неудачная запись TXT заменила содержимое буфера обмена.")
         }
     }

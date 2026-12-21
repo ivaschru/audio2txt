@@ -895,7 +895,7 @@ final class Library: ObservableObject {
     func saveTranscript(_ transcript: TranscriptExport, as format: ExportFormat) async {
         let panel = NSSavePanel()
         panel.title = "Сохранить расшифровку"
-        panel.nameFieldStringValue = "\(transcript.fileName).\(format.rawValue)"
+        panel.nameFieldStringValue = transcript.fileName(for: format)
         panel.allowedContentTypes = [UTType(filenameExtension: format.rawValue) ?? .data]
         guard await panel.begin() == .OK, let target = panel.url else { return }
         do {
@@ -921,13 +921,19 @@ final class Library: ObservableObject {
     func copyTranscriptFile(_ transcript: TranscriptExport, for id: UUID,
                             clipboard: NSPasteboard = .general) {
         do {
-            // A cabinet-only entry may not have a folder yet. Keep the
-            // export beside its recording so it survives app exit and is
-            // removed with the recording's local files.
+            // У записи из кабинета папки ещё может не быть. Копия живёт
+            // вместе с записью и остаётся доступной после закрытия приложения.
             let directory = folder(id)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let target = directory.appendingPathComponent("Расшифровка.txt")
-            try transcript.data(for: .txt).write(to: target, options: .atomic)
+            let copies = directory.appendingPathComponent("Clipboard", isDirectory: true)
+            let name = transcript.fileName(for: .txt)
+            // Заменяем только служебную папку с одним TXT. После переименования
+            // прежняя копия исчезает вместе со старым именем, а при ошибке
+            // записи прежний файл и ссылка в буфере остаются доступны.
+            let file = FileWrapper(regularFileWithContents: try transcript.data(for: .txt))
+            let snapshot = FileWrapper(directoryWithFileWrappers: [name: file])
+            try snapshot.write(to: copies, options: .atomic, originalContentsURL: nil)
+            let target = copies.appendingPathComponent(name)
 
             // Publish the file URL after writing the TXT. Apps that accept
             // pasted files can then attach it without treating it as text.
