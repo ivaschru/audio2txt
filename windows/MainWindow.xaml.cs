@@ -870,22 +870,29 @@ public partial class MainWindow : Window
             Add(ext.ToUpperInvariant(), () =>
             {
                 var save = new SaveFileDialog { Filter = $"{ext.ToUpperInvariant()}|*.{ext}", DefaultExt = ext,
-                    FileName = SafeName(item.Title) + "." + ext };
+                    FileName = TranscriptExport.FileName(item.Title, ext) };
                 if (save.ShowDialog(this) == true)
                     TranscriptExport.Save(save.FileName, text, item.Title, settings.ExportNames, settings.ExportTimes, edited);
             });
         menu.Items.Add(new Separator());
         Add("Копировать в буфер обмена", () => { Clipboard.SetText(Plain()); Status("Текст скопирован."); });
-        Add("Копировать путь к TXT-файлу", () =>
+        Add("Копировать TXT-файл", () =>
         {
-            Clipboard.SetText(library.SaveText(item, Plain()));
-            Status("Путь к TXT-файлу скопирован.");
+            var file = TranscriptFileData(library.SaveText(item, Plain()));
+            Clipboard.SetDataObject(file, copy: true);
+            Status("TXT-файл скопирован.");
         });
         menu.IsOpen = true;
     }
 
-    private static string SafeName(string name) =>
-        string.Concat(name.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c)).TrimEnd('.', ' ');
+    // FileDrop позволяет Проводнику и мессенджерам принять TXT как вложение.
+    // Собираем объект отдельно, чтобы проверять его без изменения буфера пользователя.
+    internal static DataObject TranscriptFileData(string path)
+    {
+        var data = new DataObject();
+        data.SetFileDropList(new System.Collections.Specialized.StringCollection { path });
+        return data;
+    }
 
     private void SettingsClick(object sender, RoutedEventArgs e) => ShowSettings();
     private Window Dialog(string title, out StackPanel panel)
