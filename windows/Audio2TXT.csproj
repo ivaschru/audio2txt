@@ -8,7 +8,11 @@
     <Nullable>enable</Nullable>
     <AssemblyName>Audio2TXT</AssemblyName>
     <RootNamespace>Audio2TXT</RootNamespace>
-    <Version>1.6.8</Version>
+    <Version>1.6.9</Version>
+    <!-- SDK по умолчанию дописывает хеш коммита в ProductVersion обоих
+         файлов .NET. Для подписи нужна та же версия, что у пакета NSIS.
+         Точный коммит остаётся в истории сборки GitHub Actions. -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <ApplicationIcon Condition="Exists('Resources/Audio2TXT.ico')">Resources/Audio2TXT.ico</ApplicationIcon>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>

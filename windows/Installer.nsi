@@ -8,6 +8,9 @@ UninstallIcon "Resources\Audio2TXT.ico"
 SetCompressor /SOLID zlib
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "Audio2TXT"
+; VIProductVersion заполняет числовое поле. Для сверки при подписи
+; установщику и программе удаления нужна и текстовая версия продукта.
+VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "FileDescription" "Audio2TXT для Windows x64"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "Audio2TXT"
