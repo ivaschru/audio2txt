@@ -91,8 +91,10 @@ jobs:
           }
 
           $report = Join-Path $env:RUNNER_TEMP 'audio2txt-install-test.txt'
-          $result = Start-Process -FilePath $app -ArgumentList @('--self-test', ('"' + $report + '"')) -PassThru -Wait
-          Get-Content -LiteralPath $report -ErrorAction Stop
+          $result = Start-Process -FilePath $app -ArgumentList @('--self-test', ('"' + $report + '"'), '--check-window') -PassThru -Wait
+          $checks = Get-Content -LiteralPath $report -Raw -Encoding utf8 -ErrorAction Stop
+          Write-Host $checks
+          if ($checks -notmatch 'WPF') { throw "Packaged WPF check did not run" }
           if ($result.ExitCode -ne 0) { throw "Self-test failed ($($result.ExitCode))" }
           # .NET скомплектован с приложением. Установленный SDK раннера
           # не должен скрыть ошибку выбора облегчённого пакета.

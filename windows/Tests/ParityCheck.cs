@@ -23,6 +23,11 @@ internal static class ParityCheck
         microphone.Append(new float[48000]);
         Check(microphone.Signal.Read().Levels.All(x => x == 0) && meter.Levels.Last() == .25f, "signal rolls over without altering snapshot");
         var before = Document("Первая фраза", "Вторая");
+        var rows = ReadingParagraph.From(before, true).ToArray();
+        Check(rows.Where(r => r.MatchesQuery("БОРИС")).Single() == rows[1] &&
+            rows.Where(r => r.MatchesQuery("фраза")).Single() == rows[0] &&
+            !rows.Any(r => r.MatchesQuery("третья")) && ReadingParagraph.PlayingAt(rows, 1500) == rows[1],
+            "search text and speaker without changing playback");
         var split = before.Split(0, 6);
         Check(split.Cues.Count == 3 && split.Cues[1].Start == 500 && split.Join(0).Matches(before), "split/join");
         var merged = split.MergeSpeakers("2", "1").Retimed(1, "00:00,510", "00:00:01.100", 2200);
@@ -71,13 +76,13 @@ internal static class ParityCheck
         await queue.Add(c, _ => { log.Add("C"); throw new IOException("test"); });
         await queue.Add(d, _ => { log.Add("D"); return Task.CompletedTask; });
         await queue.Add(d, _ => throw new Exception("duplicate"));
-        Check(d.State.EndsWith("4") && busy.Count == 4, "queued in order");
+        Check(a.IsRecognizing && !a.InQueue && d.InQueue && !d.IsRecognizing && d.State.EndsWith("4") && busy.Count == 4, "queued in order");
         queue.Cancel(b);
         queue.Cancel(a);
         Check(d.State.EndsWith("3") && log.Count == 1 && busy.Contains(a.Id), "wait for native exit");
         gate.SetResult();
         await worker;
-        Check(log.SequenceEqual(["A","C","D"]) && a.Local == before && busy.Count == 0 && c.State == "test", "late completion and error isolation");
+        Check(log.SequenceEqual(["A","C","D"]) && a.Local == before && busy.Count == 0 && !b.InQueue && !c.IsRecognizing && c.State == "test", "late completion and error isolation");
 
         int calls = 0;
         var delays = new List<int>();
@@ -145,6 +150,20 @@ internal static class ParityCheck
         Check(release?.Installer?.AbsoluteUri ==
             "https://github.com/ivaschru/audio2txt/releases/download/windows-v2.0.0/Audio2TXT-2.0.0-Windows-x64-Offline-Setup.exe",
             "Windows stable self-contained only");
+        using var betas = JsonDocument.Parse("""
+            [{"tag_name":"windows-v1.6.9-beta.1","draft":false,"prerelease":true},
+             {"tag_name":"windows-v1.6.10-beta.2","draft":false,"prerelease":true},
+             {"tag_name":"windows-v1.6.10-beta.1","draft":false,"prerelease":true},
+             {"tag_name":"windows-v1.6.11-beta.1","draft":true,"prerelease":true},
+             {"tag_name":"windows-v1.6.12-beta.1","draft":false,"prerelease":false},
+             {"tag_name":"windows-v1.6.14-rc.1","draft":false,"prerelease":true}]
+            """);
+        var candidate = WindowsRelease.Latest(betas.RootElement, includeBeta: true)!;
+        Check(WindowsRelease.Latest(betas.RootElement) == null && candidate.Beta == 2 &&
+            candidate.Page.AbsoluteUri.EndsWith("/windows-v1.6.10-beta.2") && candidate.Installer == null &&
+            candidate.NewerThan(new Version(1,6,9), 1) && candidate.NewerThan(candidate.Version, 1) &&
+            !candidate.NewerThan(candidate.Version, 2) && !candidate.NewerThan(candidate.Version, 0) &&
+            release!.NewerThan(release.Version, 1), "manual beta channel and final release precedence");
         Console.WriteLine("OK transcript editing, comparisons, versions, local FIFO cancellation, rates, retry, balance, ETA and releases");
     }
 }

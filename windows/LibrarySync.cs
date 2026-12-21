@@ -36,7 +36,7 @@ internal sealed partial class Library
         {
             if (!active() || account != current.AccountId) break;
             if (item.LocalOwner != account || item.AccountScope != null || item.Removed || item.CloudDeleted ||
-                item.HasTranscript || item.ServerId != null || item.JobId != null || Audio(item) == null ||
+                item.HasTranscript || item.ServerId != null || item.CloudProcessing || Audio(item) == null ||
                 !busy.Add(item.Id)) continue;
             try { await SaveCardAsync(cloud, item, current); }
             catch (CloudHttpException ex) when ((int)ex.Status == 422) { errors.Add(item.Title + " — " + ex.Message); }

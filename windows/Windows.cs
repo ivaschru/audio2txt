@@ -60,6 +60,11 @@ internal sealed class CaptureWindow : Window
         controls.Children.Add(time);
         stopButton.Click += (_, _) => stop();
         panel.Children.Add(controls);
+        // Скрытая панель по-прежнему доступна из трея, в том числе
+        // при сведении дорожек. Не вызываем stop при сворачивании.
+        var hide = new Button { Content = "Скрыть", Margin = new Thickness(0, 12, 0, 0),
+            ToolTip = "Скрыть панель. Вернуть её можно из меню Audio2TXT в трее." };
+        hide.Click += (_, _) => Hide();
         var levels = new StackPanel();
         levels.Children.Add(microphoneText); levels.Children.Add(microphone);
         levels.Children.Add(systemText); levels.Children.Add(system);
@@ -74,6 +79,7 @@ internal sealed class CaptureWindow : Window
         meters.Child = levels;
         panel.Children.Add(meters);
         panel.Children.Add(saving);
+        panel.Children.Add(hide);
         AutomationProperties.SetName(microphone, "Уровень микрофона");
         AutomationProperties.SetName(system, "Уровень системного звука");
         AutomationProperties.SetName(saving, "Сохранение записи");
@@ -100,7 +106,9 @@ internal sealed class CaptureWindow : Window
     internal void Saving(int percent)
     {
         time.Text = capture.Elapsed.ToString(@"hh\:mm\:ss");
-        stopButton.Content = $"Сохранение · {percent}%";
+        Title = "Сохранение записи";
+        stopButton.Content = $"{percent}%";
+        AutomationProperties.SetName(stopButton, $"Сохранение записи · {percent}%");
         stopButton.IsEnabled = false;
         meters.Visibility = Visibility.Collapsed;
         saving.Visibility = Visibility.Visible;

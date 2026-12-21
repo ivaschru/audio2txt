@@ -305,7 +305,7 @@ public partial class MainWindow
         }
         else
         {
-            Line("Audio2TXT для Windows  ·  " + VersionNumber);
+            Line("Audio2TXT для Windows  ·  " + WindowsRelease.Label(VersionNumber, BetaNumber));
             Toggle("Проверять обновления автоматически", prefs.CheckUpdates, enabled => prefs.CheckUpdates = enabled);
             Toggle("Устанавливать подписанные обновления в фоне", prefs.InstallUpdates, enabled => prefs.InstallUpdates = enabled);
             Line("При включённых автопроверке и автоустановке программа обновится после завершения работы в фоне. Для автоустановки нужна подписанная версия Audio2TXT.", true);
@@ -358,6 +358,9 @@ public partial class MainWindow
 
     private const string ReleasePage = WindowsRelease.Releases;
     private static Version VersionNumber => new(typeof(App).Assembly.GetName().Version!.ToString(3));
+    private static readonly int BetaNumber = int.Parse(typeof(App).Assembly
+        .GetCustomAttributes(typeof(System.Reflection.AssemblyMetadataAttribute), false)
+        .Cast<System.Reflection.AssemblyMetadataAttribute>().Single(a => a.Key == "WindowsBeta").Value!);
     private bool checking;
     private async Task CheckVersion(bool manual)
     {
@@ -370,12 +373,12 @@ public partial class MainWindow
             using var client = new HttpClient();
             client.DefaultRequestHeaders.UserAgent.ParseAdd("Audio2TXT-Windows/" + VersionNumber);
             using var json = JsonDocument.Parse(await client.GetStringAsync("https://api.github.com/repos/ivaschru/audio2txt/releases?per_page=100"));
-            var latest = WindowsRelease.Latest(json.RootElement);
+            var latest = WindowsRelease.Latest(json.RootElement, includeBeta: BetaNumber > 0);
             prefs.LastUpdateCheck = DateTimeOffset.UtcNow;
             library.SaveSettings();
-            if (latest == null || latest.Version <= VersionNumber)
+            if (latest == null || !latest.NewerThan(VersionNumber, BetaNumber))
             {
-                if (manual) Status(latest == null ? "Публичных выпусков для Windows пока нет." : "Установлена актуальная версия.");
+                if (manual) Status(latest == null ? "Нет выпусков для этого канала обновлений." : "Установлена актуальная версия.");
                 return;
             }
             if (!manual && !prefs.CheckUpdates) return;
@@ -383,7 +386,7 @@ public partial class MainWindow
             if (!prefs.InstallUpdates || latest.Installer == null)
             {
                 ShowLibrary();
-                if (MessageBox.Show(this, $"Доступна версия {latest.Version} для Windows. Открыть страницу загрузки?",
+                if (MessageBox.Show(this, $"Доступна версия {latest.Display} для Windows. Открыть страницу загрузки?",
                     "Audio2TXT", MessageBoxButton.YesNo) == MessageBoxResult.Yes) Cloud.Open(latest.Page);
                 return;
             }

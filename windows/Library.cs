@@ -168,6 +168,12 @@ internal sealed partial class Recording
     public bool Purged { get; set; }
     public DateTimeOffset? Expires { get; set; }
     [JsonIgnore] public string TrashLabel => $"{Title}  ·  до {Expires:dd.MM.yyyy HH:mm}";
+    // Без привязки к кабинету источник известен только у местного
+    // оригинала. Для чужой старой карточки не придумываем устройство.
+    internal string? SourceLabel => (Current?.RecordingSource ?? (AccountScope == null ? "Windows" : null)) switch
+    {
+        "macOS" => "Mac", "iOS" => "iPhone", var source => source
+    };
     [JsonIgnore] public string CloudMark => ServerId is null ? "" : HasServerText ? "☁" : "\uE753";
     [JsonIgnore] public bool CloudReady => HasServerText;
     [JsonIgnore] public string CloudHint => ServerId == null ? "" : HasServerText ?
@@ -175,7 +181,7 @@ internal sealed partial class Recording
     [JsonIgnore] public bool HasTranscript => Working != null;
     [JsonIgnore] public string Subtitle => (Created is { } date ? $"{date.ToLocalTime():dd.MM.yyyy HH:mm}  ·  " : "")
         + TimeSpan.FromMilliseconds(Duration).ToString(@"hh\:mm\:ss");
-    [JsonIgnore] public string State => LocalStatus ?? CloudStatus ?? (History.Conflict ? "Сравните правки" :
+    [JsonIgnore] public string State => LocalStatus ?? (ReadyToStart && HasTranscript ? null : CloudStatus) ?? (History.Conflict ? "Сравните правки" :
         History.Preview != null ? "Новый вариант" : HasTranscript ? "Готово" : Current?.RecordingSource ?? "Аудио");
 }
 

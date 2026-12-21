@@ -196,6 +196,12 @@ public partial class MainWindow : Window
         }
         if (busy.Count > 0 || updatingCloud || preparing || importing) { Status("Дождитесь сохранения текущей операции."); return; }
         if (!FlushTyping()) return;
+        DetachDesktop();
+        Application.Current.Shutdown();
+    }
+
+    private void DetachDesktop()
+    {
         exiting = true;
         timer.Stop();
         online.Stop();
@@ -206,10 +212,26 @@ public partial class MainWindow : Window
         tray.Dispose();
         showRequest.Unregister(null);
         wake.Dispose();
-        Application.Current.Shutdown();
     }
 
-    private void Status(string text) => StatusText.Text = text;
+    private Recording? lastRemoved;
+
+    private void Status(string text)
+    {
+        StatusText.Text = text;
+        // «Отменить» относится только к последнему сообщению о переносе.
+        // Чужая запись после смены аккаунта не должна остаться доступной.
+        lastRemoved = null;
+        UndoTrash.Visibility = Visibility.Collapsed;
+    }
+
+    private void ShowSync(bool running)
+    {
+        SyncButton.IsEnabled = !running;
+        SyncRing.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
+        SyncIdle.Visibility = running ? Visibility.Collapsed : Visibility.Visible;
+        AutomationProperties.SetName(SyncButton, running ? "Идёт синхронизация" : "Синхронизировать");
+    }
 
     private void Refresh(bool preserveExpansion = false)
     {
@@ -223,7 +245,12 @@ public partial class MainWindow : Window
             BuyButton.Visibility = account != null && item?.MissingKopecks != null ? Visibility.Visible : Visibility.Collapsed;
             AccountButton.ToolTip = account?.Email;
             SyncButton.Visibility = account == null ? Visibility.Collapsed : Visibility.Visible;
-            SyncButton.IsEnabled = !updatingCloud;
+            ShowSync(updatingCloud);
+            if (lastRemoved != null && (!lastRemoved.Removed || !CanUse(lastRemoved) || !library.Items.Contains(lastRemoved)))
+            {
+                lastRemoved = null;
+                UndoTrash.Visibility = Visibility.Collapsed;
+            }
             Detail.Visibility = item is null ? Visibility.Collapsed : Visibility.Visible;
             Empty.Visibility = item is null ? Visibility.Visible : Visibility.Collapsed;
             if (item is null) { StopEditing(); return; }
@@ -231,7 +258,15 @@ public partial class MainWindow : Window
             var working = busy.Contains(item.Id);
             TitleText.Text = item.Title;
             TitleText.ToolTip = item.CloudHint;
-            CardActivity.Visibility = item.JobId != null || localJobs.Contains(item) ? Visibility.Visible : Visibility.Collapsed;
+            CardActivity.Visibility = item.IsRecognizing ? Visibility.Visible : Visibility.Collapsed;
+            bool download = !audio && account != null && item.ServerId != null && item.CloudAudio;
+            DownloadButton.Visibility = download ? Visibility.Visible : Visibility.Collapsed;
+            DownloadButton.IsEnabled = !working;
+            SourceText.Text = item.SourceLabel is { Length: > 0 } source ? "Источник — " + source : "";
+            if (!audio && !download && !item.HasTranscript && item.ServerId != null)
+                SourceText.Text = SourceText.Text.Length == 0 ? "Аудио на исходном устройстве" :
+                    SourceText.Text + " · Аудио на исходном устройстве";
+            SourceText.Visibility = SourceText.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
             Player.Visibility = audio ? Visibility.Visible : Visibility.Collapsed;
             if (audio && playing is null && !scrub.Dragging)
             {
@@ -242,12 +277,12 @@ public partial class MainWindow : Window
             }
             LocalButton.Content = localJobs.Waiting(item) ? "Убрать из очереди" :
                 localJobs.Contains(item) ? "Отменить" : "На этом ПК";
-            LocalButton.IsEnabled = localJobs.Contains(item) || audio && !working && item.JobId == null;
+            LocalButton.IsEnabled = localJobs.Contains(item) || audio && !working && !item.CloudProcessing;
             ProcessingCard.Visibility = audio || item.JobId != null ? Visibility.Visible : Visibility.Collapsed;
             CloudButton.Content = item.JobId == null || item.ReadyToStart ? "В облаке" : "Обновить статус";
             CloudButton.IsEnabled = (audio || item.JobId != null) && !working;
             RecognizePanel.Header = item.HasTranscript ? "Расшифровать заново" : "Расшифровать";
-            if (!preserveExpansion) RecognizePanel.IsExpanded = !item.HasTranscript || item.JobId is not null;
+            if (!preserveExpansion) RecognizePanel.IsExpanded = !item.HasTranscript || item.IsRecognizing;
             TextControls.Visibility = item.HasTranscript ? Visibility.Visible : Visibility.Collapsed;
             Versions.Visibility = HasAlternatives(item) ? Visibility.Visible : Visibility.Collapsed;
             Versions.Content = item.History.Conflict ? "Разобрать конфликт" : item.History.Preview != null ? "Новый вариант" : "Сравнить";
@@ -304,6 +339,7 @@ public partial class MainWindow : Window
         if (editing != null) StopEditing();
         displayedDocument = document;
         TranscriptRows.ItemsSource = document is null ? null : ReadingParagraph.From(document, Edited).ToArray();
+        if (SearchRow.Visibility == Visibility.Visible) FilterRows();
         HighlightPlayback(player.Position);
     }
 
@@ -329,9 +365,15 @@ public partial class MainWindow : Window
         finally { busy.Remove(item.Id); Refresh(true); }
     }
 
-    private void AddClick(object sender, RoutedEventArgs e) => Menu((Button)sender,
-        ("Добавить из файла", () => _ = Import()),
-        (capture is null ? "Начать запись" : "Остановить запись", () => _ = ToggleRecord()));
+    private void AddClick(object sender, RoutedEventArgs e)
+    {
+        // Панель можно скрыть также во время сведения. Повторное нажатие
+        // возвращает прогресс сохранения, повторно остановить запись нельзя.
+        var action = capture is null ? "Начать запись" :
+            capturing is null ? "Показать сохранение" : "Остановить запись";
+        Menu((Button)sender, ("Добавить из файла", () => _ = Import()),
+            (action, () => { if (capture != null && capturing == null) ShowCapture(); else _ = ToggleRecord(); }));
+    }
 
     private bool importing;
     private async Task Import()
@@ -763,7 +805,7 @@ public partial class MainWindow : Window
         if (updatingCloud || account is not { } current) return;
         bool Active() => account == current && (!automatic || AutoSyncVisible);
         updatingCloud = true;
-        SyncButton.IsEnabled = false;
+        ShowSync(true);
         syncEditsAfter = null;
         if (!automatic) { Status("Синхронизация…"); _ = RefreshBalance(); }
 
@@ -817,7 +859,7 @@ public partial class MainWindow : Window
             if (Item == null && Recordings.Items.Count > 0) Recordings.SelectedIndex = 0;
             SyncButton.ToolTip = issues.Count == 0 ? "Обновить записи, словарь и настройки без передачи аудио" :
                 string.Join(Environment.NewLine, issues);
-            SyncButton.Content = issues.Count == 0 ? "Синхронизировать" : "Синхронизировать · !";
+            SyncLabel.Text = issues.Count == 0 ? "Синхронизировать" : "Синхронизировать · !";
             if (issues.Count > 0 && (!automatic || conflictNotice)) Status(string.Join(" ", issues));
             else if (!automatic) Status("Синхронизация завершена.");
         }
@@ -887,6 +929,11 @@ public partial class MainWindow : Window
         return actions.ToArray();
     }
 
+    private async void DownloadClick(object sender, RoutedEventArgs e)
+    {
+        if (Item is { } item) await Download(item);
+    }
+
     private async Task Download(Recording item)
     {
         if (account is not { } current || item.ServerId is not { } id || !CanUse(item)) return;
@@ -909,12 +956,33 @@ public partial class MainWindow : Window
     private void RemoveLocal(Recording item)
     {
         if (playing == item) StopPlayer();
-        library.SetRemoved(item, true);
+        try { library.SetRemoved(item, true); }
+        catch (Exception ex) { Status(ex.Message); return; }
         visible.Refresh();
         if (Item is null && Recordings.Items.Count > 0) Recordings.SelectedIndex = 0;
         Status("Запись перемещена в «Недавно удалённые».");
+        lastRemoved = item;
+        UndoTrash.Visibility = Visibility.Visible;
         if (AutoSyncVisible) _ = Sync(automatic: true);
         Refresh();
+    }
+
+    private void UndoTrashClick(object sender, RoutedEventArgs e)
+    {
+        if (lastRemoved is { Removed: true } item && CanUse(item)) RestoreRecording(item);
+    }
+
+    private void RestoreRecording(Recording item)
+    {
+        // Один путь для быстрой отмены и корзины. Если сервер уже принял
+        // перенос или ответ ещё в пути, восстановление уйдёт следующим PATCH.
+        try { library.SetRemoved(item, false); }
+        catch (Exception ex) { Status(ex.Message); return; }
+        visible.Refresh();
+        Recordings.SelectedItem = item;
+        Recordings.ScrollIntoView(item);
+        Status("Запись восстановлена.");
+        if (AutoSyncVisible) _ = Sync(automatic: true);
     }
 
     private void RemovedClick(object sender, RoutedEventArgs e)
@@ -937,11 +1005,7 @@ public partial class MainWindow : Window
         restore.Click += (_, _) =>
         {
             if (list.SelectedItem is not Recording item) return;
-            try { library.SetRemoved(item, false); } catch (Exception ex) { Status(ex.Message); Reload(); return; }
-            visible.Refresh();
-            Recordings.SelectedItem = item;
-            Recordings.ScrollIntoView(item);
-            if (AutoSyncVisible) _ = Sync(automatic: true);
+            RestoreRecording(item);
             Reload();
         };
         purge.Click += (_, _) =>

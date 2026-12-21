@@ -37,7 +37,8 @@ public partial class MainWindow
         editing = null;
         undo.Clear();
         redo.Clear();
-        EditBar.Visibility = SearchRow.Visibility = Visibility.Collapsed;
+        EditBar.Visibility = Visibility.Collapsed;
+        HideFind(this, new RoutedEventArgs());
         EditButton.Content = "Изменить";
         Draft.Clear();
     }
@@ -64,16 +65,21 @@ public partial class MainWindow
         RecognizePanel.IsExpanded = false;
         EditButton.Content = "Готово";
         EditBar.Visibility = Visibility.Visible;
-        ShowRow(Math.Max(0, TranscriptRows.SelectedIndex));
+        if (TranscriptRows.SelectedItem == null && TranscriptRows.Items.Count == 0)
+            HideFind(this, new RoutedEventArgs());
+        ShowRow(DocumentIndex(TranscriptRows.SelectedItem ?? TranscriptRows.Items[0]));
     }
+
+    private int DocumentIndex(object row) => Array.IndexOf((ReadingParagraph[])TranscriptRows.ItemsSource, row);
 
     private void ShowRow(int index)
     {
-        if (editing == null || TranscriptRows.Items.Count == 0) return;
+        if (editing == null || TranscriptRows.ItemsSource is not ReadingParagraph[] { Length: > 0 } rows) return;
         loadingRow = true;
-        rowIndex = Math.Clamp(index, 0, TranscriptRows.Items.Count - 1);
-        TranscriptRows.SelectedIndex = rowIndex;
-        var row = (ReadingParagraph)TranscriptRows.Items[rowIndex];
+        rowIndex = Math.Clamp(index, 0, rows.Length - 1);
+        var row = rows[rowIndex];
+        if (SearchRow.Visibility == Visibility.Visible) FilterRows(row);
+        TranscriptRows.SelectedItem = row;
         TranscriptRows.ScrollIntoView(row);
         Draft.Text = row.Text;
         Draft.Focus();
@@ -85,7 +91,7 @@ public partial class MainWindow
     {
         if (loadingRow || editing == null || TranscriptRows.SelectedIndex < 0) return;
         FlushTyping();
-        ShowRow(TranscriptRows.SelectedIndex);
+        ShowRow(DocumentIndex(TranscriptRows.SelectedItem));
     }
 
     private void Typed(object sender, TextChangedEventArgs e)
@@ -99,6 +105,7 @@ public partial class MainWindow
         editing.WriteText(doc.Replace(rowIndex, cue));
         displayedDocument = Text;
         current.UpdateText(cue);
+        if (SearchRow.Visibility == Visibility.Visible) FilterRows(current);
         saveTyping.Stop();
         saveTyping.Start();
         if (string.IsNullOrWhiteSpace(cue.Text)) Status("Пустая реплика сохранится на ПК. Для отправки заполните её.");
@@ -316,10 +323,44 @@ public partial class MainWindow
     private void FindClick(object sender, RoutedEventArgs e)
     {
         SearchRow.Visibility = Visibility.Visible;
+        FilterRows();
         Needle.Focus();
         Needle.SelectAll();
     }
-    private void HideFind(object sender, RoutedEventArgs e) => SearchRow.Visibility = Visibility.Collapsed;
+    private void HideFind(object sender, RoutedEventArgs e)
+    {
+        SearchRow.Visibility = Visibility.Collapsed;
+        Needle.Clear();
+        if (TranscriptRows.Items.Filter != null) TranscriptRows.Items.Filter = null;
+    }
+
+    private void SearchChanged(object sender, TextChangedEventArgs e)
+    {
+        if (SearchRow.Visibility == Visibility.Visible) FilterRows();
+    }
+
+    private void FilterRows(ReadingParagraph? editingRow = null)
+    {
+        if (TranscriptRows.ItemsSource is not ReadingParagraph[] rows) return;
+        var query = Needle.Text.Trim();
+        // Фильтр WPF работает только с представлением. Полный массив остаётся
+        // доступен плееру, иначе при наложениях подсветится чужая реплика.
+        // Если активная строка перестала совпадать при наборе, оставляем её
+        // видимой до перехода к следующей. В счётчик идут только совпадения.
+        bool wasLoading = loadingRow;
+        loadingRow = true;
+        try
+        {
+            if (editing != null && editingRow == null) editingRow = rows.ElementAtOrDefault(rowIndex);
+            TranscriptRows.Items.Filter = query.Length == 0 ? null :
+                value => value == editingRow || ((ReadingParagraph)value).MatchesQuery(query);
+            int count = TranscriptRows.Items.Count;
+            if (editingRow != null && !editingRow.MatchesQuery(query)) count--;
+            MatchCount.Text = count == 0 ? "Нет совпадений" : $"{count} из {rows.Length}";
+        }
+        finally { loadingRow = wasLoading; }
+    }
+
     private void FindKeys(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Enter) { e.Handled = true; NextMatch(sender, e); }
@@ -327,14 +368,14 @@ public partial class MainWindow
     private void NextMatch(object sender, RoutedEventArgs e)
     {
         var query = Needle.Text.Trim();
-        if (query.Length == 0 || TranscriptRows.ItemsSource is not ReadingParagraph[] rows) return;
-        for (int step = 1; step <= rows.Length; step++)
+        if (query.Length == 0) return;
+        var items = TranscriptRows.Items;
+        for (int step = 1; step <= items.Count; step++)
         {
-            int index = (TranscriptRows.SelectedIndex + step) % rows.Length;
-            if (!rows[index].Text.Contains(query, StringComparison.CurrentCultureIgnoreCase) &&
-                !rows[index].Speaker.Contains(query, StringComparison.CurrentCultureIgnoreCase)) continue;
-            TranscriptRows.SelectedIndex = index;
-            TranscriptRows.ScrollIntoView(rows[index]);
+            var row = (ReadingParagraph)items[(TranscriptRows.SelectedIndex + step) % items.Count];
+            if (!row.MatchesQuery(query)) continue;
+            TranscriptRows.SelectedItem = row;
+            TranscriptRows.ScrollIntoView(row);
             Needle.Focus();
             return;
         }

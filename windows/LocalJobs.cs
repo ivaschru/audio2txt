@@ -28,12 +28,24 @@ internal sealed partial class Settings
 
 internal sealed partial class Recording
 {
+    // Признаки для списка и открытой карточки. Текст с процентами
+    // локализован, поэтому состояние не определяем по его содержимому.
+    [System.Text.Json.Serialization.JsonIgnore] public bool IsRecognizing => LocalRunning || CloudProcessing;
+    [System.Text.Json.Serialization.JsonIgnore] public bool InQueue { get; internal set; }
+    internal bool LocalRunning { get; set; }
     private string? localStatus;
     [System.Text.Json.Serialization.JsonIgnore] public string? Activity => LocalStatus ?? CloudStatus;
     internal string? LocalStatus
     {
         get => localStatus;
-        set { localStatus = value; PropertyChanged?.Invoke(this, new(nameof(Activity))); PropertyChanged?.Invoke(this, new(nameof(State))); }
+        set
+        {
+            localStatus = value;
+            PropertyChanged?.Invoke(this, new(nameof(Activity)));
+            PropertyChanged?.Invoke(this, new(nameof(State)));
+            PropertyChanged?.Invoke(this, new(nameof(InQueue)));
+            PropertyChanged?.Invoke(this, new(nameof(IsRecognizing)));
+        }
     }
 }
 
@@ -52,6 +64,7 @@ internal sealed class LocalJobs(HashSet<Guid> busy, Action changed)
     internal Task Add(Recording item, Func<CancellationToken, Task> work)
     {
         if (!busy.Add(item.Id)) return Task.CompletedTask;
+        item.InQueue = true;
         waiting.Add(new(item, work));
         if (current == null) return WhenIdle = Drain();
         Renumber();
@@ -74,6 +87,7 @@ internal sealed class LocalJobs(HashSet<Guid> busy, Action changed)
         else if (waiting.RemoveAll(x => x.Item == item) > 0)
         {
             busy.Remove(item.Id);
+            item.InQueue = false;
             item.LocalStatus = null;
         }
         Renumber();
@@ -94,17 +108,21 @@ internal sealed class LocalJobs(HashSet<Guid> busy, Action changed)
             waiting.RemoveAt(0);
             using var source = active = new CancellationTokenSource();
             var row = current.Item;
+            row.InQueue = false;
+            row.LocalRunning = true;
             row.LocalStatus = "Подготовка…";
             Renumber();
+            string? error = null;
             try
             {
                 await current.Work(source.Token);
-                row.LocalStatus = null;
             }
-            catch (OperationCanceledException) when (source.IsCancellationRequested) { row.LocalStatus = null; }
-            catch (Exception ex) { row.LocalStatus = ex.Message; }
+            catch (OperationCanceledException) when (source.IsCancellationRequested) { }
+            catch (Exception ex) { error = ex.Message; }
             finally
             {
+                row.LocalRunning = false;
+                row.LocalStatus = error;
                 busy.Remove(row.Id);
                 current = null;
                 active = null;

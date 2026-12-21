@@ -8,7 +8,10 @@
     <Nullable>enable</Nullable>
     <AssemblyName>Audio2TXT</AssemblyName>
     <RootNamespace>Audio2TXT</RootNamespace>
-    <Version>1.6.9</Version>
+    <Version>1.6.10</Version>
+    <!-- Канал хранится отдельно от числовой ProductVersion, общей для
+         программы и установщика. В стабильной сборке номер беты равен 0. -->
+    <WindowsBeta>1</WindowsBeta>
     <!-- SDK по умолчанию дописывает хеш коммита в ProductVersion обоих
          файлов .NET. Для подписи нужна та же версия, что у пакета NSIS.
          Точный коммит остаётся в истории сборки GitHub Actions. -->
@@ -17,6 +20,7 @@
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
   <ItemGroup>
+    <AssemblyMetadata Include="WindowsBeta" Value="$(WindowsBeta)" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
     <PackageReference Include="NAudio" Version="2.2.1" />
     <PackageReference Include="PDFsharp-WPF" Version="6.2.4" />

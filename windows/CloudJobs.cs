@@ -59,12 +59,17 @@ internal sealed partial class Recording : INotifyPropertyChanged
         internal set
         {
             cloudStatus = value;
+            PropertyChanged?.Invoke(this, new(nameof(IsRecognizing)));
             PropertyChanged?.Invoke(this, new(nameof(CloudStatus)));
             PropertyChanged?.Invoke(this, new(nameof(Activity)));
             PropertyChanged?.Invoke(this, new(nameof(State)));
         }
     }
 
+    // Идентификатор оставляем и при нехватке денег, чтобы повторный клик
+    // не загружал звук заново. Ожидание решения не занимает запись.
+    internal bool CloudProcessing => Uploading || JobId != null && !ReadyToStart;
+    internal bool Uploading { get; set; }
     internal string? StartCard => Current?.StartCard;
     internal bool StartPreview => Current?.StartPreview ?? false;
     internal void RememberStart(TranscriptionDictionary snapshot)
@@ -118,8 +123,14 @@ internal sealed class CloudJobs(Library library, HashSet<Guid> busy, Action<Reco
         var snapshot = new TranscriptionDictionary(library.Preferences);
         return RunAsync(item, async () =>
         {
+            // Предыдущая ошибка локальной модели больше не описывает
+            // выполняемую операцию. При отказе загрузки показываем её причину.
+            item.LocalStatus = null;
+            item.Uploading = true;
             item.CloudStatus = "Загрузка записи…";
-            item.JobId = await upload();
+            refresh(item);
+            try { item.JobId = await upload(); }
+            finally { item.Uploading = false; }
             item.RememberStart(snapshot);
             library.Save();
             item.CloudStatus = "Проверяем состояние обработки…";
@@ -137,6 +148,7 @@ internal sealed class CloudJobs(Library library, HashSet<Guid> busy, Action<Reco
             // Только явный запуск может возобновить старое или отклонённое
             // задание. При обновлении статуса одного JobId недостаточно.
             var snapshot = resume && item.ReadyToStart ? new TranscriptionDictionary(library.Preferences) : null;
+            if (resume) item.LocalStatus = null;
             var job = await poll(id);
             if (item.AccountId != owner || item.JobId != id || job.JobId != id) return;
             item.ReadyToStart = false;

@@ -39,7 +39,18 @@ public partial class App : Application
         if (e.Args.Contains("--self-test"))
         {
             var report = e.Args.SkipWhile(x => x != "--self-test").Skip(1).FirstOrDefault();
-            try { SelfTest.Run(report); Shutdown(0); }
+            try
+            {
+                SelfTest.Run(report);
+                // Только на выделенном рабочем столе CI. Создание настоящего
+                // окна регистрирует горячую клавишу и значок в трее.
+                if (owner && e.Args.Contains("--check-window"))
+                {
+                    Audio2TXT.MainWindow.CheckWindow();
+                    if (report != null) File.AppendAllText(report, "\nПроверены окно WPF, обе темы, фильтр, правка, индикатор и отмена удаления.");
+                }
+                Shutdown(0);
+            }
             catch (Exception ex) { if (report is not null) File.WriteAllText(report, ex.ToString()); Shutdown(1); }
             return;
         }

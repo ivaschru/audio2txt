@@ -124,7 +124,7 @@ internal sealed partial class Library
             var create = !hold && item.ServerId == null && item.Working != null && item.AccountScope == null &&
                 item.LocalOwner == current.AccountId &&
                 !item.CloudDeleted && (!item.Removed || change?.TrashChanged == true);
-            if ((!create && (change == null || item.ServerId == null)) || item.JobId != null ||
+            if ((!create && (change == null || item.ServerId == null)) || item.CloudProcessing ||
                 !busy.Add(item.Id)) continue;
             try
             {

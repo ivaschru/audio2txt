@@ -39,6 +39,17 @@ internal sealed class CardSyncCheck : IRecordCloud, IRecordingCards
     {
         patches++;
         if (entry!.Version != (int)fields["version"]!) return Task.FromResult<CloudEntry?>(null);
+        if (!fields.ContainsKey("document"))
+        {
+            // Повторная обработка ещё не оплачена. У связанной карточки
+            // название и корзина изменяются независимо от её задания.
+            return Task.FromResult<CloudEntry?>(entry = entry with
+            {
+                Version = entry.Version + 1,
+                Title = fields.TryGetValue("title", out var title) ? (string)title! : entry.Title,
+                TrashedAt = fields.TryGetValue("trashedAt", out var at) ? (double?)at : entry.TrashedAt
+            });
+        }
         Check(fields["edited"] is true && !fields.ContainsKey("audio"), "manual marker");
         var text = (Transcript)fields["document"]!;
         if (text.Cues[0].Text == "422") throw new CloudHttpException((HttpStatusCode)422, "граница");
@@ -64,9 +75,33 @@ internal sealed class CardSyncCheck : IRecordCloud, IRecordingCards
         await library.PullAsync(cloud, account, () => true, busy);
         await library.PushCardsAsync(cloud, account, () => true, busy);
         Check(cloud.puts == 1 && item.ServerId == "card" && !item.HasTranscript, "metadata only");
+        // Сначала сбой модели, потом облако и нехватка денег. Настоящие
+        // запуск и списание не нужны ни для одного из действий ниже.
+        var local = new LocalJobs(busy, () => { });
+        await local.Add(item, _ => Task.FromException(new IOException("Ошибка модели")));
+        var jobs = new CloudJobs(library, busy, _ => { });
+        await jobs.UploadAsync(item, () => Task.FromResult("unpaid"));
+        Check(item.Activity == item.CloudStatus && item.State == item.CloudStatus, "old local error masks upload");
+        int starts = 0;
+        Task Price() => jobs.PollAsync(item, id => Task.FromResult(new CloudJob(id, "priced", null, 150, 100)),
+            _ => throw new Exception(), (_, _) => { starts++; return Task.CompletedTask; });
+        await Price();
+        Check(item.ReadyToStart && !item.IsRecognizing && item.Activity!.Contains("Не хватает"), "show shortage");
+        item.Rename("Новый заголовок");
+        await Send();
+        Check(cloud.entry!.Title == item.Title && item.Pending == null, "rename while awaiting payment");
+        library.SetRemoved(item, true);
+        await Send();
+        Check(cloud.entry.TrashedAt != null && item.Pending == null, "trash while awaiting payment");
+        library.SetRemoved(item, false);
+        await Send();
+        Check(cloud.entry.TrashedAt == null && item.Pending == null, "restore while awaiting payment");
+        await Price();
+        Check(starts == 0 && item.JobId == "unpaid" && item.PendingStart == null, "no automatic payment");
         var original = new Transcript(new() { ["A"] = "А", ["B"] = "Б" },
             [new(0, 900, "A", "Раз"), new(1000, 2000, "B", "Два")]);
-        item.Offer(original);
+        await local.Add(item, _ => { item.Offer(original); return Task.CompletedTask; });
+        Check(item.Working == original && item.ReadyToStart, "local fallback preserves unpaid job");
         Transcript Change(Transcript input, int index, string text) => input.Replace(index, input.Cues[index] with { Text = text });
         var edited = Change(original, 0, "Один");
         item.WriteText(edited);
@@ -85,6 +120,11 @@ internal sealed class CardSyncCheck : IRecordCloud, IRecordingCards
         library = new Library(root);
         library.SwitchAccount(account.AccountId);
         item = library.Items.Single();
+        // После перезапуска CloudTick сначала уточняет состояние по JobId.
+        // Даже при прежнем отказе не должно возникнуть второго списания.
+        jobs = new CloudJobs(library, busy, _ => { });
+        await Price();
+        Check(item.ReadyToStart && starts == 0, "restore unpaid job without charging");
         int attempts = cloud.patches;
         await Send();
         Check(cloud.patches == attempts && item.History.Conflict && item.Working!.Cues[0].Text == "ПК", "restart retains both versions");

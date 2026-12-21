@@ -19,6 +19,11 @@ internal sealed class ReadingParagraph(string speaker, Cue segment) : INotifyPro
     }
     public string Text => Segment.Text;
 
+    // Поиск не меняет границы и порядок документа. В редактор передаётся
+    // индекс исходной реплики, даже если видны только несколько совпадений.
+    internal bool MatchesQuery(string query) => Text.Contains(query, StringComparison.CurrentCultureIgnoreCase)
+        || Speaker.Contains(query, StringComparison.CurrentCultureIgnoreCase);
+
     // Подсветка принадлежит строке представления. При повторном создании
     // контейнера WPF увидит актуальное состояние, даже если реплика звучала
     // вне экрана. В документ, экспорт и синхронизацию этот признак не попадает.
