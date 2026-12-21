@@ -35,7 +35,7 @@ internal sealed class ReadingParagraph(string speaker, Cue segment) : INotifyPro
             foreach (var cue in document.Cues) yield return cue;
             yield break;
         }
-        var cues = document.Cues;
+        var cues = WithLeadingWords(document.Cues);
         // В справочнике старой записи могут оставаться неиспользуемые имена.
         // Считаем только говорящих, которые встречаются в самих репликах.
         var singleSpeaker = cues.Select(c => c.Speaker).Where(id => !string.IsNullOrWhiteSpace(id))
@@ -81,6 +81,37 @@ internal sealed class ReadingParagraph(string speaker, Cue segment) : INotifyPro
         }
     }
 
+    // Подбираем метку первому слову правой фразы только для чтения.
+    // Копируем список при первом исправлении и используем исходные метки
+    // как опоры. Более длинный перекрывающийся фрагмент исключает догадку.
+    private static List<Cue> WithLeadingWords(List<Cue> cues)
+    {
+        List<Cue>? display = null;
+        int latestEnd = 0;
+        for (int index = 0; index < cues.Count; index++)
+        {
+            var part = cues[index];
+            if (index > 0 && index + 1 < cues.Count && string.IsNullOrWhiteSpace(part.Speaker) &&
+                latestEnd <= part.Start && StartsNextSentence(cues[index - 1], part, cues[index + 1]))
+            {
+                display ??= new(cues);
+                display[index] = part with { Speaker = cues[index + 1].Speaker };
+            }
+            latestEnd = Math.Max(latestEnd, part.End);
+        }
+        return display ?? cues;
+    }
+
+    private static bool StartsNextSentence(Cue left, Cue part, Cue right)
+    {
+        if (string.IsNullOrWhiteSpace(left.Speaker) || left.Speaker != right.Speaker ||
+            part.End - part.Start is < 1 or > 250 || right.Start - part.End is < 0 or > 200 ||
+            right.Start - left.End > 3000 || !EndsSentence(left.Text)) return false;
+        var word = part.Text.Trim();
+        return char.IsUpper(word.FirstOrDefault()) && word.All(char.IsLetter) && !IsAnswer(word.ToLowerInvariant()) &&
+            char.IsLower(right.Text.TrimStart().FirstOrDefault());
+    }
+
     // Для пропуска нужны два исходных фрагмента с одинаковым непустым ID.
     // Проверка Continues сохраняет общую границу паузы 3000 мс и пунктуацию.
     private static bool JoinsPhrase(Cue left, Cue middle, Cue right, bool monologue)
@@ -104,9 +135,7 @@ internal sealed class ReadingParagraph(string speaker, Cue segment) : INotifyPro
         if (Math.Min(before, after) > 400) return false;
         // Для нескольких слов проверяем оба края и начало ответа.
         if (original.Any(char.IsWhiteSpace) && (char.IsUpper(original[0]) || Math.Max(before, after) > 400)) return false;
-        if (text.Trim(" ,:;–—-«»“”\"'().!?…".ToCharArray()) is
-            "да" or "нет" or "ага" or "угу" or "неа" or "ок" or "окей" or "ладно" or "хорошо" or
-            "понятно" or "конечно" or "спасибо")
+        if (IsAnswer(text.Trim(" ,:;–—-«»“”\"'().!?…".ToCharArray())))
             return original == "да," && left.Text.TrimEnd().EndsWith(',') &&
                 middle.End - middle.Start == 40 && before <= 400;
 
@@ -117,6 +146,10 @@ internal sealed class ReadingParagraph(string speaker, Cue segment) : INotifyPro
         return !text.Any(c => ".!?…".Contains(c));
     }
 
+    private static bool IsAnswer(string text) => text is
+        "да" or "нет" or "ага" or "угу" or "неа" or "ок" or "окей" or "ладно" or "хорошо" or
+        "понятно" or "конечно" or "спасибо";
+
     private static bool Continues(Cue previous, Cue next)
     {
         // Сопоставляем идентификаторы. Одинаковые подписи и два неизвестных
@@ -124,8 +157,13 @@ internal sealed class ReadingParagraph(string speaker, Cue segment) : INotifyPro
         if (string.IsNullOrWhiteSpace(previous.Speaker) || previous.Speaker != next.Speaker ||
             next.Start - previous.End > 3000) return false;
 
+        return !EndsSentence(previous.Text);
+    }
+
+    private static bool EndsSentence(string text)
+    {
         // Учитываем знак конца фразы внутри кавычек или скобок.
-        var tail = previous.Text.AsSpan().TrimEnd().TrimEnd("»”’\"')]").TrimEnd();
-        return tail.IsEmpty || tail[^1] is not ('.' or '!' or '?' or '…');
+        var tail = text.AsSpan().TrimEnd().TrimEnd("»”’\"')]").TrimEnd();
+        return !tail.IsEmpty && tail[^1] is ('.' or '!' or '?' or '…');
     }
 }
