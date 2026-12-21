@@ -359,6 +359,40 @@ internal static class SelfTest
         if (doc.Cues.Count != 2) throw new InvalidDataException("Экспорт изменил исходную разметку.");
     }
 
+    private static void CheckTranscriptFile(Library library, Transcript document)
+    {
+        // У карточки из кабинета до первого копирования может не быть
+        // ни аудио, ни своей папки. TXT должен совпасть с обычным экспортом.
+        var item = new Recording { Title = "Встреча с партнёром" };
+        var text = TranscriptExport.Plain(document, true, true);
+        var first = library.SaveText(item, text);
+        if (Path.GetFileName(first) != "Встреча с партнёром.txt" || File.ReadAllText(first) != text)
+            throw new InvalidDataException("У копии TXT неверное название встречи или содержимое.");
+
+        // На диске остаётся один снимок с текущим именем и настройками.
+        // При этом не должны меняться аудио и копия одноимённой встречи.
+        var other = library.SaveText(new Recording { Title = item.Title }, text);
+        var audio = Path.Combine(library.Folder(item), "audio.wav");
+        File.WriteAllBytes(audio, [1, 2, 3]);
+        item.Title = "План/май: итоги? ";
+        var renamed = library.SaveText(item, TranscriptExport.Plain(document, false, false));
+        if (Path.GetFileName(renamed) != "План_май_ итоги_.txt" || File.Exists(first) ||
+            !File.ReadAllBytes(renamed).SequenceEqual(File.ReadAllBytes(Path.Combine(library.Root, "export.txt"))) ||
+            !File.ReadAllBytes(audio).SequenceEqual(new byte[] { 1, 2, 3 }) || File.ReadAllText(other) != text)
+            throw new InvalidDataException("При переименовании нужно обновлять только TXT этой записи.");
+#if WINDOWS
+        // Проверяем реальный формат WPF, не затрагивая системный буфер.
+        var data = MainWindow.TranscriptFileData(renamed);
+        var files = data.GetFileDropList();
+        if (!data.GetDataPresent(System.Windows.DataFormats.FileDrop, false) || files.Count != 1 ||
+            files[0] != renamed || data.ContainsText())
+            throw new InvalidDataException("В буфер должен передаваться один TXT-файл с именем встречи.");
+#endif
+        if (Path.GetFileName(library.SaveText(new Recording { Title = " ... " }, text)) != "Расшифровка.txt" ||
+            Path.GetFileName(library.SaveText(new Recording { Title = "NUL" }, text)) != "_NUL.txt")
+            throw new InvalidDataException("Не обработано пустое или зарезервированное в Windows имя.");
+    }
+
     public static void Run(string? report)
     {
         var root = Path.Combine(Path.GetTempPath(), $"audio2txt-self-test-{Guid.NewGuid():N}");
@@ -399,6 +433,7 @@ internal static class SelfTest
 
             foreach (var ext in new[] { "txt", "docx", "json", "csv", "srt", "vtt" })
                 TranscriptExport.Save(Path.Combine(root, $"export.{ext}"), document, item.Title, false, false);
+            CheckTranscriptFile(library, document);
 #if WINDOWS
             TranscriptExport.Save(Path.Combine(root, "export.pdf"), document, item.Title, true, true);
             if (!File.ReadAllBytes(Path.Combine(root, "export.pdf")).AsSpan().StartsWith("%PDF-"u8))
@@ -420,7 +455,7 @@ internal static class SelfTest
                 json.RootElement.GetProperty("cues")[0].GetProperty("speaker").ValueKind != JsonValueKind.Null ||
                 json.RootElement.GetProperty("cues")[119].GetProperty("start_ms").GetInt32() != 142800)
                 throw new InvalidDataException("JSON неверно учитывает настройки экспорта.");
-            if (report is not null) File.WriteAllText(report, "Проверены перемотка, границы реплик, библиотека и экспорт 120 реплик.");
+            if (report is not null) File.WriteAllText(report, "Проверены перемотка, границы реплик, библиотека, копирование TXT-файла и экспорт 120 реплик.");
         }
         finally
         {

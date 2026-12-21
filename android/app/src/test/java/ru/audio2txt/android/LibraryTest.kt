@@ -160,6 +160,26 @@ class LibraryTest {
         assertEquals(listOf("Слово как бы.", "Далее."),stop.paragraphs().cues.map { it.text })
     }
 
+    @Test fun missingSpeakerAtStartOfNextSentence() {
+        val left = Cue(5000,16160,"a","«Договорились.»")
+        val word = Cue(16600,16640,null,"Вот")
+        val right = Cue(16760,20840,"a","прямо здесь.")
+        val reply = Cue(21000,21320,"b","Угу,")
+        val raw = Transcript(emptyMap(),listOf(left,word,right,reply))
+        assertEquals(listOf(left,Cue(16600,20840,"a","Вот прямо здесь."),reply),raw.paragraphs().cues)
+        assertEquals(raw,Recording("Тест",local=raw,localEdited=true).readingText(null))
+        val alternate = raw.copy(cues=listOf(left,word.copy(text="Тогда"),right))
+        assertEquals("Тогда прямо здесь.",alternate.paragraphs().cues.last().text)
+        for (cues in listOf(
+            listOf(left,word.copy(text="Угу"),right),
+            listOf(left,word.copy(speaker="b"),right),
+            listOf(left,word,right.copy(start=16841)),
+            listOf(Cue(0,word.start+1,"b","Другой голос."),left,word,right)
+        )) {
+            assertEquals(cues,raw.copy(cues=cues).paragraphs().cues)
+        }
+    }
+
     @Test fun paragraphBoundariesRespectTimingSpeakerIdentityAndPunctuation() {
         val raw = Transcript(mapOf("a" to "Анна", "b" to "Анна"), listOf(
             Cue(0,100,"a","Начало"), Cue(3100,3200,"a","продолжение"),

@@ -1,15 +1,15 @@
 import UIKit
 
-/// В верхней ячейке меняется действие, в нижней находится отдельная ↵.
+/// В покое справа ⌫ над ↵. Во время диктовки на месте ↵ остаётся только ×.
 /// У каждой кнопки свой обработчик. Если распознавание завершится, пока
 /// пользователь нажимает крестик, отпускание пальца не сотрёт часть ответа.
 @MainActor
 final class DictationEditKey {
-    private let erase = UIButton(type: .system)
-    private let cancel = UIButton(type: .system)
-    let view: UIStackView
+    let erase = UIButton(type: .system)
+    let cancel = UIButton(type: .system)
     let enter = UIButton(type: .system)
     static let diameter: CGFloat = 46
+    static let actionHeight: CGFloat = 50
 
     private var repeatTask: Task<Void, Never>?
     // Удаление уже произошло при касании. Даже если повтор прервали
@@ -22,14 +22,18 @@ final class DictationEditKey {
          insertReturn: @escaping () -> Void, cancelPhrase: @escaping () -> Void) {
         self.document = document
         self.deleteBackward = deleteBackward
-        view = UIStackView(arrangedSubviews: [erase, cancel])
-        view.backgroundColor = UIColor { traits in
+        erase.backgroundColor = UIColor { traits in
             traits.userInterfaceStyle == .dark ? UIColor(white: 0.26, alpha: 1) : .systemGray5
         }
-        view.tintColor = .label
+        erase.tintColor = .label
+        cancel.backgroundColor = UIColor { traits in
+            UIColor.white.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.15 : 0.60)
+        }
+        cancel.tintColor = .label
+        cancel.layer.cornerRadius = Self.actionHeight / 2
         enter.backgroundColor = UIColor(red: 0.035, green: 0.39, blue: 0.85, alpha: 1)
         enter.tintColor = .white
-        for key in [view, enter] {
+        for key in [erase, enter] {
             key.layer.cornerRadius = Self.diameter / 2
         }
         let symbol = UIImage.SymbolConfiguration(pointSize: 19, weight: .medium)
@@ -113,14 +117,10 @@ final class DictationEditKey {
         // Кнопка вне стека диктовки, поэтому его ширина не меняется.
         enter.isEnabled = !active
         enter.isHidden = active
-        let outgoing = active ? erase : cancel
-        let incoming = active ? cancel : erase
-        // При опросе приложения состояние приходит повторно. Прерываем
-        // касание только у уходящей кнопки, чтобы крестик оставался отзывчивым.
-        outgoing.isEnabled = false
-        outgoing.isHidden = true
-        incoming.isHidden = false
-        incoming.isEnabled = true
+        erase.isEnabled = !active
+        erase.isHidden = active
+        cancel.isHidden = !active
+        cancel.isEnabled = active
     }
 }
 

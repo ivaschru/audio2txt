@@ -24,7 +24,7 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
     }
     private let button = UIButton(type: .system)
     private let center = UIView()
-    private let buttonHeight: CGFloat = 50
+    private let buttonHeight = DictationEditKey.actionHeight
     private var editPosition: NSLayoutConstraint?
     private var channel: DictationChannel?
     private var page: WKWebView?
@@ -77,7 +77,9 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
         let height = view.heightAnchor.constraint(equalToConstant: 114)
         height.priority = .defaultHigh
         let enter = editKey.enter
-        for item in [status, manual.punctuation, row, editKey.view, enter] {
+        let cancel = editKey.cancel
+        let erase = editKey.erase
+        for item in [status, manual.punctuation, row, erase, enter, cancel] {
             item.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(item)
         }
@@ -103,9 +105,15 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
             enter.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -15),
             enter.widthAnchor.constraint(equalToConstant: diameter),
             enter.heightAnchor.constraint(equalToConstant: diameter),
-            editKey.view.centerXAnchor.constraint(equalTo: enter.centerXAnchor),
-            editKey.view.widthAnchor.constraint(equalTo: enter.widthAnchor),
-            editKey.view.heightAnchor.constraint(equalTo: enter.heightAnchor)
+            erase.centerXAnchor.constraint(equalTo: enter.centerXAnchor),
+            erase.widthAnchor.constraint(equalTo: enter.widthAnchor),
+            erase.heightAnchor.constraint(equalTo: enter.heightAnchor),
+            // Центр отмены совпадает с ↵, диаметр — с высотой основной
+            // кнопки. Скрытая ↵ сохраняет правый отступ в обоих режимах.
+            cancel.centerXAnchor.constraint(equalTo: enter.centerXAnchor),
+            cancel.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            cancel.widthAnchor.constraint(equalTo: row.heightAnchor),
+            cancel.heightAnchor.constraint(equalTo: row.heightAnchor)
         ])
         showManualInput(false)
     }
@@ -170,7 +178,7 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
         editKey.enter.isHidden = manualMode
         editPosition?.isActive = false
         let row = manualMode ? editKey.enter.centerYAnchor : status.centerYAnchor
-        editPosition = editKey.view.centerYAnchor.constraint(equalTo: row)
+        editPosition = editKey.erase.centerYAnchor.constraint(equalTo: row)
         editPosition?.isActive = true
     }
 

@@ -386,12 +386,24 @@ internal sealed partial class Library
 
     public string SaveText(Recording item, string content)
     {
-        // Only copy the path once the complete UTF-8 snapshot has replaced
-        // the previous export. This also works for a text-only cloud item.
-        string folder = Directory.CreateDirectory(Folder(item)).FullName;
-        var path = Path.Combine(folder, "Расшифровка.txt");
-        File.WriteAllText(path + ".tmp", content);
-        File.Move(path + ".tmp", path, true);
+        // Проводник читает файл только при вставке, в том числе после выхода
+        // из приложения. Храним его рядом с записью в отдельной служебной
+        // папке, чтобы одноимённые встречи не перезаписывали друг друга.
+        var folder = Directory.CreateDirectory(Path.Combine(Folder(item), "Clipboard")).FullName;
+        var path = Path.Combine(folder, TranscriptExport.FileName(item.Title, "txt"));
+        var temporary = Path.Combine(folder, "export.tmp");
+        File.WriteAllText(temporary, content);
+        File.Move(temporary, path, overwrite: true);
+
+        // После переименования убираем старую копию только после успешной
+        // записи новой. Открытый в стороннем редакторе TXT может быть занят
+        // до следующего копирования, но новый файл уже можно вставлять.
+        foreach (var previous in Directory.EnumerateFiles(folder, "*.txt"))
+        {
+            if (string.Equals(previous, path, StringComparison.OrdinalIgnoreCase)) continue;
+            try { File.Delete(previous); }
+            catch (IOException) { }
+        }
         return path;
     }
 

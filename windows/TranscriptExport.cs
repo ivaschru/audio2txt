@@ -10,6 +10,23 @@ internal static partial class TranscriptExport
     internal const string Filter = "Текст TXT|*.txt|Документ DOCX|*.docx|Документ PDF|*.pdf|CSV|*.csv|JSON|*.json|Субтитры SRT|*.srt|Субтитры VTT|*.vtt";
     private static readonly UTF8Encoding Utf8 = new(false);
 
+    // Одинаковое имя для диалога сохранения и файла из буфера. Правила
+    // Windows нужны и в переносимых тестах, где ОС разрешает другие символы.
+    internal static string FileName(string title, string extension)
+    {
+        var name = string.Concat(title.Select(c => c < ' ' || "<>:\"/\\|?*".Contains(c) ? '_' : c))
+            .Trim().TrimEnd('.', ' ');
+        if (name.Length == 0) name = "Расшифровка";
+
+        // В Windows имена устройств зарезервированы и с расширением,
+        // например NUL.txt. При копировании диалога для исправления имени нет.
+        var stem = name.Split('.', 2)[0].TrimEnd().ToUpperInvariant();
+        if (stem is "CON" or "PRN" or "AUX" or "NUL" ||
+            stem.Length == 4 && stem[..3] is "COM" or "LPT" && "123456789¹²³".Contains(stem[3]))
+            name = "_" + name;
+        return name + "." + extension;
+    }
+
     private static string Time(int ms, bool comma = false) =>
         TimeSpan.FromMilliseconds(ms).ToString(comma ? @"hh\:mm\:ss\,fff" : @"hh\:mm\:ss\.fff");
     private static string Body(Transcript document, Cue cue, bool names)
