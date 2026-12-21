@@ -31,6 +31,7 @@ data class Transcript(val speakers: Map<String, String>, val cues: List<Cue>) {
     // Для паузы важны границы соседних фрагментов. Конец всей реплики может быть позже.
     // При вложенных репликах конец субтитра должен покрывать их все.
     fun paragraphs(): Transcript {
+        val cues = withLeadingWords()
         // В справочнике могут оставаться лишние имена. Старое правило
         // для предлога в монологе опирается на реально встреченные ID.
         val soleSpeaker = cues.asSequence().mapNotNull { it.speaker?.takeIf(String::isNotBlank) }
@@ -48,8 +49,7 @@ data class Transcript(val speakers: Map<String, String>, val cues: List<Cue>) {
             while (next < cues.size && !cue.speaker.isNullOrBlank()) {
                 val previous = cues[next - 1]
                 val part = cues[next]
-                val tail = previous.text.trimEnd().trimEnd('»','”','’','"','\'',')',']').trimEnd()
-                if (tail.isNotEmpty() && tail.last() in ".!?…") break
+                if (endsSentence(previous.text)) break
                 if (part.speaker != cue.speaker) {
                     val right = cues.getOrNull(next + 1) ?: break
                     if (!part.speaker.isNullOrBlank() || maxOf(latestEnd, end) > part.start ||
@@ -66,12 +66,43 @@ data class Transcript(val speakers: Map<String, String>, val cues: List<Cue>) {
         return copy(cues=result)
     }
 
+    // Отмечаем начало правой фразы только в представлении. Опоры всегда
+    // берём из исходных реплик. Более ранняя длинная реплика тоже может
+    // перекрывать слово и мешать уверенно определить голос.
+    private fun withLeadingWords(): List<Cue> {
+        var displayCues: MutableList<Cue>? = null
+        var latestEnd = 0L
+        for ((index, part) in cues.withIndex()) {
+            if (index > 0 && index < cues.lastIndex && part.speaker.isNullOrBlank() &&
+                latestEnd <= part.start && startsNextSentence(cues[index - 1], part, cues[index + 1])) {
+                val rows = displayCues ?: cues.toMutableList().also { displayCues = it }
+                rows[index] = part.copy(speaker = cues[index + 1].speaker)
+            }
+            latestEnd = maxOf(latestEnd, part.end)
+        }
+        return displayCues ?: cues
+    }
+
     companion object {
         private val prepositions = setOf("в", "во", "к", "ко", "с", "со", "у", "о", "об", "из", "на",
             "по", "за", "от", "до", "для", "под", "при", "без", "про", "над", "через")
 
         private val answers = setOf("да", "нет", "ага", "угу", "неа", "ок", "окей", "ладно", "хорошо",
             "понятно", "конечно", "спасибо")
+
+        private fun endsSentence(text: String): Boolean =
+            text.trimEnd().trimEnd('»','”','’','"','\'',')',']').trimEnd().lastOrNull()?.let { it in ".!?…" } == true
+
+        private fun startsNextSentence(left: Cue, part: Cue, right: Cue): Boolean {
+            if (left.speaker.isNullOrBlank() || left.speaker != right.speaker ||
+                part.end - part.start !in 1L..250L || right.start - part.end !in 0L..200L ||
+                right.start - left.end > 3000 || !endsSentence(left.text)) return false
+            val word = part.text.trim()
+            // «Угу» и другие ответы могут прозвучать между двумя фразами
+            // одного человека. Даже очень короткий ответ остаётся отдельным.
+            return word.firstOrNull()?.isUpperCase() == true && word.all(Char::isLetter) &&
+                word.lowercase() !in answers && right.text.trimStart().firstOrNull()?.isLowerCase() == true
+        }
 
         // Вызывается для пропуска между исходными фрагментами. Участники
         // остальной беседы не мешают продолжить фразу того же человека.
