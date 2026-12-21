@@ -118,9 +118,13 @@ struct Item: Codable, Identifiable {
               links[owner]?.documentVersion == 0, localEdited != true, let raw = localText,
               let edit = pendingEdits?[owner], edit.baseDocumentVersion == 0,
               let queued = edit.document, let remote = cachedDocument(owner)?.editable,
-              raw.editable.submitted.matches(remote),
               queued.matches(Transcript(speakers: raw.speakers, cues: raw.joinedCues(legacyGrouping: true)))
         else { return }
+        // Версия 0 могла быть кэширована до нового правила для начала
+        // фразы. Обе машинные версии воспроизводим с полным сравнением.
+        let previous = Transcript(speakers: raw.speakers,
+                                  cues: raw.joinedCues(legacyGrouping: false, repairLeadingWords: false))
+        guard raw.editable.submitted.matches(remote) || previous.submitted.matches(remote) else { return }
 
         // Оставляем исходные фрагменты и ответ кабинета. Убираем только документ
         // из очереди, чтобы не отправить старую разбивку как ручную правку.

@@ -3,6 +3,34 @@ import XCTest
 @testable import Audio2TXT
 
 final class TranscriptGroupingTests: XCTestCase {
+    func testMissingSpeakerAtStartOfNextSentence() {
+        let left = Transcript.Cue(start: 5000, end: 16160, speaker: "a", text: "«Договорились.»")
+        let word = Transcript.Cue(start: 16600, end: 16640, speaker: nil, text: "Вот")
+        let right = Transcript.Cue(start: 16760, end: 20840, speaker: "a", text: "прямо здесь.")
+        let reply = Transcript.Cue(start: 21000, end: 21320, speaker: "b", text: "Угу,")
+        let raw = Transcript(speakers: [:], cues: [left, word, right, reply])
+        let expected = [left, .init(start: 16600, end: 20840, speaker: "a", text: "Вот прямо здесь."), reply]
+        XCTAssertEqual(raw.joinedCues, expected)
+        XCTAssertEqual(raw.readingParagraphs.map(\.speaker), ["a", "a", "b"])
+        let manual = raw.withCabinetVersion(1)
+        XCTAssertEqual(manual.joinedCues, raw.cues)
+        XCTAssertEqual(manual.readingParagraphs.map(\.text), raw.cues.map(\.text))
+        XCTAssertEqual(raw.joinedCues(legacyGrouping: true), raw.cues)
+        XCTAssertEqual(raw.joinedCues(legacyGrouping: false, repairLeadingWords: false), raw.cues)
+
+        let alternate = Transcript.Cue(start: word.start, end: word.end, speaker: nil, text: "Тогда")
+        XCTAssertEqual(Transcript(speakers: [:], cues: [left, alternate, right]).joinedCues.last?.text, "Тогда прямо здесь.")
+        let unsafe: [[Transcript.Cue]] = [
+            [left, .init(start: word.start, end: word.end, speaker: nil, text: "Угу"), right],
+            [left, .init(start: word.start, end: word.end, speaker: "b", text: "Вот"), right],
+            [left, word, .init(start: 16841, end: right.end, speaker: "a", text: right.text)],
+            [.init(start: 0, end: word.start + 1, speaker: "b", text: "Другой голос."), left, word, right]
+        ]
+        for cues in unsafe {
+            XCTAssertEqual(Transcript(speakers: [:], cues: cues).joinedCues, cues)
+        }
+    }
+
     private let owner = "test-owner"
     // 1.6.2 оставляла слово с пустой меткой отдельной репликой в диалоге.
     // Начиная с 1.6.3 оно входит в ту же фразу, что оба соседа.
