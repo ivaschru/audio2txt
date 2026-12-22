@@ -1,6 +1,10 @@
 apply plugin: 'com.android.application'
 apply plugin: 'org.jetbrains.kotlin.android'
 
+// Google signs two artifacts. The website needs an installable base APK
+// with all native libraries, while the store keeps normal device splits.
+// The next store build must update an installation made from the website.
+def websiteBundle = providers.gradleProperty("websiteBundle").isPresent()
 android {
     namespace 'ru.audio2txt.android'
     compileSdk 36
@@ -9,9 +13,17 @@ android {
         applicationId 'ru.audio2txt.android'
         minSdk 26
         targetSdk 36
-        versionCode 5
+        versionCode (websiteBundle ? 5 : 6)
         versionName '0.2.2'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+    }
+
+    if (websiteBundle) {
+        bundle {
+            language { enableSplit = false }
+            density { enableSplit = false }
+            abi { enableSplit = false }
+        }
     }
 
     // Only the engine's verified, redistributable runtime goes into assets.
