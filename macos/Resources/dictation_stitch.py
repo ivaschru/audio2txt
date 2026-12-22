@@ -14,14 +14,42 @@ def spelling(text):
     return re.sub(r'[^\w]+', '', text.casefold())
 
 
-def unshared_prefix(previous, current):
+def continues_sentence(text):
+    # A closing quote or bracket belongs to the sentence it closes. No
+    # preceding text means the beginning of the dictation, not a continuation.
+    return bool(text) and not text.rstrip("»”’\"')]}").endswith(('.', '!', '?', '…'))
+
+
+def contextual_initial(left, right, continues, capitalized_hints):
+    # Alignment ignores punctuation everywhere. For casing require the same
+    # intact word and keep the new suffix, e.g. «наш.» + «Наш,» -> «наш,».
+    # Don't transfer casing between differently split or hyphenated words.
+    old = re.fullmatch(r'(\w+)\W*', left)
+    new = re.fullmatch(r'(\w+)(\W*)', right)
+    if not old or not new or old[1].lower() != new[1].lower():
+        return right
+    # Trust a lowercase reading only in a continuing sentence and only
+    # against a plain initial capital. Preserve names already capitalized
+    # in context, acronyms and mixed-case spellings from either decode.
+    if new[1].islower():
+        return old[1] + new[2]
+    if continues and old[1].islower() and new[1].istitle() and new[1] not in capitalized_hints:
+        return old[1] + new[2]
+    return right
+
+
+def split_untimed(previous, current, continues, capitalized_hints):
     # The recognizer can omit timestamps on unusual output. Preserve both
     # strings in that case, removing only a matching suffix and prefix.
     left, right = previous.split(), current.split()
     for count in range(min(len(left), len(right)), 0, -1):
         if [spelling(w) for w in left[-count:]] == [spelling(w) for w in right[:count]]:
-            return ' '.join(left[:-count])
-    return previous
+            prefix = ' '.join(left[:-count])
+            if prefix:
+                continues = continues_sentence(prefix)
+            initial = contextual_initial(left[-count], right[0], continues, capitalized_hints)
+            return prefix, initial + current[len(right[0]):]
+    return previous, current
 
 
 def recover_words(kept, alternatives, overlap_start, overlap_end):
@@ -37,7 +65,7 @@ def recover_words(kept, alternatives, overlap_start, overlap_end):
     return sorted(output, key=lambda word: word['start'])
 
 
-def join_words(previous, current, overlap_start, seam, overlap_end):
+def join_words(previous, current, overlap_start, seam, overlap_end, continues=False, capitalized_hints=()):
     if not previous or not current:
         return previous or current
 
@@ -65,13 +93,24 @@ def join_words(previous, current, overlap_start, seam, overlap_end):
                 right_matches[right_index] = left_index
                 aligned.append((distance, error, left_index, right_index))
         _, _, left_cut, right_cut = min(aligned)
+        # The word before the cut comes from the left (or was already
+        # emitted). The right decode may have started here, or given that
+        # same preceding word different sentence punctuation: «Иван. Мы»
+        # and «Иван, мы» must not produce «Иван. мы».
+        if left_cut:
+            continues = continues_sentence(previous[left_cut - 1]['text'])
+        suffix = current[right_cut:]
+        if right_cut == 0 or (left_matches.get(left_cut - 1) == right_cut - 1 and
+                              continues != continues_sentence(current[right_cut - 1]['text'])):
+            initial = contextual_initial(previous[left_cut]['text'], suffix[0]['text'], continues, capitalized_hints)
+            suffix[0] = dict(suffix[0], text=initial)
         # Matched words must not be reinserted during gap recovery, even when
         # a small shift in their timestamps makes the intervals disjoint.
         alternatives = [word for i, word in enumerate(current[:right_cut])
                         if right_matches.get(i, left_cut) >= left_cut]
         alternatives += [word for i, word in enumerate(previous[left_cut + 1:], left_cut + 1)
                          if left_matches.get(i, -1) < right_cut]
-        return recover_words(previous[:left_cut] + current[right_cut:], alternatives, overlap_start, overlap_end)
+        return recover_words(previous[:left_cut] + suffix, alternatives, overlap_start, overlap_end)
 
     # With no matching word, take the right decode from the first whole word
     # crossing the seam. Move the left boundary back to that word's onset so
@@ -86,10 +125,22 @@ def join_words(previous, current, overlap_start, seam, overlap_end):
 
 
 class DictationStitcher:
-    def __init__(self):
+    def __init__(self, hints=''):
+        # A name may be lowercased in one decode («роман» / «Роман»).
+        # A capitalized hint protects the recognized capital at the join,
+        # without turning a hint into a mandatory spelling replacement.
+        self.capitalized_hints = {word for word in re.findall(r'\w+', hints) if word.istitle()}
         self.next_origin = 0
         self.pending = []
         self.untimed = ''
+        self.continues = False
+
+    def emit(self, text):
+        # Remember only whether the committed prefix ended a sentence. An
+        # empty preview commits nothing and must keep the previous boundary.
+        if text:
+            self.continues = continues_sentence(text)
+        return text
 
     def append(self, result, frames, leading, trailing):
         # A normal pause closes the previous block completely. A nonzero
@@ -100,6 +151,7 @@ class DictationStitcher:
         if not leading:
             self.pending = []
             self.untimed = ''
+            self.continues = False
         text = result.text.strip() if result is not None else ''
         if not leading and not trailing:
             return text
@@ -107,16 +159,20 @@ class DictationStitcher:
         words = timed_words(result, milliseconds(start / RATE), milliseconds(end / RATE)) if text else []
         prefix = ''
         if text and not words:
-            prefix = unshared_prefix(self.untimed or words_text(self.pending), text)
+            prefix, text = split_untimed(self.untimed or words_text(self.pending), text,
+                                         self.continues, self.capitalized_hints)
             self.pending = []
             self.untimed = text if trailing else ''
-            return ' '.join(filter(None, (prefix, '' if trailing else text)))
+            return self.emit(' '.join(filter(None, (prefix, '' if trailing else text))))
         if self.untimed:
-            prefix = unshared_prefix(self.untimed, text)
+            prefix, text = split_untimed(self.untimed, text, self.continues, self.capitalized_hints)
+            if words:
+                words[0]['text'] = text.split(maxsplit=1)[0]
             self.untimed = ''
 
         joined = join_words(self.pending, words, milliseconds(start / RATE),
-                            milliseconds((start + leading / 2) / RATE), milliseconds((start + leading) / RATE))
+                            milliseconds((start + leading / 2) / RATE), milliseconds((start + leading) / RATE),
+                            self.continues, self.capitalized_hints)
         if trailing:
             # Keep only the tail that the next decode can revise. The text
             # returned here can already be pasted into the destination field.
@@ -126,4 +182,4 @@ class DictationStitcher:
             joined = joined[:count]
         else:
             self.pending = []
-        return ' '.join(filter(None, (prefix, words_text(joined))))
+        return self.emit(' '.join(filter(None, (prefix, words_text(joined)))))

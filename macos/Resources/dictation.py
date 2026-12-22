@@ -98,13 +98,16 @@ def run(root):
         request = json.loads(line)
         if "start" in request:
             settings = request["start"]
-            requested = hint_lines(settings.get("hints", ""))
+            hints_text = settings.get("hints", "")
+            requested = hint_lines(hints_text)
             if model is None or requested != hints:
                 # Release the old ONNX sessions before opening new ones.
                 model = None
                 model = configured_recognizer(root, requested)
                 hints = requested
-            stitcher = DictationStitcher()
+            # Sherpa's hints are lowercased. Keep the original spelling for
+            # the join even if only capitalization changed between sessions.
+            stitcher = DictationStitcher(hints_text)
             spelling = Spelling(settings.get("spelling", ""))
             reply(ready=True)
             continue
