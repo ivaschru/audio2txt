@@ -15,6 +15,7 @@ function reset() {
   current = null;
   if (job) {
     release(job);
+    job.detector?.terminate();
     if (job.recorder?.state === "recording") job.recorder.stop();
   }
   worker?.terminate();
@@ -59,9 +60,9 @@ function preload() {
     }
   };
 }
-function prepare(job, hints) {
+function prepare(job, hints, caseHints = hints) {
   if (job !== current) return;
-  if (worker && loadedHints === hints) return;
+  if (worker && loadedHints === caseHints) return;
   // После инициализации словарь зашит в распознаватель. Если он
   // изменился, старый worker больше не подходит для следующей фразы.
   if (worker && loadedHints !== undefined) {
@@ -69,8 +70,8 @@ function prepare(job, hints) {
     worker = null;
   }
   preload();
-  loadedHints = hints;
-  worker.postMessage({hints});
+  loadedHints = caseHints;
+  worker.postMessage({hints, caseHints});
 }
 async function decode(job, blob) {
   if (job !== current) return;
@@ -81,7 +82,19 @@ async function decode(job, blob) {
     const pcm = await context.decodeAudioData(await blob.arrayBuffer());
     if (job !== current) return;
     const samples = pcm.getChannelData(0).slice();
-    worker.postMessage({samples}, [samples.buffer]);
+    // The panel has no native speech detector. Transfer ownership of the
+    // samples to the same Silero worker as Android, then to the warm ASR.
+    // Cancelling the job releases both workers without a late insertion.
+    const detector = job.detector = new Worker("/audio/local-assets/silero.js", {type: "module"});
+    detector.onerror = error => fail(job, "failed", error.message);
+    detector.onmessage = ({data}) => {
+      detector.terminate();
+      job.detector = null;
+      if (job !== current) return;
+      if (data.type === "error") return fail(job, "failed", data.message);
+      worker.postMessage({samples: data.samples, blocks: data.blocks}, [data.samples.buffer]);
+    };
+    detector.postMessage({pcm: samples}, [samples.buffer]);
   } catch (error) { fail(job, "failed", String(error)); }
 }
 
@@ -133,7 +146,7 @@ async function start(press) {
     button.className = "active";
     // Read the snapshot only after permission. Do not expose the original
     // input field, account or spelling rules to the web content process.
-    job.ready = notify("listening").then(hints => prepare(job, hints))
+    job.ready = notify("listening").then(({hotwords, hints}) => prepare(job, hotwords, hints))
       .catch(error => fail(job, "failed", String(error)));
   } catch (error) {
     fail(job, error.name === "NotAllowedError" ? "denied" : "unavailable");

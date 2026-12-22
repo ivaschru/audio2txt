@@ -431,6 +431,25 @@ enum SelfTest {
         // После трёх секунд тишины прежняя речь должна уйти за левый край,
         // хотя сам таймер продолжает учитывать и речь, и тишину.
         let signal = Array(repeating: Float(0.1), count: 4_000)
+        // Deliberately use 341-sample callbacks like a resampled 48 kHz
+        // input. The pause and the final short frame must agree with the
+        // 320-sample Windows and phone fixtures in DictationParity.cjs.
+        var microphone = DictationChunker(streaming: false)
+        let audio = Array(repeating: Float(0.2), count: 940 * 320)
+            + Array(repeating: 0, count: 10 * 320)
+            + Array(repeating: 0.2, count: 50 * 320 + 17)
+        var blocks = [DictationChunk]()
+        audio.withUnsafeBufferPointer { pcm in
+            for i in stride(from: 0, to: pcm.count, by: 341) {
+                blocks += microphone.appendPCM(UnsafeBufferPointer(rebasing: pcm[i...].prefix(341)))
+            }
+        }
+        blocks += microphone.finishPCM()
+        guard blocks.count == 2, blocks[0].samples.count == 302400,
+              blocks[0].trailingOverlap == 24000, blocks[1].leadingOverlap == 24000,
+              blocks[1].samples.elementsEqual(audio[278400...]) else {
+            throw AppError.message("Размер буфера микрофона сдвинул границу диктовки.")
+        }
         var probe = DictationChunker(streaming: false)
         _ = signal.withUnsafeBufferPointer { probe.append($0) }
         guard probe.signalHistory.levels.count == 5,

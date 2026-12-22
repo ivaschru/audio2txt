@@ -91,7 +91,7 @@ final class DictationCapture {
                 }
                 guard status != .error, let channel = output.floatChannelData?[0] else { return }
                 let samples = UnsafeBufferPointer(start: channel, count: Int(output.frameLength))
-                if let chunk = self.chunker.append(samples) { self.emit(chunk) }
+                for chunk in self.chunker.appendPCM(samples) { self.emit(chunk) }
                 if status != .haveData { break }
             } while output.frameLength > 0
         }
@@ -110,7 +110,9 @@ final class DictationCapture {
         engine.stop()
         lock.lock()
         active = false
-        if flush, let tail = chunker.finish() { emit(tail) }
+        if flush {
+            for chunk in chunker.finishPCM() { emit(chunk) }
+        }
         DispatchQueue.main.async(execute: finished)
         lock.unlock()
     }
@@ -171,8 +173,43 @@ struct DictationChunker {
     private var silenceFrames = 0
     private var lastPause: Int?
     private var leadingOverlap = 0
+    private var partial: [Float] = []
 
     init(streaming: Bool) { self.streaming = streaming }
+
+    // The converter's output size depends on the input device. Measure
+    // energy on the same 20 ms grid as Windows and the phone planner,
+    // keeping only the unfinished frame between microphone callbacks.
+    mutating func appendPCM(_ samples: UnsafeBufferPointer<Float>) -> [DictationChunk] {
+        let frame = Self.rate / 50
+        var chunks: [DictationChunk] = []
+        var input = samples[...]
+        if !partial.isEmpty {
+            let count = min(input.count, frame - partial.count)
+            partial.append(contentsOf: input.prefix(count))
+            input = input.dropFirst(count)
+            if partial.count == frame {
+                if let chunk = partial.withUnsafeBufferPointer({ append($0) }) { chunks.append(chunk) }
+                partial.removeAll(keepingCapacity: true)
+            }
+        }
+        while input.count >= frame {
+            if let chunk = append(UnsafeBufferPointer(rebasing: input.prefix(frame))) { chunks.append(chunk) }
+            input = input.dropFirst(frame)
+        }
+        partial.append(contentsOf: input)
+        return chunks
+    }
+
+    mutating func finishPCM() -> [DictationChunk] {
+        // The last partial frame can itself reach a cut. Deliver that
+        // block before flushing its retained overlap, without zero padding.
+        var chunks: [DictationChunk] = []
+        if let chunk = partial.withUnsafeBufferPointer({ append($0) }) { chunks.append(chunk) }
+        partial.removeAll()
+        if let tail = finish() { chunks.append(tail) }
+        return chunks
+    }
 
     mutating func append(_ samples: UnsafeBufferPointer<Float>) -> DictationChunk? {
         guard !samples.isEmpty else { return nil }

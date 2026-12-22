@@ -14,6 +14,7 @@ final class LocalEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
     private static var jobs = 0
     private let speakers: Bool
     private let dictation: Bool
+    private let caseHints: String
     private let inFlight = DispatchGroup()
     private let history: LocalProgressHistory?
     private let duration: TimeInterval?
@@ -38,7 +39,8 @@ final class LocalEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
         let server = try EngineLocalServer(resources: resources, audio: file) { models.asset($0) }
         defer { server.stop() }
         let page = try await server.start()
-        let engine = LocalEngine(speakers: speakers, dictation: dictation, duration: duration, progress: progress)
+        let engine = LocalEngine(speakers: speakers, dictation: dictation, caseHints: dictation ? dictionary.hints : "",
+                                 duration: duration, progress: progress)
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             // Apply exact rules once, after speaker assignment and before
@@ -59,9 +61,10 @@ final class LocalEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
         }
     }
 
-    private init(speakers: Bool, dictation: Bool, duration: TimeInterval?, progress: @escaping (String, Int) -> Void) {
+    private init(speakers: Bool, dictation: Bool, caseHints: String, duration: TimeInterval?, progress: @escaping (String, Int) -> Void) {
         self.speakers = speakers
         self.dictation = dictation
+        self.caseHints = caseHints
         self.progress = progress
         self.duration = duration
         // Профиль пополняют только обычные записи библиотеки. Диктовка
@@ -129,9 +132,9 @@ final class LocalEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
             #endif
             // Время передаём отдельными аргументами WebKit. Оно не входит
             // в расшифровку и не отправляется вместе с ней при синхронизации.
-            view?.callAsyncJavaScript("window.runAudio2TXT(speakers, dictation, requireNative, history, duration);",
+            view?.callAsyncJavaScript("window.runAudio2TXT(speakers, dictation, requireNative, history, duration, caseHints);",
                 arguments: ["speakers": speakers, "dictation": dictation, "requireNative": requireNative,
-                            "history": history?.samples ?? [:], "duration": duration ?? 0],
+                            "history": history?.samples ?? [:], "duration": duration ?? 0, "caseHints": caseHints],
                 in: nil, in: .page) { [weak self] result in
                 if case .failure(let error) = result { self?.complete(.failure(error)) }
             }

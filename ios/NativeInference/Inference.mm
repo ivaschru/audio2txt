@@ -6,6 +6,7 @@
 #include "NemotronLinear.hpp"
 #endif
 #import "Inference.h"
+#import <JavaScriptCore/JavaScriptCore.h>
 #include "DictationVAD.hpp"
 #include "../../macos/NativeInference/SpeechHints.hpp"
 #include <onnxruntime_cxx_api.h>
@@ -310,6 +311,7 @@ void Audio2TXTInstallInferenceForJob(WKUserContentController *controller, NSURL 
     Speech _speech;
     std::unique_ptr<audio2txt::DictationVAD> _vad;
     NSString *_hints;
+    JSValue *_dictation;
 }
 
 - (instancetype)initWithEncoderStages:(NSArray *)stages {
@@ -325,7 +327,7 @@ void Audio2TXTInstallInferenceForJob(WKUserContentController *controller, NSURL 
 }
 
 - (NSString *)recognize:(NSData *)pcm models:(NSURL *)models hints:(NSString *)hints
-                  error:(NSError **)error {
+              caseHints:(NSString *)caseHints error:(NSError **)error {
     try {
         if (!_vad) {
             NSURL *url = [NSBundle.mainBundle URLForResource:@"silero_vad" withExtension:@"onnx"
@@ -340,37 +342,61 @@ void Audio2TXTInstallInferenceForJob(WKUserContentController *controller, NSURL 
             _speech.model = nullptr;
             _hints = [hints copy];
         }
+        // Use the keyboard's signed planner and stitcher without a WebView.
+        // Only 50 energies per second and Sherpa metadata cross into JSCore.
+        // Keep model weights and PCM in the native process. The module is
+        // reusable, while pending words and case hints belong to one phrase.
+        if (!_dictation) {
+            NSURL *url = [NSBundle.mainBundle URLForResource:@"dictation" withExtension:@"js"
+                                                subdirectory:@"PortableEngine"];
+            NSString *source = url ? [NSString stringWithContentsOfURL:url encoding:NSUTF8StringEncoding
+                                                                 error:nullptr] : nil;
+            JSContext *context = [[JSContext alloc] init];
+            if (source) [context evaluateScript:source withSourceURL:url];
+            if (!source || context.exception || context[@"Audio2TXTDictation"].isUndefined)
+                throw std::runtime_error("Не удалось загрузить обработчик диктовки.");
+            _dictation = context[@"Audio2TXTDictation"];
+        }
         const float *samples = static_cast<const float *>(pcm.bytes);
         const size_t total = pcm.length / sizeof(float);
-        NSMutableArray<NSString *> *parts = [NSMutableArray array];
-        for (size_t start = 0; start < total;) {
+        NSMutableArray *energy = [NSMutableArray arrayWithCapacity:(total + 319) / 320];
+        for (size_t at = 0; at < total; at += 320) {
+            const size_t end = std::min(total, at + 320);
+            float sum = 0;
+            for (size_t i = at; i < end; i++) sum += samples[i] * samples[i];
+            [energy addObject:@(sum / (end - at))];
+        }
+        NSArray *blocks = [[_dictation invokeMethod:@"plan" withArguments:@[energy, @(total)]] toArray];
+        JSValue *session = [_dictation[@"Session"] constructWithArguments:@[caseHints]];
+        if (!blocks || !session || _dictation.context.exception)
+            throw std::runtime_error("Не удалось разделить диктовку на фрагменты.");
+        for (NSDictionary *chunk in blocks) {
             @autoreleasepool {
-                // Match nextCut in worker-pcm-v3.js. Preserve the tail after
-                // the quietest 20 ms window, including a partial last word.
-                size_t count = total - start;
-                if (count > 22 * 16000) {
-                    float best = INFINITY;
-                    for (size_t offset = 16 * 16000; offset < 22 * 16000; offset += 320) {
-                        float energy = 0;
-                        for (size_t i = 0; i < 320; i++) energy += std::abs(samples[start + offset + i]);
-                        if (energy < best) { best = energy; count = offset + 320; }
-                    }
-                }
+                const size_t start = [chunk[@"start"] unsignedIntegerValue];
+                const size_t end = [chunk[@"end"] unsignedIntegerValue];
+                // These offsets select a raw buffer, not a bounds-checked
+                // array. Reject invalid metadata before pointer arithmetic.
+                if (start >= end || end > total)
+                    throw std::runtime_error("Некорректные границы фрагмента диктовки.");
+                const size_t count = end - start;
                 const float *block = samples + start;
-                start += count;
-                if (!_vad->containsSpeech(block, count)) continue;
-                NSMutableData *input = [NSMutableData dataWithBytes:block length:count * sizeof(float)];
-                if (count < 4000) input.length = 4000 * sizeof(float);
-                NSString *raw = _speech.run(models, input, hints);
-                NSDictionary *result = [NSJSONSerialization JSONObjectWithData:[raw dataUsingEncoding:NSUTF8StringEncoding]
-                                                                        options:0 error:nullptr];
-                if (![result[@"text"] isKindOfClass:NSString.class])
-                    throw std::runtime_error("Не удалось прочитать результат диктовки.");
-                NSString *part = [result[@"text"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-                if (part.length) [parts addObject:part];
+                NSDictionary *result = @{};
+                if (count > [chunk[@"leading"] unsignedIntegerValue] && _vad->containsSpeech(block, count)) {
+                    NSMutableData *input = [NSMutableData dataWithBytes:block length:count * sizeof(float)];
+                    if (count < 4000) input.length = 4000 * sizeof(float);
+                    NSString *raw = _speech.run(models, input, hints);
+                    result = [NSJSONSerialization JSONObjectWithData:[raw dataUsingEncoding:NSUTF8StringEncoding]
+                                                             options:0 error:nullptr];
+                    if (![result[@"text"] isKindOfClass:NSString.class])
+                        throw std::runtime_error("Не удалось прочитать результат диктовки.");
+                }
+                // A silent tail still commits the preceding overlap.
+                [session invokeMethod:@"append" withArguments:@[chunk, result]];
+                if (_dictation.context.exception)
+                    throw std::runtime_error("Не удалось соединить фрагменты диктовки.");
             }
         }
-        return [parts componentsJoinedByString:@" "];
+        return [[[session[@"cues"] toArray] valueForKey:@"text"] componentsJoinedByString:@" "];
     } catch (const std::exception &e) {
         if (error) *error = [NSError errorWithDomain:@"Audio2TXT.Dictation" code:1
                               userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithUTF8String:e.what()]}];

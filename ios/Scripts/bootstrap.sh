@@ -58,7 +58,12 @@ for wasm in "$engine"/*/*.wasm; do
 done
 cp "$source/macos/NativeInference/graphs/"{gigaam-weight-only,nemotron-apple}.onnx "$engine/"
 cp "$source/macos/Resources/silero-LICENSE" "$engine/"
-cp "$repo/shared/transcription/dictation/"{bpe.vocab,GigaAM.LICENSE} "$engine/"
+cp "$repo/shared/transcription/dictation/"{bpe.vocab,GigaAM.LICENSE,dictation.js,dictation-worker.js,silero.js} "$engine/"
+# The keyboard uses the same Silero front end as Android. Its ORT binary
+# and module loader are already pinned under diarizer/ in the engine.
+take_file "$mac/.build/ort.wasm.min.mjs" \
+    https://cdn.jsdelivr.net/npm/onnxruntime-web@1.30.0/dist/ort.wasm.min.mjs \
+    "$engine/ort.wasm.min.mjs" 219e6a1fc8a9938268d18efca3c91d310bd2f4a59bbd13744df5b2b7fc6cee3b
 # Оставляем сведения об авторах, лицензиях и изменениях графов в самом
 # приложении. Общий документ ссылается на лицензию в дереве исходников Mac.
 sed -e 's/на Mac используется/на iPhone используется/g' \

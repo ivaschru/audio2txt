@@ -23,5 +23,6 @@ void Audio2TXTInstallInferenceForJob(WKUserContentController * _Nonnull controll
 // энкодер. Остальные этапы диктовки общие с обычным распознавателем.
 - (instancetype _Nonnull)initWithEncoderStages:(NSArray * _Nonnull)stages;
 - (NSString * _Nullable)recognize:(NSData * _Nonnull)pcm models:(NSURL * _Nonnull)models
-                             hints:(NSString * _Nonnull)hints error:(NSError * _Nullable * _Nullable)error;
+                             hints:(NSString * _Nonnull)hints caseHints:(NSString * _Nonnull)caseHints
+                             error:(NSError * _Nullable * _Nullable)error;
 @end

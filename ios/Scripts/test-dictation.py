@@ -21,7 +21,7 @@ from pathlib import Path
 
 RATE = 16_000
 CASES = {"silence", "noise", "okay-en", "okay-ru", "phrase", "noise-last", "noise-first", "dictionary"}
-BOUNDARY_MS = 16_020
+BOUNDARY_MS = 19_000
 
 
 def generate(folder):
@@ -46,10 +46,11 @@ def generate(folder):
     # Тот же шум, на котором GigaAM без детектора возвращал ложное «Okay».
     noise = np.random.default_rng(42).normal(0, 0.009, RATE).astype(np.float32)
     phrase = say("Milena", "Это проверка диктовки.")
-    # Общий worker выбирает первое самое тихое окно 20 мс после 16 секунд,
-    # если вход длиннее 22 секунд. По обе стороны границы помещаем разные
-    # блоки, чтобы проверить сброс Silero и сохранение исходного таймкода.
+    # При 20 с диктовка ищет паузу с 18-й секунды. Перед фразой
+    # оставляем 400 мс тишины с серединой на 19 с. Второй блок
+    # захватит 1,5 с контекста и должен сохранить исходный таймкод.
     boundary = BOUNDARY_MS * RATE // 1000
+    noise_end = boundary - RATE // 5
     samples = {
         "silence": np.zeros(RATE, dtype=np.float32),
         "noise": noise,
@@ -58,7 +59,7 @@ def generate(folder):
         "phrase": phrase,
         "dictionary": say("Milena", "Открой Трелио и найди задачу."),
         "noise-last": np.concatenate((np.pad(phrase, (0, boundary - len(phrase))), np.tile(noise, 6))),
-        "noise-first": np.concatenate((np.tile(noise, 16), np.zeros(boundary - 16 * RATE),
+        "noise-first": np.concatenate((np.resize(noise, noise_end), np.zeros(2 * RATE // 5),
                                        phrase, np.zeros(6 * RATE))),
     }
     folder.mkdir(parents=True, exist_ok=True)

@@ -1,14 +1,15 @@
 "use strict";
-// The bundled Audio2TXT worker owns PCM chunking, pause boundaries and
-// GigaAM decoding. Keep that code unchanged for ordinary transcriptions.
-importScripts("./worker-pcm-v3.js", "./giga-gpu.js");
+// Reuse the bundled GigaAM decoder. Dictation has its own overlapping
+// windows, separate from the non-overlapping recording transcription.
+importScripts("./worker-pcm-v3.js", "./dictation.js", "./giga-gpu.js");
 
 // The native BPE loader creates threads unavailable to the single-thread
 // WebAssembly build. Merge the same vocabulary pairs in score order here.
 // Represent each model ID by one private-use character for Sherpa's
 // single-character tokenizer. Only the in-memory string table changes.
 // The acoustic model, blank ID, beam search and contextual bias stay intact.
-let restore = text => text;
+let restore = token => token;
+let caseHints = "";
 function encodeHints(vocab, tokens, hints) {
   const scores = new Map(vocab.trim().split("\n").map(line => {
     const [word, score] = line.split("\t");
@@ -42,7 +43,7 @@ function encodeHints(vocab, tokens, hints) {
     // Other lines remain valid, as do the user's exact spelling rules.
     if (phrase.every(Boolean)) lines.push(phrase.join(""));
   }
-  restore = text => Array.from(text, c => pieces.get(c) ?? c).join("").replaceAll("▁", " ").trim();
+  restore = text => Array.from(text, c => pieces.get(c) ?? c).join("").replaceAll("▁", " ");
   return {tokens: table.join("\n") + "\n", hints: lines.join("\n")};
 }
 
@@ -152,9 +153,8 @@ async function preparePhrase() {
     return null;
   }
 
-  // Порт – штатная точка подключения платформенного распознавания
-  // в transcribe. Не дублируем разбиение по паузам и не задаём предел
-  // для всей фразы. Следующий блок начинается после ответа на предыдущий.
+  // Соседние блоки передаются последовательно в один порт. При потере
+  // устройства повторяем только текущий блок, сохраняя контекст склейки.
   const channel = new MessageChannel();
   const decode = async samples => {
     if (!gpu) return decodePortable(samples);
@@ -201,13 +201,22 @@ const failed = error => self.postMessage({type: "failed", reason: String(error)}
 ready.catch(failed);
 self.onmessage = async ({data}) => {
   if ("hints" in data) {
+    caseHints = data.caseHints ?? data.hints;
     provideHints(data.hints);
     return;
   }
   try {
     const inference = await ready;
     progress("decoding");
-    const {document} = await transcribe(data.samples, data.samples.length, false, null, inference);
-    self.postMessage({type: "result", text: document.cues.map(cue => restore(cue.text)).join(" ").trim()});
+    const decode = async samples => {
+      const result = inference ? await Audio2TXTPCM.infer(inference, {kind: "speech", samples}) : decodePortable(samples);
+      // A BPE hint replaces model pieces with private-use characters. Undo
+      // that mapping on both text and tokens BEFORE aligning the streams.
+      // Leading spaces in tokens delimit words and must not be trimmed.
+      return {...result, text: restore(result.text).trim(), tokens: result.tokens?.map(restore)};
+    };
+    const document = await Audio2TXTDictation.transcribe(data.samples, data.samples.length, caseHints,
+      decode, (loaded, total) => progress("Распознаю речь", loaded, total), data.blocks);
+    self.postMessage({type: "result", text: document.cues.map(cue => cue.text).join(" ")});
   } catch (error) { failed(error); }
 };

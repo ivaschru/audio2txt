@@ -31,6 +31,9 @@ def prepareEngine = tasks.register('prepareEngine', Exec) {
     commandLine 'python3', 'scripts/prepare_engine.py'
     inputs.files rootProject.file('scripts/prepare_engine.py'), rootProject.file('scripts/engine.sha256')
     inputs.files rootProject.file('../shared/transcription/dictation/bpe.vocab'),
+        rootProject.file('../shared/transcription/dictation/dictation.js'),
+        rootProject.file('../shared/transcription/dictation/dictation-worker.js'),
+        rootProject.file('../shared/transcription/dictation/silero.js'),
         rootProject.file('../shared/transcription/dictation/GigaAM.LICENSE'),
         rootProject.file('../shared/transcription/portable-engine/runtime/sherpa-onnx.LICENSE.txt'),
         rootProject.file('../shared/transcription/portable-engine/runtime/onnxruntime.LICENSE'),

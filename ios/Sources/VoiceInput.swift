@@ -96,17 +96,18 @@ actor PhraseDecoder {
     }
     #endif
 
-    private func recognize(_ pcm: Data, hints: String) throws -> String {
+    private func recognize(_ pcm: Data, dictionary: TranscriptionDictionary) throws -> String {
+        let hints = dictionary.hotwords
         let models = ModelStore().root
         #if AUDIO2TXT_KEYBOARD_BENCH
         usedCoreML = false
         #endif
         #if AUDIO2TXT_KEYBOARD_COREML || AUDIO2TXT_KEYBOARD_BENCH
         // Форма энкодера фиксирована – 256 кадров по 10 мс. Для длинной
-        // фразы сохраняем исходный контекст целиком, без обрезки и склейки.
+        // фразы используем обычный движок с перекрытием соседних блоков.
         // Если подготовка ещё идёт, не задерживаем пользователя ради неё.
         if pcm.count <= 40_000 * MemoryLayout<Float>.size, let accelerated,
-           let text = try? accelerated.recognize(pcm, models: models, hints: hints),
+           let text = try? accelerated.recognize(pcm, models: models, hints: hints, caseHints: dictionary.hints),
            !text.isEmpty {
             #if AUDIO2TXT_KEYBOARD_BENCH
             usedCoreML = true
@@ -115,12 +116,12 @@ actor PhraseDecoder {
         }
         try Task.checkCancellation()
         #endif
-        return try recognizer.recognize(pcm, models: models, hints: hints)
+        return try recognizer.recognize(pcm, models: models, hints: hints, caseHints: dictionary.hints)
     }
 
     func decode(_ pcm: Data, dictionary: TranscriptionDictionary) throws -> String {
         try Task.checkCancellation()
-        let text = try recognize(pcm, hints: dictionary.hotwords)
+        let text = try recognize(pcm, dictionary: dictionary)
         try Task.checkCancellation()
         let cue = Transcript.Cue(start: 0, end: pcm.count / 64, speaker: nil, text: text)
         let document = dictionary.apply(to: Transcript(speakers: [:], cues: [cue]), distinguishSpeakers: false)
@@ -364,14 +365,14 @@ private final class PanelSmoke: NSObject, WKScriptMessageHandlerWithReply {
         switch body?["type"] {
         case "ready": loaded = true
         case "starting", "decoding", "idle": break
-        case "listening": replyHandler(hints, nil); return
+        case "listening": replyHandler(["hotwords": hints, "hints": hints], nil); return
         case "result": answer = body?["text"]
         default: answer = "Ошибка панели " + (body?["text"] ?? "")
         }
         replyHandler(nil, nil)
     }
 
-    func run(_ files: DictationChannel, wav: URL) async throws {
+    func run(_ files: DictationChannel, wav: URL, expected: String = "проверка") async throws {
         let server = try files.makeServer(app: Bundle.main.bundleURL)
         defer { server.stop() }
         let url = try await server.start()
@@ -541,7 +542,7 @@ private final class PanelSmoke: NSObject, WKScriptMessageHandlerWithReply {
             #if AUDIO2TXT_KEYBOARD_BENCH
             KeyboardBenchmark.log("web \(index) \(KeyboardBenchmark.ms(start)) ms")
             #endif
-            guard answer?.lowercased().contains("проверка") == true else {
+            guard answer?.contains(expected) == true else {
                 let stage = try await view.evaluateJavaScript("window.stage") as? String
                 throw AppError.message("GigaAM в панели " + hints + " – " + (answer ?? stage ?? "нет ответа"))
             }
@@ -703,6 +704,22 @@ extension VoiceInput {
             buffer.append(pcm)
             let bytes = try buffer.finish()
             let decoder = PhraseDecoder()
+            // Optional long regression fixture. Exercise both the bundled
+            // keyboard and the app's native JSCore path on the same PCM.
+            // A case-insensitive comparison would hide the original bug.
+            let long = directory.appending(path: "long-dictation.wav")
+            if FileManager.default.fileExists(atPath: long.path) {
+                let expected = "поддерживает наш навык"
+                try await PanelSmoke().run(files, wav: long, expected: expected)
+                let audio = try AVAudioFile(forReading: long)
+                let segment = AVAudioPCMBuffer(pcmFormat: audio.processingFormat,
+                                                frameCapacity: AVAudioFrameCount(audio.length))!
+                try audio.read(into: segment)
+                let source = Data(bytes: segment.floatChannelData![0],
+                                  count: Int(segment.frameLength) * MemoryLayout<Float>.size)
+                let text = try await decoder.decode(source, dictionary: .empty)
+                guard text.contains(expected) else { throw AppError.message("Склейка диктовки – " + text) }
+            }
             let fixed = try await decoder.decode(bytes, dictionary: .init(hints: "", spelling: "проверка = ТЕСТ"))
             guard fixed.contains("ТЕСТ") else { throw AppError.message("Ошибка словаря – " + fixed) }
             do {

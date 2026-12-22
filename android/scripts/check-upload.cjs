@@ -55,11 +55,50 @@ async function checkDictionaryBridge(page) {
     assert.equal(result.calls,3);
 }
 
+// A sustained signal forces a 3 second overlap at 21.5 seconds. Keep the
+// real planner, PCM reader, dictation worker and bridge. Substitute only
+// the model responses so this test needs no microphone or GigaAM weights.
+async function checkDictation(page) {
+    await page.route("**/silero.js", route=>route.fulfill({
+        contentType:"text/javascript",
+        body:`import "./dictation.js";
+            import "./pcm.js";
+            self.onmessage = async ({data:{pcm}})=>{
+                const blocks = await Audio2TXTDictation.windows(pcm, pcm.size/2);
+                for (const block of blocks) block.speech = true;
+                postMessage({type:"result",blocks});
+            };`
+    }));
+    const results = await page.evaluate(async ()=>{
+        const outputs = [];
+        for (const hints of ["", "Роман Иванов"]) {
+            const lengths = [];
+            const name = hints ? "роман" : "наш";
+            AndroidEngine.recognizeSpeech = raw=>{
+                lengths.push(atob(raw).length/4);
+                const result = lengths.length === 1
+                    ? {text:"Это "+name, tokens:["Это"," "+name], timestamps:[18,20]}
+                    : {text:hints?"Роман Иванов.":"Наш навык.", tokens:hints?["Роман"," Иванов."]:["Наш"," навык."], timestamps:[1.5,3.5]};
+                return JSON.stringify({result});
+            };
+            await runAudio2TXT(false,true,true,hints);
+            outputs.push({lengths,reply:messages.at(-1)});
+        }
+        return outputs;
+    });
+    for (const [i,{lengths,reply}] of results.entries()) {
+        assert.equal(reply.type,"result",reply.message);
+        assert.deepEqual(lengths,[344000,72000]);
+        assert.equal(reply.document.cues.map(c=>c.text).join(" "),i?"Это Роман Иванов.":"Это наш навык.");
+    }
+}
+
 async function main() {
     let source = video([440,1320]);
     const server = http.createServer((request,response)=>{
         const types={"index.html":"text/html","host.js":"text/javascript","prepare.js":"text/javascript",
             "worker-pcm-v3.js":"text/javascript","model-cache-v2.js":"text/javascript","pcm.js":"text/javascript",
+            "dictation.js":"text/javascript","dictation-worker.js":"text/javascript",
             "decoder/portable-normalize.mjs":"text/javascript","decoder/ffmpeg-core.js":"text/javascript",
             "decoder/ffmpeg-core.wasm":"application/wasm"};
         const key = request.url.slice(prefix.length);
@@ -94,11 +133,14 @@ async function main() {
             if (pcm.readInt16LE(i-2)<=0 && pcm.readInt16LE(i)>0) positive++;
         assert(Math.abs(positive-440)<3,"Не выбрана первая дорожка: "+positive);
         await checkDictionaryBridge(page);
+        source = execFileSync("ffmpeg",["-loglevel","error","-f","lavfi","-i","sine=frequency=440:duration=23",
+            "-ar","16000","-f","wav","pipe:1"]);
+        await checkDictation(page);
         source = video([]);
         const silent = await run();
         assert.equal(silent.at(-1).type,"error");
         assert(!silent.some(m=>m.type==="pcm"));
-        console.log("Проверены первая аудиодорожка ("+positive+" Гц), передача подсказок и видео без звука");
+        console.log("Проверены первая аудиодорожка ("+positive+" Гц), подсказки, склейка диктовки и видео без звука");
     } finally {
         await browser?.close();
         server.close();

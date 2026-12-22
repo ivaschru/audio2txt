@@ -287,7 +287,7 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
             snapshot = dictionary
             editKey.showCancel(true)
             status.text = "Говорите…"
-            replyHandler(dictionary.hotwords, nil)
+            replyHandler(["hotwords": dictionary.hotwords, "hints": dictionary.hints], nil)
             return
         }
         replyHandler(nil, nil)

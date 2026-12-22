@@ -23,4 +23,5 @@ node Tests/normalize-smoke.mjs "$engine/decoder"
 node Tests/progress-smoke.mjs
 
 python3 -B Tests/DictationStitchSmoke.py
+python3 -B Tests/DictationParity.py
 python3 -B Tests/ModelDownloadSmoke.py

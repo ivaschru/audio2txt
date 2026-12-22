@@ -73,8 +73,8 @@ function progress(label, percent) {
   bridge.postMessage({type: "progress", label, percent});
 }
 
-async function recognize(pcm, speakers, meter, dictation) {
-  const asr = new Worker(assets + "worker-pcm-v3.js");
+async function recognize(pcm, speakers, meter, dictation, caseHints) {
+  const asr = new Worker(assets + (dictation ? "dictation-worker.js" : "worker-pcm-v3.js"));
   const diarizer = speakers ? new Worker(assets + "diarizer/worker-pcm-v3.js", {type: "module"}) : null;
   // Оба обработчика читают один PCM. Учитываем только их счётчики аудио.
   // События загрузки файлов модели тоже содержат loaded и total, но в байтах.
@@ -87,7 +87,7 @@ async function recognize(pcm, speakers, meter, dictation) {
   }
   try {
     const [draft, activity] = await Promise.all([
-      pass(asr, {pcm, diarize: speakers}, "speech", "Распознаю речь"),
+      pass(asr, dictation ? {pcm, caseHints} : {pcm, diarize: speakers}, "speech", "Распознаю речь"),
       diarizer && pass(diarizer, {pcm, turnsOnly: true}, "voices", "Размечаю говорящих")
         .finally(() => diarizer.terminate()),
     ]);
@@ -129,7 +129,7 @@ async function recognize(pcm, speakers, meter, dictation) {
   }
 }
 
-window.runAudio2TXT = async (speakers, dictation = false, requireNative = false, history = {}, duration = 0) => {
+window.runAudio2TXT = async (speakers, dictation = false, requireNative = false, history = {}, duration = 0, caseHints = "") => {
   try {
     // У старых прототипов остаётся WebAssembly. В актуальной сборке
     // отсутствие обработчика означало бы обход Silero и другого графа.
@@ -145,7 +145,7 @@ window.runAudio2TXT = async (speakers, dictation = false, requireNative = false,
       // Mono s16 at 16 kHz gives 32 bytes per millisecond. Preserve the
       // decoder's end time even when container metadata rounds it differently.
       meter.prepared(pcm.size / 32000);
-      document = await recognize(pcm, speakers, meter, dictation);
+      document = await recognize(pcm, speakers && !dictation, meter, dictation, caseHints);
       document.duration_ms = Math.round(pcm.size / 32);
       timing = meter.finish();
     } finally {
