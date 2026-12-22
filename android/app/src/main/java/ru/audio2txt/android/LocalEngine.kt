@@ -102,7 +102,11 @@ class LocalEngine(private val app: Context, private val models: Models) {
         val hotwords = dictionary.hotwords
         val native = if (hotwords.isNotEmpty()) NativeDictation(app, models, hotwords) else null
         try {
-            return execute(file, "window.runAudio2TXT($speakers,$dictation,${native != null})", report, native = native, phrase = phrase) { msg ->
+            // Декодер получает нормализованные слова, а склейке нужен исходный
+            // регистр имён. Передаём его строкой JSON только при диктовке.
+            val hints = if (dictation) ",${JSONObject.quote(dictionary.hints)}" else ""
+            val command = "window.runAudio2TXT($speakers,$dictation,${native != null}$hints)"
+            return execute(file, command, report, native = native, phrase = phrase) { msg ->
                 val doc = msg.getJSONObject("document")
                 // Замены выполняются на потоке моста один раз после сборки
                 // всех фрагментов, когда уже известны границы говорящих.

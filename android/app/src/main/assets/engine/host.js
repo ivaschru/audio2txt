@@ -64,7 +64,7 @@ async function speech(asr, input, useNativeSpeech, report, transfer = []) {
   finally { port1.close(); }
 }
 
-async function recognize(pcm, speakers, useNativeSpeech) {
+async function recognize(pcm, speakers, useNativeSpeech, dictation) {
   // Avoid overlapping the large WASM initializations on low-memory phones.
   // Nemotron reads the full PCM and releases its heap before GigaAM starts.
   let activity;
@@ -76,10 +76,13 @@ async function recognize(pcm, speakers, useNativeSpeech) {
   const start = speakers ? 31 : 9;
   const span = speakers ? 49 : 90;
   progress("Распознавание речи", start);
-  const asr = new Worker(assets + "worker-pcm-v3.js");
+  // Only dictation has a Silero plan. Recordings keep the original
+  // segmentation even with speakers disabled or a dictionary enabled.
+  const asr = new Worker(assets + (dictation ? "dictation-worker.js" : "worker-pcm-v3.js"));
+  const input = dictation ? {pcm, ...dictation} : {pcm,diarize:speakers};
   workers.add(asr);
   try {
-    const draft = await speech(asr, {pcm,diarize:speakers}, useNativeSpeech, m => {
+    const draft = await speech(asr, input, useNativeSpeech, m => {
       const part = m.label === "Распознаю речь" ? .15 + .85 * ratio(m) : .15 * ratio(m);
       progress("Распознавание речи", start + span * part);
     });
@@ -109,18 +112,20 @@ async function recognize(pcm, speakers, useNativeSpeech) {
   } finally { asr.terminate(); workers.delete(asr); }
 }
 
-window.runAudio2TXT = async (speakers, dictation, useNativeSpeech = false) => {
+window.runAudio2TXT = async (speakers, dictation, useNativeSpeech = false, caseHints = "") => {
   let response;
   try {
     progress("Подготовка аудио", 1);
     const {pcm} = await once("prepare.js",{url:new URL("recording",location.href).href,memory:dictation},
       m => progress("Подготовка аудио", 1 + 6 * ratio(m)));
+    let plan;
     if (dictation) {
       progress("Проверка речи", 8);
-      const {speech} = await once("silero.js", {pcm});
-      if (!speech) throw Error("Речь не обнаружена. Попробуйте продиктовать ещё раз.");
+      const {blocks} = await once("silero.js", {pcm});
+      if (!blocks.some(block => block.speech)) throw Error("Речь не обнаружена. Попробуйте продиктовать ещё раз.");
+      plan = {blocks, caseHints};
     }
-    const document = await recognize(pcm, speakers && !dictation, useNativeSpeech);
+    const document = await recognize(pcm, speakers && !dictation, useNativeSpeech, plan);
     document.duration_ms = Math.round(pcm.size / 32);
     response = {type:"result", document};
   } catch (e) {

@@ -68,7 +68,7 @@ if __name__ == "__main__":
     # Only jobs with hints use the checked native ASR library instead.
     prepare("sherpa-onnx.aar", "f6c225258b8528ab7537ff92fbb452df4c68d31632c19f45c8ddb9b56eea238d", NATIVE)
     shared = ROOT.parent / "shared/transcription"
-    for name in ("bpe.vocab", "GigaAM.LICENSE"):
+    for name in ("bpe.vocab", "GigaAM.LICENSE", "dictation.js", "dictation-worker.js", "silero.js"):
         shutil.copyfile(shared / "dictation" / name, OUT / name)
     for name in ("sherpa-onnx.LICENSE.txt", "onnxruntime.LICENSE", "onnxruntime.ThirdPartyNotices.txt"):
         shutil.copyfile(shared / "portable-engine/runtime" / name, OUT / name)
