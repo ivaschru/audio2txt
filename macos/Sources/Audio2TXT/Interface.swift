@@ -85,6 +85,7 @@ struct Brand: View {
 @MainActor
 final class MainWindowNavigation: ObservableObject {
     @Published var showsSettings = false
+    @Published var showsCapturePanel = false
 }
 
 struct MainWindowView: View {
@@ -97,10 +98,11 @@ struct MainWindowView: View {
     let restart: () -> Void
     let openSettings: () -> Void
     let backToLibrary: () -> Void
+    let toggleCapturePanel: () -> Void
     let checkForUpdates: () -> Void
     @State private var restartAfterRecordingSetup = false
 
-    var body: some View {
+    private var pages: some View {
         ZStack {
             // Preserve the actual library tree so the split width, transcript
             // editor and scroll offsets survive a round trip through settings.
@@ -116,6 +118,23 @@ struct MainWindowView: View {
                              backToLibrary: backToLibrary, returnToSettings: openSettings)
             }
         }
+    }
+
+    var body: some View {
+        // Нижняя строка остаётся на месте при переходе в настройки. Она
+        // занимает собственную высоту и не перекрывает плеер или текст.
+        VStack(spacing: 0) {
+            pages
+            if model.isRecording {
+                Divider()
+                RecordingBar(panelVisible: navigation.showsCapturePanel,
+                             saving: model.recordingStoppedAt != nil, percent: model.recordingSavePercent,
+                             elapsed: model.recordingElapsed(at:), togglePanel: toggleCapturePanel,
+                             stop: { Task { await model.stopRecording() } })
+                    .environment(\.audioTextScale, model.textScale)
+            }
+        }
+        .frame(minWidth: 820, minHeight: 540)
         // These window-level presentations may be triggered by either page
         // or by capture and network work while the menu bar is the only UI.
         .sheet(isPresented: $model.showRecordingSetup, onDismiss: {
@@ -179,7 +198,6 @@ struct LibraryView: View {
         .background(paper)
         .foregroundStyle(ink)
         .tint(accent)
-        .frame(minWidth: 820, minHeight: 540)
         .onChange(of: model.selected, initial: true) { _, selected in
             // A sidebar context menu can rename a different row. Its draft
             // belongs to the new selection and must survive the transition.
@@ -201,18 +219,16 @@ struct LibraryView: View {
             detail(item).id(item.id)
         } else {
             ContentUnavailableView {
-                Label("Пока нет записей", systemImage: "waveform")
+                Label(model.isRecording ? "Запись на Mac" : "Пока нет записей", systemImage: "waveform")
             } description: {
-                Text("Запишите звук Mac и микрофона или добавьте аудио- или видеофайл.")
+                Text(model.isRecording ? "Запись появится здесь после сохранения." :
+                    "Запишите звук Mac и микрофона или добавьте аудио- или видеофайл.")
             } actions: {
-                Button(model.isRecording ? "Остановить запись" : "Старт записи") {
-                    Task {
-                        if model.isRecording { await model.stopRecording() }
-                        else { await model.startRecording() }
-                    }
+                if !model.isRecording {
+                    Button("Старт записи") { Task { await model.startRecording() } }
+                        .buttonStyle(ActionButtonStyle(.primary))
+                        .disabled(model.captureBusy)
                 }
-                .buttonStyle(ActionButtonStyle(.primary))
-                .disabled(model.captureBusy)
             }
         }
     }
@@ -1485,20 +1501,11 @@ private struct UpdatesSettings: View {
     }
 }
 
-final class DictationBadgeHostingView: NSHostingView<DictationBadge> {
-    // Begin dragging on the first click even while the destination app is active.
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-}
-
 struct DictationBadge: View {
     struct RecoveryActions {
         let copy: () -> Void
         let dismiss: () -> Void
     }
-
-    // В той же полосе находится либо живая волна, либо кнопки восстановления.
-    // Верхнюю строку можно перетаскивать даже после неудачной вставки.
-    static func actionAreaHeight(_ scale: AudioTextScale) -> CGFloat { scale.size(34) + 8 }
 
     let phase: Dictation.Phase
     let feedback: String?
@@ -1518,10 +1525,12 @@ struct DictationBadge: View {
                     HStack(spacing: 4) {
                         Button("Скопировать", systemImage: "doc.on.doc", action: recovery.copy)
                             .buttonStyle(ActionButtonStyle(.secondary))
+                            .background(PanelActionArea())
                             .accessibilityLabel("Скопировать невставленный текст")
                         Spacer(minLength: 0)
                         Button(action: recovery.dismiss) { Image(systemName: "xmark") }
                             .buttonStyle(ActionButtonStyle(.icon))
+                            .background(PanelActionArea())
                             .accessibilityLabel("Закрыть уведомление")
                     }
                 }
@@ -1592,6 +1601,64 @@ private struct DictationWave: View {
     }
 }
 
+// Оба таймера читают одно и то же время начала и остановки из Library.
+// Скрытие мини-окна не сбрасывает отсчёт. Пока дорожки сохраняются,
+// TimelineView остаётся в иерархии и показывает итоговую длительность.
+private struct CaptureTimer: View {
+    let elapsed: (Date) -> TimeInterval
+    var compact = false
+    @Environment(\.audioTextScale) private var scale
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let time = clockLabel(elapsed(context.date))
+            let points: CGFloat = compact ? 17 : (time.count > 5 ? 19 : 24)
+            Text(time)
+                .font(.system(size: scale.size(points), weight: .semibold).monospacedDigit())
+                .lineLimit(1).minimumScaleFactor(0.75)
+                .accessibilityLabel("Длительность \(time)")
+        }
+    }
+}
+
+struct RecordingBar: View {
+    let panelVisible: Bool
+    let saving: Bool
+    let percent: Int?
+    let elapsed: (Date) -> TimeInterval
+    let togglePanel: () -> Void
+    let stop: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if saving {
+                ProgressView().controlSize(.small)
+                Text(percent.map { "Сохраняем запись… \($0)%" } ?? "Сохраняем запись…")
+                    .audioFont(.body, weight: .semibold, monospacedDigits: true)
+            } else {
+                Circle().fill(Color(nsColor: brandOrange)).frame(width: 10, height: 10)
+                    .accessibilityHidden(true)
+                Text("Идёт запись").audioFont(.body, weight: .semibold)
+            }
+            CaptureTimer(elapsed: elapsed, compact: true)
+            Spacer()
+            Button(panelVisible ? "Скрыть панель" : "Показать панель",
+                   systemImage: panelVisible ? "eye.slash" : "eye", action: togglePanel)
+                .buttonStyle(ActionButtonStyle(.secondary))
+                .help(panelVisible ? "Скрыть только плавающее окно" : "Вернуть плавающее окно")
+            if !saving {
+                Button("Стоп", systemImage: "stop.fill", action: stop)
+                    .buttonStyle(ActionButtonStyle(.primary))
+                    .accessibilityLabel("Остановить запись")
+            }
+        }
+        .padding(.horizontal, 20).padding(.vertical, 10)
+        .background(panel)
+        .foregroundStyle(ink)
+        .tint(accent)
+    }
+}
+
 struct CaptureView: View {
     @ObservedObject var model: Library
     let hide: () -> Void
@@ -1618,18 +1685,24 @@ struct CaptureCard: View {
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
         VStack(spacing: 10) {
             HStack(spacing: 7) {
-                Circle().fill(saving ? secondary : Color(nsColor: .rgb(0xee6335)))
+                // Шесть точек подсказывают, что окно можно двигать. Тащить
+                // можно и за время, и за обе шкалы, включая их подписи.
+                VStack(spacing: 2.5) {
+                    ForEach(0..<3) { _ in
+                        HStack(spacing: 2.5) {
+                            Circle().frame(width: 2.5, height: 2.5)
+                            Circle().frame(width: 2.5, height: 2.5)
+                        }
+                    }
+                }
+                .foregroundStyle(secondary)
+                .contentShape(Rectangle())
+                .help("Перетащите панель за любое место вне кнопок")
+                .accessibilityHidden(true)
+                Circle().fill(saving ? secondary : Color(nsColor: brandOrange))
                     .frame(width: 9, height: 9)
                     .accessibilityLabel(saving ? "Сохранение" : "Идёт запись")
-                // При повторном открытии скрытой панели во время сохранения
-                // AppKit должен отрисовать тот же таймер с зафиксированным временем.
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    let time = clockLabel(elapsed(context.date))
-                    Text(time)
-                        .font(.system(size: scale.size(time.count > 5 ? 19 : 24), weight: .semibold).monospacedDigit())
-                        .lineLimit(1).minimumScaleFactor(0.75)
-                        .accessibilityLabel("Длительность \(time)")
-                }
+                CaptureTimer(elapsed: elapsed)
                 Spacer(minLength: 0)
                 Button(action: hide) {
                     Text("Скрыть")
@@ -1639,12 +1712,14 @@ struct CaptureCard: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .background(PanelActionArea())
                 .foregroundStyle(secondary)
                 .help(saving ? "Скрыть панель сохранения" : "Скрыть панель и продолжить запись")
                 .fixedSize()
                 if !saving {
                     Button("Стоп", systemImage: "stop.fill", action: stop)
                         .buttonStyle(ActionButtonStyle(.primary))
+                        .background(PanelActionArea())
                         .fixedSize()
                         .accessibilityLabel("Остановить запись")
                         .help("Остановить запись")

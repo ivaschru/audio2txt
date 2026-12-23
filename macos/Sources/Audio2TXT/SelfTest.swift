@@ -515,8 +515,8 @@ enum SelfTest {
         let leftDisplay = NSRect(x: -1440, y: 45, width: 1410, height: 850)
         let badge = NSSize(width: 354, height: 52)
         let dropped = NSRect(x: -1200, y: 420, width: badge.width, height: badge.height)
-        let saved = DictationBadgePosition(frame: dropped, visible: leftDisplay, displayID: "secondary")
-        let restored = try JSONDecoder().decode(DictationBadgePosition.self, from: JSONEncoder().encode(saved))
+        let saved = FloatingPanelPosition(frame: dropped, visible: leftDisplay, displayID: "secondary")
+        let restored = try JSONDecoder().decode(FloatingPanelPosition.self, from: JSONEncoder().encode(saved))
         let smallerDisplay = NSRect(x: 0, y: 0, width: 640, height: 400)
         for scale in AudioTextScale.allCases {
             let start = NSHostingController(rootView: DictationBadge(phase: .listening, feedback: nil, scale: scale))
@@ -537,15 +537,14 @@ enum SelfTest {
             for feedback in [Dictation.insertionFailureMessage, Dictation.partialInsertionFailureMessage] {
                 let result = NSHostingController(rootView: DictationBadge(
                     phase: .idle, feedback: feedback, scale: scale, recovery: .init(copy: {}, dismiss: {})))
-                guard start.view.fittingSize == result.view.fittingSize,
-                      result.view.fittingSize.height > DictationBadge.actionAreaHeight(scale) else {
-                    throw AppError.message("Подсказка диктовки меняет место или теряет область перетаскивания.")
+                guard start.view.fittingSize == result.view.fittingSize else {
+                    throw AppError.message("Подсказка диктовки меняет размер панели.")
                 }
             }
         }
         guard floatingPanelCorner(visible: desktop, size: badge) == NSPoint(x: 1344, y: 968),
               floatingPanelCorner(visible: leftDisplay, size: NSSize(width: 322, height: 52)) == NSPoint(x: -364, y: 883),
-              DictationBadgePosition.defaultPosition.origin(for: badge, in: desktop) == NSPoint(x: 1344, y: 916),
+              FloatingPanelPosition.defaultPosition.origin(for: badge, in: desktop) == NSPoint(x: 1344, y: 916),
               restored == saved, restored.displayID == "secondary",
               restored.origin(for: badge, in: leftDisplay) == dropped.origin,
               restored.origin(for: badge, in: smallerDisplay) == .zero else {

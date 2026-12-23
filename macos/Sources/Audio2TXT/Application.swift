@@ -41,14 +41,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var canRestartForUpdate: Bool { canQuit && model.canRestartForUpdate }
     private var status: NSStatusItem!
     private var main: NSWindow?
-    private var capture: NSPanel?
+    private var capture: FloatingPanel?
     private var recordingClock: Timer?
     private var recordingStopTime: AnyCancellable?
     private weak var recordingMenuItem: NSMenuItem?
     private var meeting: NSPanel?
-    private var dictationPanel: DictationBadgePanel?
-    private lazy var dictationBadgePosition = UserDefaults.standard.data(forKey: DictationBadgePosition.settingsKey)
-        .flatMap { try? JSONDecoder().decode(DictationBadgePosition.self, from: $0) }
+    private var dictationPanel: FloatingPanel?
     private var dictationUpdates: AnyCancellable?
     private var hideDictationPanel: Task<Void, Never>?
     private var errors: AnyCancellable?
@@ -88,8 +86,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             Task { @MainActor in
                 guard let self else { return }
                 if self.dictationPanel?.isVisible == true { self.refreshDictationPanel() }
-                for panel in [self.capture, self.meeting].compactMap({ $0 }) where panel.isVisible {
-                    self.fitFloatingPanel(panel, screen: panel.screen)
+                if let capture = self.capture, capture.isVisible {
+                    capture.fit(on: capture.screen ?? self.screenAtPointer)
+                }
+                if let meeting = self.meeting, meeting.isVisible {
+                    self.fitMeetingPanel(meeting, screen: meeting.screen)
                 }
             }
         }
@@ -106,7 +107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             self?.updateIcon()
             if recording { self?.showCapture() }
             else {
-                self?.capture?.orderOut(nil)
+                self?.hideCapture()
                 self?.showLibrary()
             }
         }
@@ -479,6 +480,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 restart: { [weak self] in self?.restartForRecordingAccess() },
                 openSettings: { [weak self] in self?.showSettings() },
                 backToLibrary: { [weak self] in self?.showLibrary() },
+                toggleCapturePanel: { [weak self] in
+                    guard let self else { return }
+                    if self.capture?.isVisible == true { self.hideCapture() }
+                    else { self.showCapture() }
+                },
                 checkForUpdates: { [weak self] in self?.checkForUpdates(nil) }
             ))
             window.center()
@@ -572,16 +578,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc private func showCapture() {
         if capture == nil {
-            let window = makeCapturePanel()
-            // Скрытие не останавливает захват. Команда в строке меню снова
-            // показывает этот же контроллер, в том числе при сохранении.
-            window.contentViewController = NSHostingController(rootView: CaptureView(model: model) { [weak window] in
-                window?.orderOut(nil)
+            let window = FloatingPanel(.recording)
+            configureFloatingPanel(window)
+            window.setAccessibilityLabel("Запись Audio2TXT")
+            window.contentView = PanelHostingView(rootView: CaptureView(model: model) { [weak self] in
+                self?.hideCapture()
             })
             capture = window
         }
-        if let capture { fitFloatingPanel(capture) }
+        capture?.fit(on: screenAtPointer)
         capture?.orderFrontRegardless()
+        mainNavigation.showsCapturePanel = true
+    }
+
+    // Общая команда для мини-окна и плашки. Запись продолжает жить в
+    // Library, а состояние кнопки меняется и при возврате из строки меню.
+    private func hideCapture() {
+        capture?.orderOut(nil)
+        mainNavigation.showsCapturePanel = false
     }
 
     private func showMeeting(_ name: String) {
@@ -595,44 +609,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         // Size the borderless panel to the rendered card so a long app name
         // can wrap without clipping the recording and dismiss actions.
         meeting = window
-        fitFloatingPanel(window)
+        fitMeetingPanel(window)
         window.orderFrontRegardless()
     }
 
     private func refreshDictationPanel() {
         hideDictationPanel?.cancel()
         if dictation.phase == .idle && dictation.feedback == nil {
-            if dictationPanel?.isDraggingBadge != true { dictationPanel?.orderOut(nil) }
+            if dictationPanel?.isDraggingPanel != true { dictationPanel?.orderOut(nil) }
             return
         }
         if dictationPanel == nil {
-            let panel = DictationBadgePanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
-                                            backing: .buffered, defer: false)
+            let panel = FloatingPanel(.dictation)
             configureFloatingPanel(panel)
-            panel.isOpaque = false
-            panel.backgroundColor = .clear
-            panel.hasShadow = true
             // Keep the badge above the recording and meeting panels without
             // letting any of those windows move it away from its saved location.
             panel.level = .statusBar
             panel.setAccessibilityLabel("Диктовка Audio2TXT")
             panel.onDragStarted = { [weak self] in self?.hideDictationPanel?.cancel() }
-            panel.onDragFinished = { [weak self, weak panel] screen in
-                guard let self, let panel else { return }
-                if let screen {
-                    let position = DictationBadgePosition(frame: panel.frame, visible: screen.visibleFrame,
-                                                          displayID: screen.dictationDisplayID)
-                    self.dictationBadgePosition = position
-                    UserDefaults.standard.set(try? JSONEncoder().encode(position),
-                                              forKey: DictationBadgePosition.settingsKey)
-                }
-                self.refreshDictationPanel()
-            }
+            panel.onDragFinished = { [weak self] in self?.refreshDictationPanel() }
             dictationPanel = panel
         }
         // Avoid resizing or dismissing the window under the user's pointer.
         // Finishing the drag refreshes the current state and its timeout.
-        guard let panel = dictationPanel, !panel.isDraggingBadge else { return }
+        guard let panel = dictationPanel, !panel.isDraggingPanel else { return }
         let recovery: DictationBadge.RecoveryActions?
         if dictation.phase == .idle, dictation.undelivered != nil {
             // Leave time to recover every missing word. Close only after the
@@ -645,11 +645,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         } else {
             recovery = nil
         }
-        panel.actionAreaHeight = recovery == nil ? 0 : DictationBadge.actionAreaHeight(model.textScale)
-        panel.contentView = DictationBadgeHostingView(rootView: DictationBadge(
+        panel.contentView = PanelHostingView(rootView: DictationBadge(
             phase: dictation.phase, feedback: dictation.feedback, scale: model.textScale, recovery: recovery,
             signal: { [weak self] in self?.dictation.signal ?? DictationSignal() }))
-        positionDictationPanel(panel)
+        panel.fit(on: NSScreen.screens.first)
         panel.orderFrontRegardless()
         if dictation.phase == .idle && recovery == nil {
             hideDictationPanel = Task { [weak panel] in
@@ -657,19 +656,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 panel?.orderOut(nil)
             }
         }
-    }
-
-    private func positionDictationPanel(_ panel: DictationBadgePanel) {
-        if let view = panel.contentView { panel.setContentSize(view.fittingSize) }
-        let screens = NSScreen.screens
-        guard let primary = screens.first else { return }
-        // The default stays on the primary display. If a saved display is
-        // disconnected, use the default temporarily without overwriting it.
-        let savedScreen = dictationBadgePosition.flatMap { saved in
-            screens.first { $0.dictationDisplayID == saved.displayID }
-        }
-        let position = savedScreen == nil ? .defaultPosition : dictationBadgePosition ?? .defaultPosition
-        panel.setFrameOrigin(position.origin(for: panel.frame.size, in: (savedScreen ?? primary).visibleFrame))
     }
 
     private func makeMeetingPanel() -> NSPanel {
@@ -683,18 +669,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return window
     }
 
-    private func makeCapturePanel() -> NSPanel {
-        let window = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
-                             backing: .buffered, defer: false)
-        window.backgroundColor = .clear
-        window.isOpaque = false
-        window.hasShadow = true
-        window.isMovableByWindowBackground = true
-        window.setAccessibilityLabel("Запись Audio2TXT")
-        configureFloatingPanel(window)
-        return window
-    }
-
     private func configureFloatingPanel(_ window: NSPanel) {
         window.hidesOnDeactivate = false
         window.isReleasedWhenClosed = false
@@ -702,7 +676,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
     }
 
-    private func fitFloatingPanel(_ panel: NSPanel, screen existingScreen: NSScreen? = nil) {
+    private func fitMeetingPanel(_ panel: NSPanel, screen existingScreen: NSScreen? = nil) {
         if let view = panel.contentViewController?.view { panel.setContentSize(view.fittingSize) }
         // The menu bar item can be anywhere, including near the middle of
         // a wide display. Drop the panel in the corner of the current screen.
