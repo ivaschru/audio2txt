@@ -13,8 +13,10 @@ AUDIO2TXT_PORTABLE_ENGINE="$engine" AUDIO2TXT_SIGN_IDENTITY=- ./build.sh
 # Тесты подставляют ответы HTTP внутри URLSession, без сети и реального аккаунта.
 swift test
 
-# Match the resident dictation worker's Python and ONNX runtime. The smoke
-# needs only the tiny bundled VAD and runs outside release signing.
-uv run --isolated --no-project --python 3.12 \
-    --with sherpa-onnx==1.12.40 --with sherpa-onnx-core==1.12.40 --with numpy==2.2.6 \
-    python -I -B Tests/DictationVADSmoke.py
+# Both checks use the packaged models and the resident worker's ONNX
+# runtime. Neither needs the user's microphone or downloaded GigaAM files.
+for smoke in DictationVADSmoke DictationEditorSmoke; do
+    uv run --isolated --no-project --python 3.12 \
+        --with sherpa-onnx==1.12.40 --with sherpa-onnx-core==1.12.40 --with numpy==2.2.6 \
+        python -I -B "Tests/$smoke.py"
+done
