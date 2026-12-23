@@ -66,7 +66,7 @@ struct LinearDomain {
 namespace sherpa_onnx {
 struct ProviderConfig;
 
-// Точка создания сессии из sherpa-onnx/csrc/session.h версии 1.12.40.
+// Точка создания сессии из sherpa-onnx/csrc/session.h. Версия указана в shared/transcription/sherpa.version.
 // Сборщик локализует исходную фабрику в рабочей копии библиотеки.
 // Внешним символом остаётся эта реализация для тестового CPU-клиента
 // с фиксированной версией Sherpa. Обычная сборка и веб-граф её не используют.

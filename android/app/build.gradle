@@ -64,6 +64,7 @@ tasks.configureEach { task ->
 def prepareEngine = tasks.register('prepareEngine', Exec) {
     workingDir rootDir
     commandLine 'python3', 'scripts/prepare_engine.py'
+    inputs.file rootProject.file('../shared/transcription/sherpa.version')
     inputs.files rootProject.file('scripts/prepare_engine.py'), rootProject.file('scripts/engine.sha256')
     inputs.files rootProject.file('../shared/transcription/dictation/bpe.vocab'),
         rootProject.file('../shared/transcription/dictation/dictation.js'),

@@ -111,6 +111,10 @@ def prepare(destination):
     # The pinned release above still supplies the ordinary recording engine.
     repo = PROJECT.parent
     subprocess.run([sys.executable, "-B", repo / "shared/transcription/prepare_editor.py", worker / "Editor"], check=True)
+    # Состав диктовки меняется только при обновлении приложения. Старые
+    # окружения Python оставляем на месте, в том числе для отката установки.
+    subprocess.run([sys.executable, "-B", repo / "shared/transcription/prepare_sherpa.py",
+                    "win_amd64", worker, PROJECT / "obj/sherpa"], check=True)
     for name in ['dictation.py', 'dictation_dictionary.py', 'dictation_stitch.py', 'recognition_rules.py', 'silero-LICENSE']:
         shutil.copyfile(repo / MAC / name, worker / name)
     for name in ['bpe.vocab', 'GigaAM.LICENSE']:

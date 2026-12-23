@@ -140,12 +140,12 @@ def setup(root, bundled_uv=None):
     python = root / "python/bin/python"
     if not python.is_file():
         subprocess.run([uv, "venv", "--python", "3.12", root / "python"], check=True)
-    # Dictation still uses the local Sherpa Python package and the same
-    # ASR files. The portable transcriber needs neither native FFmpeg nor GGUF.
+    # Декодер и ONNX Runtime входят в приложение. Существующая установка
+    # уже содержит NumPy и веса. Обновлять окружение вместе с ними не нужно.
     portable = PORTABLE_BUNDLE.is_dir()
     packages = [] if portable else ["imageio-ffmpeg==0.6.0"]
     if not (root / "ready").is_file():
-        packages += ["sherpa-onnx==1.12.40", "sherpa-onnx-core==1.12.40", "numpy==2.2.6"]
+        packages.append("numpy==2.2.6")
     if packages:
         subprocess.run([uv, "pip", "install", "--python", python, *packages], check=True)
     nemo = root / "nemo"
@@ -210,6 +210,8 @@ def native_transcript(root, audio, *, distinguish_speakers, hotwords=""):
     # Python runs in isolated mode. The shared engine modules live beside
     # this script in the signed app, outside user-supplied import paths.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    # Сборка без WebKit тоже использует встроенную версию Sherpa.
+    sys.path.insert(0, str(Path(__file__).resolve().with_name("Dictation")))
     from audio_blocks import RATE
     from diarize import speaker_turns
     from recognition_rules import assemble_segments, milliseconds

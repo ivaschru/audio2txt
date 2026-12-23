@@ -28,6 +28,12 @@ final class DictationWorker {
     private let queue = DispatchQueue(label: "ru.audio2txt.macos.dictation")
     private let models: URL
     private let script: URL
+    // Очередь владеет каналами, но может ждать ответа внутри availableData.
+    // abort() на главном потоке должен иметь доступ к процессу и в этот момент.
+    // Под замком только запуск, смена поколения и отправка сигнала, без I/O
+    // по каналам и без ожидания завершения процесса.
+    private let lifetime = NSLock()
+    private var generation = 0
     private var child: Process?
     private var input: FileHandle?
     private var output: FileHandle?
@@ -39,15 +45,15 @@ final class DictationWorker {
     }
 
     func warm(hints: String, spelling: String, smart: Bool, _ done: @escaping (Result<Void, Error>) -> Void) {
-        perform({
-            try self.open()
+        perform({ generation in
+            try self.open(generation: generation)
             let request = SessionStart(start: .init(hints: hints, spelling: spelling, smart: smart))
             guard try self.exchange(request).ready == true else { throw Self.disconnected }
         }, done)
     }
 
     func recognize(_ chunk: DictationChunk, done: @escaping (Result<String, Error>) -> Void) {
-        perform({
+        perform({ _ in
             // The serial queue completes warm-up before decoding. A failed
             // worker must never restart partway through and lose the phrase.
             // JSON keeps the exact overlap sample counts with the PCM. Data's
@@ -63,15 +69,34 @@ final class DictationWorker {
 
     func unload() { queue.async { self.close() } }
 
-    private func perform<T>(_ action: @escaping () throws -> T, _ done: @escaping (Result<T, Error>) -> Void) {
+    func abort() {
+        // При ⌘Q AppKit может завершиться сразу после возврата из этого метода.
+        // EOF помогает только пока Python читает stdin. Во время распознавания
+        // он занят в нативном декодере, поэтому сигнал отправляем синхронно.
+        lifetime.withLock {
+            generation += 1
+            if let child, child.isRunning { child.terminate() }
+        }
+        unload()
+    }
+
+    private func perform<T>(_ action: @escaping (Int) throws -> T, _ done: @escaping (Result<T, Error>) -> Void) {
+        let scheduled = lifetime.withLock { generation }
         queue.async {
-            let result = Result { try action() }
+            let result = Result {
+                // Уже поставленные в очередь блоки отменённой диктовки не
+                // должны запускать прогрев или отправлять остаток старой фразы.
+                guard self.lifetime.withLock({ scheduled == self.generation }) else {
+                    throw CancellationError()
+                }
+                return try action(scheduled)
+            }
             if case .failure = result { self.close() }
             DispatchQueue.main.async { done(result) }
         }
     }
 
-    private func open() throws {
+    private func open(generation scheduled: Int) throws {
         if child?.isRunning == true { return }
         close()
         let stdin = Pipe()
@@ -82,8 +107,13 @@ final class DictationWorker {
         process.standardInput = stdin
         process.standardOutput = stdout
         process.standardError = FileHandle.nullDevice
-        try process.run()
-        child = process
+        // Если отмена пришла во время close(), запуск уже запрещён. Если
+        // позже, abort() увидит именно запущенный экземпляр и завершит его.
+        try lifetime.withLock {
+            guard scheduled == generation else { throw CancellationError() }
+            try process.run()
+            child = process
+        }
         input = stdin.fileHandleForWriting
         // A crash in the model process should become a write error, not
         // SIGPIPE terminating the whole app and any ongoing call recording.
@@ -124,7 +154,7 @@ final class DictationWorker {
         if child?.isRunning == true { child?.waitUntilExit() }
         input = nil
         output = nil
-        child = nil
+        lifetime.withLock { child = nil }
         buffered.removeAll(keepingCapacity: false)
     }
 

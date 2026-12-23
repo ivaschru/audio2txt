@@ -79,9 +79,10 @@ d070d3575fc14f018be4351dca5ecfe3e0d2ca5defbfccbc162d707b20e5b37b  nemotron-apple
 HASHES
 )
 cache="$mac/.build/audio2txt-native-deps"
-take_file "$cache/ios.tar.bz2" \
-    https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.40/sherpa-onnx-v1.12.40-ios-no-tts.tar.bz2 \
-    ios.tar.bz2 5d2c874e74cae83d0730857c30699307036c3df0c49af371fdf2ad2aad3a214c
+sherpa_version="$(cat "$repo/shared/transcription/sherpa.version")"
+take_file "$cache/ios-${sherpa_version}.tar.bz2" \
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/v${sherpa_version}/sherpa-onnx-v${sherpa_version}-ios-no-tts.tar.bz2" \
+    ios.tar.bz2 2257e70be8d78a579c05433b0c4d2b3269057145c3f5127622fc9c50da1dbe06
 take_file "$cache/ort.zip" \
     https://github.com/csukuangfj/onnxruntime-libs/releases/download/v1.24.4/onnxruntime-ios-static-xcframework-1.24.4.zip \
     ort.zip e26253544e5977ee82821dc201a71ee802f9eec78483005bf5e81352146527c6

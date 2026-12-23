@@ -70,3 +70,23 @@ with tempfile.TemporaryDirectory() as directory:
         assert frames[-1]["verified"]
         assert events(files) == []
 print("Model progress, retry and cached files passed")
+
+
+# Проверяем старое окружение с ready и первую установку. Декодер всегда
+# приезжает с приложением. Даже первый запуск не должен устанавливать
+# вторую копию через pip, а обновление не требует сети для готовых весов.
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    (root / "python/bin").mkdir(parents=True)
+    python = root / "python/bin/python"
+    python.touch()
+    with patch.object(offline, "PORTABLE_BUNDLE", root), patch.object(offline, "download_models"), \
+            patch.object(offline.subprocess, "run") as install:
+        offline.setup(root, sys.executable)
+        install.assert_called_once_with([sys.executable, "pip", "install", "--python", python, "numpy==2.2.6"],
+                                        check=True)
+        assert (root / "ready").is_file()
+        install.reset_mock()
+        offline.setup(root, sys.executable)
+        install.assert_not_called()
+print("One bundled decoder, local model cache reused")

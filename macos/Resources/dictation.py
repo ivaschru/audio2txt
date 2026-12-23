@@ -5,12 +5,12 @@ import sys
 import tempfile
 from pathlib import Path
 
+# В режиме -I каталог скрипта отсутствует в sys.path. До первого импорта
+# Sherpa выбираем версию из приложения. У прежних пользователей в окружении
+# осталась старая библиотека. Её не обновляем и не удаляем при запуске.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np
 import sherpa_onnx
-
-# Isolated Python ignores the script directory as an import path. Resolve
-# helpers from the same signed bundle directory as the dictation worker.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 from dictation_dictionary import Spelling, hint_lines
 from dictation_stitch import RATE, DictationStitcher
 

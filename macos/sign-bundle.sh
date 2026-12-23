@@ -13,7 +13,11 @@ fi
 # access. Hardened Runtime requires its Audio Input entitlement in addition
 # to the user's separate macOS privacy permission.
 sparkle="$bundle/Contents/Frameworks/Sparkle.framework"
-for component in "$sparkle/Versions/B/Autoupdate" "$sparkle/Versions/B/Updater.app" \
+# Декодер Python и ONNX Runtime тоже содержат исполняемый код. После
+# выделения среза в package.sh подписываем оба файла до подписи приложения.
+decoder="$bundle/Contents/Resources/Dictation/sherpa_onnx/lib"
+for component in "$decoder/"*.so "$decoder/"libonnxruntime.*.dylib \
+    "$sparkle/Versions/B/Autoupdate" "$sparkle/Versions/B/Updater.app" \
     "$sparkle/Versions/B/XPCServices/"*.xpc "$sparkle" "$bundle/Contents/MacOS/uv"; do
     codesign --force --sign "$identity" "${sign_options[@]}" "$component"
 done

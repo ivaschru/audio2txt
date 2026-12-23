@@ -462,7 +462,7 @@ final class Dictation: ObservableObject {
         unloadTask?.cancel()
         unloadTask = nil
         lastFinished = nil
-        worker?.unload()
+        worker?.abort()
         paste.cancel()
         phase = .idle
     }

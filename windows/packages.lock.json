@@ -33,9 +33,9 @@
       },
       "org.k2fsa.sherpa.onnx.runtime.win-x64": {
         "type": "Direct",
-        "requested": "[1.12.40, )",
-        "resolved": "1.12.40",
-        "contentHash": "srVDyK1IyDcor/8d8uj/KKN8QQdNhPpuIyBTyt7LyM/Baz5ey2uxHz0laTo3FDnlkSD2ZyU2KvTMST+VmXgqqA=="
+        "requested": "[1.13.1, )",
+        "resolved": "1.13.1",
+        "contentHash": "NoG4o5MfsSSO1C/wk2a4xsXyd6q9Mi8Z990r/pilJR38phuoPPG6GDFkZA6o0Y4TTAeneBFeFFkcxD8mFcgllg=="
       },
       "PDFsharp-WPF": {
         "type": "Direct",
@@ -125,9 +125,9 @@
       },
       "org.k2fsa.sherpa.onnx.runtime.win-x64": {
         "type": "Direct",
-        "requested": "[1.12.40, )",
-        "resolved": "1.12.40",
-        "contentHash": "srVDyK1IyDcor/8d8uj/KKN8QQdNhPpuIyBTyt7LyM/Baz5ey2uxHz0laTo3FDnlkSD2ZyU2KvTMST+VmXgqqA=="
+        "requested": "[1.13.1, )",
+        "resolved": "1.13.1",
+        "contentHash": "NoG4o5MfsSSO1C/wk2a4xsXyd6q9Mi8Z990r/pilJR38phuoPPG6GDFkZA6o0Y4TTAeneBFeFFkcxD8mFcgllg=="
       }
     }
   }

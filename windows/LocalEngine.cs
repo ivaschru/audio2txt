@@ -14,9 +14,13 @@ internal sealed class LocalEngine(string root)
     private const string UvArchive = "https://github.com/astral-sh/uv/releases/download/0.11.27/uv-x86_64-pc-windows-msvc.zip";
     private const string UvSha256 = "b7e32288ce0e289dbe94d2cac7adbb008f74f0e038542a2d9969dd50eb7056ee";
     private readonly ModelStore models = new(Resources, root);
-    private string DictationMarker => Path.Combine(root, "dictation-sherpa-1.12.40-v2");
+    // Декодер установлен рядом со скриптом самим приложением. Из старого
+    // окружения нужен только NumPy. RECORD создаёт установщик пакета при
+    // установке, поэтому уже настроенная диктовка запускается без сети.
+    private string NumpyManifest => Path.Combine(root, "python", "Lib", "site-packages",
+        "numpy-2.2.6.dist-info", "RECORD");
     public bool IsReady => models.IsReady;
-    public bool DictationReady => IsReady && File.Exists(Python) && File.Exists(DictationMarker);
+    public bool DictationReady => IsReady && File.Exists(Python) && File.Exists(NumpyManifest);
     public event Action<EngineProgress>? Changed;
 
 
@@ -87,8 +91,7 @@ internal sealed class LocalEngine(string root)
             if (!File.Exists(Python))
                 await RunAsync(uv, ["--no-config", "venv", "--managed-python", "--python", "3.12", Path.Combine(root, "python")], environment);
             await RunAsync(uv, ["--no-config", "pip", "install", "--python", Python,
-                "sherpa-onnx==1.12.40", "sherpa-onnx-core==1.12.40", "numpy==2.2.6"], environment);
-            File.WriteAllText(DictationMarker, "");
+                "numpy==2.2.6"], environment);
             Changed?.Invoke(new("Диктовка готова", 100));
         }
         finally { setup.Release(); }

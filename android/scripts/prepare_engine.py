@@ -7,11 +7,12 @@ import tempfile
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
+SHERPA = (ROOT.parent / "shared/transcription/sherpa.version").read_text().strip()
 OUT = ROOT / "app/build/generated/portable/engine"
 NATIVE = ROOT / "app/build/generated/sherpa/sherpa-onnx.aar"
 BASE = "https://audio2txt.ru/audio/local-assets/portable-v2/"
 SPECIAL = {
-    "sherpa-onnx.aar": "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.40/sherpa-onnx-static-link-onnxruntime-1.12.40.aar",
+    "sherpa-onnx.aar": f"https://github.com/k2-fsa/sherpa-onnx/releases/download/v{SHERPA}/sherpa-onnx-static-link-onnxruntime-{SHERPA}.aar",
     "silero_vad.onnx": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
     "ort.wasm.min.mjs": "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.30.0/dist/ort.wasm.min.mjs",
 }
@@ -66,7 +67,7 @@ if __name__ == "__main__":
         prepare(name, checksum)
     # The single-threaded WASM recognizer cannot spin up SentencePiece.
     # Only jobs with hints use the checked native ASR library instead.
-    prepare("sherpa-onnx.aar", "f6c225258b8528ab7537ff92fbb452df4c68d31632c19f45c8ddb9b56eea238d", NATIVE)
+    prepare("sherpa-onnx.aar", "e0f88b189346d5063c5deed55f2e8b01b613921cf96f267aedee0c73a41b15ed", NATIVE)
     shared = ROOT.parent / "shared/transcription"
     for name in ("bpe.vocab", "GigaAM.LICENSE", "dictation.js", "dictation-worker.js", "silero.js"):
         shutil.copyfile(shared / "dictation" / name, OUT / name)

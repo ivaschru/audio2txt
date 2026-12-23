@@ -9,7 +9,13 @@ import numpy as np
 
 bundle = Path(__file__).resolve().parents[1] / "dist/Audio2TXT.app/Contents/Resources/Dictation"
 sys.path.insert(0, str(bundle))
-from dictation import RATE, contains_speech, speech_detector
+from dictation import RATE, contains_speech, speech_detector, sherpa_onnx
+
+# Тест не устанавливает Sherpa через pip. Проверяем также путь импорта,
+# чтобы устаревший пакет из окружения не мог замаскировать ошибку упаковки.
+version = Path(__file__).resolve().parents[2] / "shared/transcription/sherpa.version"
+assert Path(sherpa_onnx.__file__).parent == bundle / "sherpa_onnx"
+assert sherpa_onnx.__version__ == version.read_text().strip()
 
 # Use the packaged graph, not the build cache. A working development copy
 # must not hide an app bundle missing the model or the license.

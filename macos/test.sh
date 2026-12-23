@@ -15,6 +15,14 @@ swift test
 
 # Match the resident dictation worker's Python and ONNX runtime. The smoke
 # needs only the tiny bundled VAD and runs outside release signing.
-uv run --isolated --no-project --python 3.12 \
-    --with sherpa-onnx==1.12.40 --with sherpa-onnx-core==1.12.40 --with numpy==2.2.6 \
-    python -I -B Tests/DictationVADSmoke.py
+python_test() {
+    uv run --isolated --no-project --python 3.12 \
+        --with numpy==2.2.6 \
+        python -I -B "$@"
+}
+python_test Tests/DictationVADSmoke.py
+# Весов GigaAM нет в чистом checkout. В проверке с моделями передаётся
+# только их каталог. Тишину и словарь тест создаёт самостоятельно.
+if [[ -n "${AUDIO2TXT_TEST_MODELS:-}" ]]; then
+    python_test ../shared/transcription/check_sherpa.py "$AUDIO2TXT_TEST_MODELS" --bundle "$PWD/dist/Audio2TXT.app/Contents/Resources/Dictation"
+fi
