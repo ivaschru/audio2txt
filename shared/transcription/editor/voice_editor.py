@@ -152,9 +152,21 @@ def keep_spoken_roles(raw, formatted):
     return formatted
 
 
+# Смотрим на итоговые границы: при оформлении «и… Можно предложить»
+# пауза иногда исчезает. Одна заглавная после союза ничего не доказывает
+# («и Роман»). Нужны модальное слово и следующий за ним инфинитив.
+# Пробелы не пересекают границу пункта, кавычки или конец предложения.
+modal_after_conjunction = re.compile(
+    r"\b((?i:и|а|но|или|либо|что|если|когда|поэтому) +)"
+    r"(Можно|Нельзя|Нужно|Надо|Необходимо|Следует|Стоит|Прид[её]тся)"
+    r"(?= +(?:(?:будет|было|бы) +)?(?:не +)?" + ACTION + r"\b)"
+)
+
+
 class Editor(Base):
     def __call__(self, raw):
-        return keep_spoken_roles(raw, self._format_dictation(raw))
+        text = keep_spoken_roles(raw, self._format_dictation(raw))
+        return modal_after_conjunction.sub(lambda m: m[1] + m[2].lower(), text)
 
     def _format_dictation(self, raw):
         # Для законченной команды сохраняем ответ правила. Новая

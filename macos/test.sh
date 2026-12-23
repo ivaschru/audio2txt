@@ -13,14 +13,15 @@ AUDIO2TXT_PORTABLE_ENGINE="$engine" AUDIO2TXT_SIGN_IDENTITY=- ./build.sh
 # Тесты подставляют ответы HTTP внутри URLSession, без сети и реального аккаунта.
 swift test
 
-# Match the resident dictation worker's Python and ONNX runtime. The smoke
-# needs only the tiny bundled VAD and runs outside release signing.
+# Оба теста используют только библиотеки и модели из собранного приложения.
+# Установка Sherpa через uv скрыла бы ошибку в комплекте диктовки.
 python_test() {
     uv run --isolated --no-project --python 3.12 \
         --with numpy==2.2.6 \
         python -I -B "$@"
 }
 python_test Tests/DictationVADSmoke.py
+python_test Tests/DictationEditorSmoke.py
 # Весов GigaAM нет в чистом checkout. В проверке с моделями передаётся
 # только их каталог. Тишину и словарь тест создаёт самостоятельно.
 if [[ -n "${AUDIO2TXT_TEST_MODELS:-}" ]]; then
