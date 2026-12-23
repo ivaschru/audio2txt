@@ -32,6 +32,7 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
     private var server: EngineLocalServer?
     private var field: UUID?
     private var snapshot: TranscriptionDictionary?
+    private var formatting: Task<Void, Never>?
     private var pending: DictationChannel.Command?
     private var timer: Timer?
     private var appName: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Audio2TXT" }
@@ -244,6 +245,8 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
     }
 
     private func closePanel() {
+        formatting?.cancel()
+        formatting = nil
         guard let source = server else { return }
         server = nil
         panelURL = nil
@@ -290,6 +293,37 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
             replyHandler(["hotwords": dictionary.hotwords, "hints": dictionary.hints], nil)
             return
         }
+        // Только автономная панель возвращает сырой результат. Вторая ветка
+        // принимает готовый текст из приложения через DictationChannel.
+        if body["type"] == "result" {
+            guard let dictionary = snapshot, dictionary == channel?.dictionary else {
+                editKey.showCancel(false)
+                status.text = "Словарь изменился. Повторите фразу."
+                replyHandler(nil, nil)
+                return
+            }
+            let cue = Transcript.Cue(start: 0, end: 1, speaker: nil, text: body["text"] ?? "")
+            let doc = dictionary.apply(to: Transcript(speakers: [:], cues: [cue]), distinguishSpeakers: false)
+            let raw = doc.cues.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            let smart = PhraseEditor.enabled
+            if smart { status.text = "Оформляем текст…" }
+            formatting = Task { @MainActor [weak self, weak page] in
+                defer { replyHandler(nil, nil) }
+                let text = await PhraseEditor.apply(raw, enabled: smart)
+                guard !Task.isCancelled, let self, let page, self.page === page,
+                      self.field == field, self.currentField == field else { return }
+                self.formatting = nil
+                self.snapshot = nil
+                self.editKey.showCancel(false)
+                guard dictionary == self.channel?.dictionary else {
+                    self.status.text = "Словарь изменился. Повторите фразу."
+                    return
+                }
+                if !text.isEmpty { self.textDocumentProxy.insertText(text) }
+                self.status.text = text.isEmpty ? "Речь не распознана" : "Текст вставлен"
+            }
+            return
+        }
         replyHandler(nil, nil)
         switch body["type"] {
         case "ready": button.isHidden = true
@@ -299,18 +333,6 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
             editKey.showCancel(false)
             status.text = idleStatus
         case "decoding": status.text = "Распознаём на iPhone…"
-        case "result":
-            editKey.showCancel(false)
-            defer { snapshot = nil }
-            guard let snapshot, snapshot == channel?.dictionary else {
-                status.text = "Словарь изменился. Повторите фразу."
-                return
-            }
-            let cue = Transcript.Cue(start: 0, end: 1, speaker: nil, text: body["text"] ?? "")
-            let doc = snapshot.apply(to: Transcript(speakers: [:], cues: [cue]), distinguishSpeakers: false)
-            let text = doc.cues.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty { textDocumentProxy.insertText(text) }
-            status.text = text.isEmpty ? "Речь не распознана" : "Текст вставлен"
         case "denied":
             retryInPanel(AVAudioApplication.shared.recordPermission == .granted
                 ? "Микрофон недоступен. Попробуйте ещё раз."

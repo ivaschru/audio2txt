@@ -275,7 +275,12 @@ final class VoiceInput {
             let dictionary = library.dictionary.value
             work = Task { [weak self] in
                 let result: Result<String, Error>
-                do { result = .success(try await decoder.decode(pcm, dictionary: dictionary)) }
+                do {
+                    let smart = PhraseEditor.enabled
+                    let raw = try await decoder.decode(pcm, dictionary: dictionary)
+                    try Task.checkCancellation()
+                    result = .success(await PhraseEditor.apply(raw, enabled: smart))
+                }
                 catch { result = .failure(error) }
                 guard let self, !Task.isCancelled, self.state.phrase == id else { return }
                 if let channel = self.channel {

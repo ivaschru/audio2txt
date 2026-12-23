@@ -1382,9 +1382,10 @@ struct SettingsView: View {
                 } label: { Text(dictation.preferences.retention.title) }
             }
             VStack(alignment: .leading, spacing: 7) {
-                Text("Вставка текста").audioFont(.section, weight: .semibold)
-                ActionSegments("Вставка текста", selection: $dictation.preferences.insertion,
-                               options: DictationInsertion.allCases) { $0.title }
+                Toggle("Умное оформление", isOn: $dictation.preferences.formatDictation)
+                    .audioFont(.section, weight: .semibold)
+                Text("После остановки диктовки оформляет списки и абзацы, убирает повторы и исправляет оговорки.")
+                    .audioFont(.caption).foregroundStyle(secondary)
             }
             if dictation.preferences.enabled {
                 if !dictation.modelsAvailable {

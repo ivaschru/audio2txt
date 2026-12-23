@@ -1,5 +1,6 @@
 apply plugin: 'com.android.application'
 apply plugin: 'org.jetbrains.kotlin.android'
+apply plugin: 'com.chaquo.python'
 
 // Google signs two artifacts. The website needs an installable base APK
 // with all native libraries, while the store keeps normal device splits.
@@ -12,9 +13,10 @@ android {
     defaultConfig {
         applicationId 'ru.audio2txt.android'
         minSdk 26
+        ndk { abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64' }
         targetSdk 36
-        versionCode (websiteBundle ? 5 : 6)
-        versionName '0.2.2'
+        versionCode (websiteBundle ? 7 : 8)
+        versionName '0.3.0'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
@@ -38,6 +40,27 @@ android {
     kotlinOptions { jvmTarget = '17' }
 }
 
+// Python 3.11 сохраняет поддержку 32-битных ABI выпуска 0.2.2.
+// Редактору нужны настоящие пути к модели и словарю рядом с модулями.
+chaquopy {
+    defaultConfig {
+        version = "3.11"
+        extractPackages("audio2txt_editor")
+    }
+    sourceSets.main.srcDir(layout.buildDirectory.dir("generated/editor"))
+}
+
+def prepareEditor = tasks.register('prepareEditor', Exec) {
+    def output = layout.buildDirectory.dir('generated/editor/audio2txt_editor')
+    inputs.dir rootProject.file('../shared/transcription/editor')
+    inputs.file rootProject.file('../shared/transcription/prepare_editor.py')
+    outputs.dir output
+    commandLine 'python3', '-B', rootProject.file('../shared/transcription/prepare_editor.py'), output.get().asFile
+}
+tasks.configureEach { task ->
+    if (task.name.contains('Python')) task.dependsOn prepareEditor
+}
+
 def prepareEngine = tasks.register('prepareEngine', Exec) {
     workingDir rootDir
     commandLine 'python3', 'scripts/prepare_engine.py'
@@ -57,6 +80,9 @@ tasks.named('preBuild').configure { dependsOn prepareEngine }
 
 dependencies {
     implementation(files(layout.buildDirectory.file('generated/sherpa/sherpa-onnx.aar')).builtBy(prepareEngine))
+    // В Android-архиве Sherpa рантайм слинкован статически и не экспортирует
+    // OrtGetApiBase. Редактор использует отдельную библиотеку с публичным API.
+    implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.24.3'
     implementation 'androidx.core:core:1.13.1'
     implementation 'androidx.activity:activity:1.10.0'
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'

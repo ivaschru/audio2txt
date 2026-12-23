@@ -14,6 +14,7 @@ final class DictationWorker {
         struct Dictionary: Encodable {
             let hints: String
             let spelling: String
+            let smart: Bool
         }
         let start: Dictionary
     }
@@ -37,10 +38,10 @@ final class DictationWorker {
         self.script = script
     }
 
-    func warm(hints: String, spelling: String, _ done: @escaping (Result<Void, Error>) -> Void) {
+    func warm(hints: String, spelling: String, smart: Bool, _ done: @escaping (Result<Void, Error>) -> Void) {
         perform({
             try self.open()
-            let request = SessionStart(start: .init(hints: hints, spelling: spelling))
+            let request = SessionStart(start: .init(hints: hints, spelling: spelling, smart: smart))
             guard try self.exchange(request).ready == true else { throw Self.disconnected }
         }, done)
     }

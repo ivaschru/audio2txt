@@ -368,7 +368,18 @@ enum SelfTest {
 
     private static func checkDictation() throws {
         let defaults = DictationSettings()
-        guard defaults.insertion == .after, defaults.retention == .minute,
+        // Обновление не должно сбросить прежние параметры или принять старый
+        // способ вставки за отказ от оформления. Явный отказ переживает рестарт.
+        let old = Data(#"{"enabled":true,"start":"toggle","retention":300,"insertion":"streaming","dictionaryHints":"Маша"}"#.utf8)
+        var migrated = try JSONDecoder().decode(DictationSettings.self, from: old)
+        guard migrated.enabled, migrated.start == .toggle, migrated.retention == .fiveMinutes,
+              migrated.dictionaryHints == "Маша", migrated.formatDictation else {
+            throw AppError.message("Потеряны настройки диктовки при обновлении.")
+        }
+        migrated.formatDictation = false
+        let saved = try JSONEncoder().encode(migrated)
+        guard try !JSONDecoder().decode(DictationSettings.self, from: saved).formatDictation,
+              defaults.formatDictation, defaults.retention == .minute,
               defaults.start == .hold, !defaults.enabled,
               defaults.retention.delay(since: 100, now: 130) == 30,
               defaults.retention.delay(since: 130, now: 131) == 59,
@@ -434,7 +445,7 @@ enum SelfTest {
         // Deliberately use 341-sample callbacks like a resampled 48 kHz
         // input. The pause and the final short frame must agree with the
         // 320-sample Windows and phone fixtures in DictationParity.cjs.
-        var microphone = DictationChunker(streaming: false)
+        var microphone = DictationChunker()
         let audio = Array(repeating: Float(0.2), count: 940 * 320)
             + Array(repeating: 0, count: 10 * 320)
             + Array(repeating: 0.2, count: 50 * 320 + 17)
@@ -450,7 +461,7 @@ enum SelfTest {
               blocks[1].samples.elementsEqual(audio[278400...]) else {
             throw AppError.message("Размер буфера микрофона сдвинул границу диктовки.")
         }
-        var probe = DictationChunker(streaming: false)
+        var probe = DictationChunker()
         _ = signal.withUnsafeBufferPointer { probe.append($0) }
         guard probe.signalHistory.levels.count == 5,
               probe.signalHistory.levels.allSatisfy({ $0 > 0 }) else {
@@ -464,32 +475,10 @@ enum SelfTest {
             throw AppError.message("Неверная длительность или история сигнала при паузе в диктовке.")
         }
 
-        // Live insertion can show stable words on a pause. A second silence
-        // packet must stay with the phrase ending until speech resumes.
-        var live = DictationChunker(streaming: true)
         let quiet = Array(repeating: Float.zero, count: 10_000)
-        guard quiet.withUnsafeBufferPointer({ live.append($0) }) == nil,
-              live.finish() == nil,
-              signal.withUnsafeBufferPointer({ live.append($0) }) == nil,
-              let preview = quiet.withUnsafeBufferPointer({ live.append($0) }), preview.samples.count == 18_000,
-              quiet.withUnsafeBufferPointer({ live.append($0) }) == nil,
-              signal.withUnsafeBufferPointer({ live.append($0) }) == nil,
-              let resumed = live.finish(), resumed.leadingOverlap == preview.trailingOverlap,
-              resumed.samples == preview.samples + quiet + signal else {
-            throw AppError.message("Разбиение диктовки потеряло начало фразы или её продолжение после паузы.")
-        }
-        // If key-up follows a preview with no new speech, commit the audio
-        // already recognized by the worker without decoding the silence again.
-        guard signal.withUnsafeBufferPointer({ live.append($0) }) == nil,
-              let paused = quiet.withUnsafeBufferPointer({ live.append($0) }),
-              quiet.withUnsafeBufferPointer({ live.append($0) }) == nil,
-              let finalContext = live.finish(), finalContext.leadingOverlap == paused.trailingOverlap,
-              finalContext.samples.elementsEqual(paused.samples.suffix(paused.trailingOverlap)) else {
-            throw AppError.message("Диктовка не завершила фразу при отпускании клавиши на паузе.")
-        }
         // Insertion on release keeps hesitation inside one decode so the
         // recognizer can continue the sentence across a pause.
-        var chunker = DictationChunker(streaming: false)
+        var chunker = DictationChunker()
         guard signal.withUnsafeBufferPointer({ chunker.append($0) }) == nil,
               quiet.withUnsafeBufferPointer({ chunker.append($0) }) == nil,
               signal.withUnsafeBufferPointer({ chunker.append($0) }) == nil,

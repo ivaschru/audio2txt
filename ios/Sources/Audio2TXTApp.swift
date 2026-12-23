@@ -600,7 +600,7 @@ struct Home: View {
     #if DEBUG
     private var isEngineTest: Bool {
         let arguments = ProcessInfo.processInfo.arguments
-        return arguments.contains("--audio2txt-keyboard-smoke") || arguments.contains("--audio2txt-playback-smoke") || arguments.contains("--audio2txt-vad-smoke") || arguments.contains("--audio2txt-overlap-smoke")
+        return arguments.contains("--audio2txt-editor-smoke") || arguments.contains("--audio2txt-keyboard-smoke") || arguments.contains("--audio2txt-playback-smoke") || arguments.contains("--audio2txt-vad-smoke") || arguments.contains("--audio2txt-overlap-smoke")
     }
     #endif
 
@@ -610,6 +610,18 @@ struct Home: View {
         if arguments.contains("--audio2txt-overlap-smoke") { await OverlapSmoke.run() }
         if arguments.contains("--audio2txt-vad-smoke") { await DictationSmoke.run() }
         #if targetEnvironment(simulator)
+        if arguments.contains("--audio2txt-editor-smoke") {
+            let raw = "напиши мне завтра если будет время"
+            let list = "Список покупок. Первое — стол. Второе — стул."
+            let a = await PhraseEditor.apply(raw, enabled: true)
+            let b = await PhraseEditor.apply(raw, enabled: false)
+            let c = await PhraseEditor.apply(list, enabled: true)
+            let passed = a == "Напиши мне завтра, если будет время." && b == raw &&
+                c == "Список покупок:\n1. Стол.\n2. Стул."
+            try? Data((passed ? "OK" : "FAIL").utf8)
+                .write(to: URL.cachesDirectory.appending(path: "editor-smoke.txt"))
+            return
+        }
         if arguments.contains("--audio2txt-keyboard-smoke") { await VoiceInput.smoke(in: library) }
         if arguments.contains("--audio2txt-playback-smoke") { await IntegrationSmoke.runPlayback(library: library) }
         if arguments.contains("--audio2txt-account-smoke") { await IntegrationSmoke.runAccountDeletion(library: library) }
@@ -1137,6 +1149,7 @@ private struct DeleteAccount: View {
 }
 
 private struct Settings: View {
+    @AppStorage("smartFormatting", store: PhraseEditor.preferences) private var smartFormatting = true
     // Capture only the identity displayed in the confirmation, never a token.
     private struct Target: Identifiable { let id: String; let email: String }
     @State private var target: Target?
@@ -1169,6 +1182,13 @@ private struct Settings: View {
                     } else {
                         Button("Скачать локальные модели") { Task { await library.downloadModels() } }
                     }
+                }
+                Section {
+                    Toggle("Умное оформление", isOn: $smartFormatting)
+                } header: {
+                    Text("Диктовка")
+                } footer: {
+                    Text("После остановки диктовки оформляет списки и абзацы, убирает повторы и исправляет оговорки. Работает на iPhone и в клавиатуре Audio2TXT.")
                 }
                 Section {
                     @Bindable var statistics = UsageStatistics.shared

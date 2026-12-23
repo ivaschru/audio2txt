@@ -7,16 +7,15 @@ internal sealed record DictationChunk(float[] Samples, int LeadingOverlap, int T
 /// frames, never bytes or wall-clock time. This keeps the two overlap counts
 /// in the same units as the Python stitcher's word timestamps.
 /// </summary>
-internal sealed class DictationChunker(bool streaming)
+internal sealed class DictationChunker
 {
     internal const int Rate = 16000;
     internal DictationSignal Signal { get; } = new();
-    private const int Leading = Rate / 4, PreviewSilence = Rate * 3 / 5,
+    private const int Leading = Rate / 4,
         Limit = 20 * Rate, ShortPause = Rate * 12 / 100, PauseSearch = 2 * Rate,
-        Context = Rate * 3 / 2, RetainedPause = 2 * Rate;
+        Context = Rate * 3 / 2;
     private readonly List<float> preRoll = new(Leading);
     private readonly List<float> speech = [];
-    private bool previewed;
     private int silence, leadingOverlap;
     private int? lastPause;
 
@@ -28,8 +27,7 @@ internal sealed class DictationChunker(bool streaming)
         energy /= samples.Length;
         Signal.Append(energy, samples.Length);
         bool signal = energy >= 0.000009f;
-        bool longPause = previewed && silence >= RetainedPause;
-        if (!signal && (speech.Count == 0 || longPause))
+        if (!signal && (speech.Count == 0))
         {
             // Preserve a quiet word onset, but never grow the queue with
             // minutes of silence while the dictation key remains held.
@@ -37,22 +35,13 @@ internal sealed class DictationChunker(bool streaming)
             if (preRoll.Count > Leading) preRoll.RemoveRange(0, preRoll.Count - Leading);
             return null;
         }
-        if (speech.Count == 0 || longPause)
+        if (speech.Count == 0)
         {
             speech.AddRange(preRoll);
             preRoll.Clear();
         }
         speech.AddRange(samples);
         silence = signal ? 0 : silence + samples.Length;
-        if (previewed && !signal) return null;
-        previewed = false;
-        if (streaming && silence >= PreviewSilence)
-        {
-            // A thinking pause does not imply the end of a sentence. Replay
-            // the tail so the model can decide punctuation with more context.
-            previewed = true;
-            return Split(speech.Count, Math.Min(Context, speech.Count));
-        }
         if (silence >= ShortPause) lastPause = speech.Count - silence / 2;
         if (speech.Count < Limit) return null;
         if (lastPause is int pause && pause >= Limit - PauseSearch) return Split(pause, Context);
@@ -64,9 +53,6 @@ internal sealed class DictationChunker(bool streaming)
     public DictationChunk? Finish()
     {
         if (speech.Count == 0) return null;
-        // A release after a preview flushes any withheld words without a
-        // second pass over silence. An overlap-only chunk is intentional.
-        if (previewed) speech.RemoveRange(leadingOverlap, speech.Count - leadingOverlap);
         return Split(speech.Count, 0);
     }
 

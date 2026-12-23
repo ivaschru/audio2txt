@@ -12,6 +12,12 @@ static void Require(bool condition, string message)
 // Проверяем тело и дедупликацию без отправки данных из тестовой сборки.
 {
     var switches = new Settings();
+    var previous = JsonSerializer.Deserialize<Settings>("""{"InsertAsYouGo":true,"HoldToDictate":false}""")!;
+    Require(switches.SmartFormatting && previous.SmartFormatting && !previous.HoldToDictate,
+        "smart formatting on fresh install and upgrade");
+    previous.SmartFormatting = false;
+    Require(!JsonSerializer.Deserialize<Settings>(JsonSerializer.Serialize(previous))!.SmartFormatting,
+        "explicit opt-out survives restart");
     var before = DateTimeOffset.Parse("2026-12-19T20:59:59Z");
     using var first = UsageStatistics.Request(switches, UsageEvent.Active, before);
     Require(first?.RequestUri?.AbsolutePath == "/api/v1/windows/usage", "usage platform");
@@ -161,19 +167,17 @@ try
             if (chunker.Append(input) is { } chunk) result = chunk;
         return result;
     }
-    var empty = new DictationChunker(true);
+    var empty = new DictationChunker();
     Require(Feed(empty, 1000, 0) is null && empty.Finish() is null, "empty microphone");
-    var live = new DictationChunker(true);
-    Feed(live, 100, 0);
-    Feed(live, 50, 0.25f);
-    var preview = Feed(live, 30, 0);
-    Require(preview is { Samples.Length: 29600, LeadingOverlap: 0, TrailingOverlap: 24000 }, "preview");
-    Require(Feed(live, 500, 0) is null, "pause only reported once");
-    Require(live.Finish() is { Samples.Length: 24000, LeadingOverlap: 24000, TrailingOverlap: 0 }, "flush preview");
-    var continuous = new DictationChunker(false);
+    var paused = new DictationChunker();
+    Feed(paused, 100, 0);
+    Feed(paused, 50, 0.25f);
+    Require(Feed(paused, 30, 0) is null && Feed(paused, 50, 0.25f) is null, "no insertion on pause");
+    Require(paused.Finish() is { Samples.Length: 45600, LeadingOverlap: 0, TrailingOverlap: 0 }, "one final phrase");
+    var continuous = new DictationChunker();
     Require(Feed(continuous, 1075, 0.1f) is { Samples.Length: 344000, TrailingOverlap: 48000 }, "long speech");
     Require(continuous.Finish() is { Samples.Length: 48000, LeadingOverlap: 48000, TrailingOverlap: 0 }, "flush overlap");
-    var natural = new DictationChunker(false);
+    var natural = new DictationChunker();
     Feed(natural, 940, 0.2f);
     Feed(natural, 10, 0);
     Require(Feed(natural, 50, 0.2f) is { Samples.Length: 302400, TrailingOverlap: 24000 }, "cut in silence");
@@ -186,7 +190,7 @@ try
     Require(delivery.Pending == " и вторая фразы." && delivery.Full == "Первая и вторая фразы.", "pending words");
     delivery.Acknowledge(delivery.Pending.Length);
     Require(delivery.Pending == "", "no repeated words");
-    Console.WriteLine("OK dictation silence, preview, overlapping windows, key release, undelivered suffix");
+    Console.WriteLine("OK dictation silence, pause, overlapping windows, key release, undelivered suffix");
 
     // Synthetic channels exercise the actual mixer without using the
     // operator's microphone or sending anything to a playback device.

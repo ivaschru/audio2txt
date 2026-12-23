@@ -62,6 +62,7 @@ install -m 644 "$runtime"/{offline.py,setup-models.sh} Resources/model-sizes.jso
 # a staged file-recognition engine. Share the source of the timing rules.
 dictation="$bundle/Contents/Resources/Dictation"
 mkdir -p "$dictation"
+python3 -B ../shared/transcription/prepare_editor.py "$dictation/Editor"
 install -m 644 Resources/{dictation.py,dictation_dictionary.py,dictation_stitch.py,recognition_rules.py} "$dictation/"
 install -m 644 ../shared/transcription/dictation/{bpe.vocab,GigaAM.LICENSE} "$dictation/"
 # Every Mac build ships the same Silero model and license inside the signed

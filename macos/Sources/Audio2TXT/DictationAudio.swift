@@ -47,9 +47,9 @@ final class DictationCapture {
     private var chunker: DictationChunker
     private let onChunk: (DictationChunk) -> Void
 
-    init(engine: AVAudioEngine = AVAudioEngine(), streaming: Bool, onChunk: @escaping (DictationChunk) -> Void) {
+    init(engine: AVAudioEngine = AVAudioEngine(), onChunk: @escaping (DictationChunk) -> Void) {
         self.engine = engine
-        chunker = DictationChunker(streaming: streaming)
+        chunker = DictationChunker()
         self.onChunk = onChunk
     }
 
@@ -159,15 +159,11 @@ struct DictationChunker {
     private(set) var signalHistory = DictationSignal()
     static let rate = 16_000
     private static let leadingFrames = rate / 4
-    private static let pauseFrames = rate * 3 / 5
     private static let limitFrames = rate * 20
     private static let shortPauseFrames = rate * 12 / 100
     private static let pauseSearchFrames = rate * 2
     private static let overlapHalfFrames = rate * 3 / 2
     private static let pauseContextFrames = rate * 3 / 2
-    private static let retainedPauseFrames = rate * 2
-    private let streaming: Bool
-    private var previewedPause = false
     private var leading: [Float] = []
     private var speech: [Float] = []
     private var silenceFrames = 0
@@ -175,7 +171,6 @@ struct DictationChunker {
     private var leadingOverlap = 0
     private var partial: [Float] = []
 
-    init(streaming: Bool) { self.streaming = streaming }
 
     // The converter's output size depends on the input device. Measure
     // energy on the same 20 ms grid as Windows and the phone planner,
@@ -219,8 +214,7 @@ struct DictationChunker {
         let rmsSquared = samples.reduce(Float.zero) { $0 + $1 * $1 } / Float(samples.count)
         signalHistory.append(energy: rmsSquared, count: samples.count)
         let signal = rmsSquared >= 0.000009
-        let longerThanRetainedPause = previewedPause && silenceFrames >= Self.retainedPauseFrames
-        if !signal && (speech.isEmpty || longerThanRetainedPause) {
+        if !signal && (speech.isEmpty) {
             // After a very long pause, preserve the newest pre-roll so a
             // quiet word onset still precedes the first above-threshold tap.
             leading.append(contentsOf: samples)
@@ -229,23 +223,12 @@ struct DictationChunker {
             }
             return nil
         }
-        if speech.isEmpty || longerThanRetainedPause {
+        if speech.isEmpty {
             speech.append(contentsOf: leading)
             leading.removeAll(keepingCapacity: true)
         }
         speech.append(contentsOf: samples)
         silenceFrames = signal ? 0 : silenceFrames + samples.count
-        // The live preview at this pause already emitted its stable text.
-        // Accumulate the gap for punctuation while waiting for the speaker.
-        if previewedPause && !signal { return nil }
-        previewedPause = false
-        if streaming && silenceFrames >= Self.pauseFrames {
-            // Paste the stable portion now and let the next decode hear the
-            // end of this phrase again with its continuation. Otherwise the
-            // model treats a thinking pause as the end of the sentence.
-            previewedPause = true
-            return split(at: speech.count, overlap: min(speech.count, Self.pauseContextFrames))
-        }
         if silenceFrames >= Self.shortPauseFrames { lastPause = speech.count - silenceFrames / 2 }
         guard speech.count >= Self.limitFrames else { return nil }
         if let pause = lastPause, pause >= Self.limitFrames - Self.pauseSearchFrames {
@@ -263,13 +246,6 @@ struct DictationChunker {
 
     mutating func finish() -> DictationChunk? {
         guard !speech.isEmpty else { return nil }
-        if previewedPause {
-            // No new speech since the live preview. Send only its exact
-            // retained context so the worker commits the last decoded words.
-            speech.removeLast(speech.count - leadingOverlap)
-            leading.removeAll(keepingCapacity: true)
-            previewedPause = false
-        }
         return split(at: speech.count, overlap: 0)
     }
 

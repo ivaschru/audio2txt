@@ -272,7 +272,8 @@ public partial class MainWindow
             });
             Line("Нажмите кнопку и введите сочетание. Esc отменяет назначение.", true);
             Options("Способ запуска", ["Удерживать", "По нажатию"], prefs.HoldToDictate ? 0 : 1, i => prefs.HoldToDictate = i == 0);
-            Options("Вставка текста", ["После окончания", "По ходу распознавания"], prefs.InsertAsYouGo ? 1 : 0, i => prefs.InsertAsYouGo = i == 1);
+            Toggle("Умное оформление", prefs.SmartFormatting, enabled => prefs.SmartFormatting = enabled);
+            Line("После остановки диктовки оформляет списки и абзацы, убирает повторы и исправляет оговорки.", true);
             int[] minutes = [0, 1, 5, 30, -1];
             Options("Выгружать модель из памяти", ["Сразу", "Через минуту", "Через 5 минут", "Через 30 минут", "Всегда держать"],
                 Array.IndexOf(minutes, prefs.DictationUnloadMinutes), i => { prefs.DictationUnloadMinutes = minutes[i]; dictation.Apply(); });

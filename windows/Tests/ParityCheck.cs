@@ -14,7 +14,7 @@ internal static class ParityCheck
 
     internal static async Task Run(string root)
     {
-        var microphone = new DictationChunker(true);
+        var microphone = new DictationChunker();
         microphone.Append(new float[16000]);
         microphone.Append(Enumerable.Repeat(.5f, 1600).ToArray());
         var meter = microphone.Signal.Read();

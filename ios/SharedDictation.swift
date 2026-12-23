@@ -1,4 +1,28 @@
 import Foundation
+import Audio2TXTEditor
+
+/// Диктовка из «+» и оба пути клавиатуры читают одну настройку устройства.
+/// Если клавиатуре закрыт общий контейнер, её обычный запрос доступа
+/// остаётся прежним. В настройку не попадают ни текст, ни аудио.
+enum PhraseEditor {
+    static let preferences = UserDefaults(suiteName: "group.ru.audio2txt.ios")
+    static var enabled: Bool { preferences?.object(forKey: "smartFormatting") as? Bool ?? true }
+    private static let queue = DispatchQueue(label: "ru.audio2txt.phrase", qos: .userInitiated)
+
+    static func apply(_ raw: String, enabled: Bool) async -> String {
+        guard enabled, !raw.isEmpty else { return raw }
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                let output = FormatVoice(raw) ?? raw
+                // У клавиатуры нет гарантированного времени работы между
+                // фразами. Освобождаем сессию и отображение весов сразу.
+                if Bundle.main.bundleURL.pathExtension == "appex" { ReleaseFormatter() }
+                continuation.resume(returning: output)
+            }
+        }
+    }
+}
+
 
 /// Один отправитель на каждый файл. Атомарная замена не позволяет второму
 /// процессу увидеть частично записанный JSON. В группу не попадают звук,

@@ -85,7 +85,20 @@ def reply(**fields):
     print(json.dumps(fields, ensure_ascii=False), flush=True)
 
 
+def format_phrase(raw):
+    # Редактор нужен только после остановки. При отказе модели сохраняем
+    # результат GigaAM вместе с точным написанием, не выводя диктовку в лог.
+    try:
+        from format_phrase import format_phrase as format_local
+        return format_local(raw)
+    except Exception:
+        return raw
+
+
 def run(root):
+    smart = False
+    fragments = []
+    sys.path.insert(0, str(Path(__file__).with_name("Editor")))
     model = None
     hints = ()
     spelling = Spelling("")
@@ -98,6 +111,8 @@ def run(root):
         request = json.loads(line)
         if "start" in request:
             settings = request["start"]
+            fragments.clear()
+            smart = settings.get("smart", False)
             hints_text = settings.get("hints", "")
             requested = hint_lines(hints_text)
             if model is None or requested != hints:
@@ -133,7 +148,17 @@ def run(root):
         # A noise-only final chunk can still commit words carried forward
         # from a previous decode, so it must also reach the stitcher.
         stable = stitcher.append(result, frames, leading, trailing)
-        reply(text=spelling.append(stable, final=trailing == 0))
+        text = spelling.append(stable, final=trailing == 0)
+        if smart:
+            # Стык может проходить посередине оговорки или списка. Буфер
+            # принадлежит одной диктовке, даже если процесс переживёт отмену.
+            fragments.append(text)
+            if trailing:
+                reply(text="")
+                continue
+            text = format_phrase("".join(fragments))
+            fragments.clear()
+        reply(text=text)
 
 
 if __name__ == "__main__":

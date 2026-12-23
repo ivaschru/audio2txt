@@ -219,7 +219,7 @@ internal sealed partial class Settings
     public bool MeetingDetection { get; set; } = true;
     public bool Dictation { get; set; }
     public bool HoldToDictate { get; set; } = true;
-    public bool InsertAsYouGo { get; set; }
+    public bool SmartFormatting { get; set; } = true;
     public int DictationUnloadMinutes { get; set; } = 1;
     public string? BadgeScreen { get; set; }
     public int BadgeRight { get; set; } = 12;

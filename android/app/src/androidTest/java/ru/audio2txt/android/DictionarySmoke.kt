@@ -11,6 +11,16 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class DictionarySmoke {
+    @Test fun smartFormatting() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as AudioApp
+        // Обычная фраза требует нейросети. Без неё один тест списков мог
+        // бы пройти на одних правилах даже при сломанном ABI библиотеки.
+        org.junit.Assert.assertEquals("Напиши мне завтра, если будет время.",
+            app.formatPhrase("напиши мне завтра если будет время"))
+        org.junit.Assert.assertEquals("Список покупок:\n1. Стол.\n2. Стул.",
+            app.formatPhrase("Список покупок. Первое — стол. Второе — стул."))
+    }
+
     @Test fun voiceInputAndLocalTranscriptionDoNotRequireAnAccount() = runBlocking {
         // Отдельная синтетическая фраза проходит и через путь IME без
         // файловой записи, и через обычный движок без подсказок.

@@ -54,9 +54,12 @@ function preload() {
     if (data.type === "failed") failed(data.reason);
     if (data.type === "result" && current) {
       current = null;
-      button.disabled = false;
-      label.textContent = "Диктовать";
-      notify("result", data.text);
+      // Не запускаем вторую фразу до ответа расширения на первую.
+      notify("result", data.text).finally(() => {
+        if (worker !== instance) return;
+        button.disabled = false;
+        label.textContent = "Диктовать";
+      });
     }
   };
 }

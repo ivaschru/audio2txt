@@ -25,12 +25,11 @@ internal sealed class Dictation : IDisposable
     private DictationSignal? signal;
     private Process? worker;
     private Task recognition = Task.CompletedTask;
-    private Task posting = Task.CompletedTask;
     private DictationDelivery delivery = new();
     private DateTimeOffset unloadAt = DateTimeOffset.MaxValue;
     private int key;
     private ModifierKeys modifiers;
-    private bool hotkeyRegistered, stopping, live, disposed;
+    private bool hotkeyRegistered, stopping, disposed;
     private string? last;
     private string? failure;
     public bool Busy => capture is not null || stopping;
@@ -105,12 +104,11 @@ internal sealed class Dictation : IDisposable
                 DeviceNumber = -1, WaveFormat = new WaveFormat(DictationChunker.Rate, 16, 1),
                 BufferMilliseconds = 20, NumberOfBuffers = 4
             };
-            live = settings.InsertAsYouGo;
             delivery = new();
             failure = null;
             var chunks = Channel.CreateUnbounded<DictationChunk>(
                 new UnboundedChannelOptions { SingleWriter = true, SingleReader = true });
-            var chunker = new DictationChunker(live);
+            var chunker = new DictationChunker();
             signal = chunker.Signal;
             source.DataAvailable += (_, e) =>
             {
@@ -125,7 +123,7 @@ internal sealed class Dictation : IDisposable
             {
                 // RecordingStopped follows the last DataAvailable even when
                 // an audio endpoint vanishes. The channel guarantees order
-                // between previews and the final overlap-only flush.
+                // between audio chunks and the final overlap-only flush.
                 if (chunker.Finish() is { } final) chunks.Writer.TryWrite(final);
                 chunks.Writer.TryComplete(e.Exception);
                 hotkeyWindow.Dispatcher.InvokeAsync(() =>
@@ -176,10 +174,6 @@ internal sealed class Dictation : IDisposable
         if (stopping || capture is null) return;
         if (settings.HoldToDictate && !Held()) { _ = StopAsync(); return; }
         if (signal != null) badge.UpdateSignal(signal);
-        // During streaming the next edit box may gain focus in the middle
-        // of a pause. Never post already accepted characters a second time.
-        if (live && delivery.Pending.Length > 0 && posting.IsCompleted)
-            posting = DeliverAsync();
     }
 
     private async Task DecodeAsync(ChannelReader<DictationChunk> chunks)
@@ -187,10 +181,10 @@ internal sealed class Dictation : IDisposable
         try
         {
             // Capture the settings before the first await. An edit during
-            // live insertion is picked up by the next dictation.
+            // recording is picked up by the next dictation.
             var configuration = JsonSerializer.Serialize(new
             {
-                start = new { hints = settings.ActiveDictionary.Hints, spelling = new TranscriptionDictionary(settings).EffectiveSpelling }
+                start = new { smart = settings.SmartFormatting, hints = settings.ActiveDictionary.Hints, spelling = new TranscriptionDictionary(settings).EffectiveSpelling }
             });
             // Warm up on key-down while speech is still arriving. This
             // single reader is the only owner of the worker's two pipes.
@@ -256,7 +250,6 @@ internal sealed class Dictation : IDisposable
             if (disposed) return;
             recognized = failure is null && delivery.Full.Length > 0;
             if (delivery.Full.Length > 0) last = delivery.Full;
-            await posting;
             // As on Mac, allow the focus to settle briefly after release.
             // A failed post does not consume any character of the suffix.
             long deadline = Environment.TickCount64 + 1000;

@@ -110,6 +110,7 @@ def prepare(destination):
     # The desktop clients ship one dictation protocol from this checkout.
     # The pinned release above still supplies the ordinary recording engine.
     repo = PROJECT.parent
+    subprocess.run([sys.executable, "-B", repo / "shared/transcription/prepare_editor.py", worker / "Editor"], check=True)
     for name in ['dictation.py', 'dictation_dictionary.py', 'dictation_stitch.py', 'recognition_rules.py', 'silero-LICENSE']:
         shutil.copyfile(repo / MAC / name, worker / name)
     for name in ['bpe.vocab', 'GigaAM.LICENSE']:

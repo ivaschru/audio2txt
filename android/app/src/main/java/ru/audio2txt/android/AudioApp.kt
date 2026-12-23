@@ -1,6 +1,8 @@
 package ru.audio2txt.android
 
 import android.app.Application
+import com.chaquo.python.Python
+import com.chaquo.python.android.AndroidPlatform
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
@@ -45,6 +47,7 @@ class AudioApp : Application() {
     ) }
     // Локальная настройка устройства доступна и гостю. В профиль и обмен
     // настроек аккаунта она не попадает. В отладочной сборке запросов нет.
+    private val smartFormatting get() = prefs.getBoolean("smartFormatting", true)
     private val sendUsage get() = prefs.getBoolean("sendUsage",true)
     private fun reportUsage(event: UsageEvent) {
         if (!BuildConfig.DEBUG) usage.record(event,sendUsage)
@@ -158,6 +161,7 @@ class AudioApp : Application() {
                 val next = profile().json().put(key,data.get("value"))
                 prefs.edit().putString(profileKey(account?.id),next.toString()).apply()
             }
+            "smartFormatting" -> prefs.edit().putBoolean(name, data.getBoolean("value")).apply()
             "sendUsage" -> {
                 val enabled = data.getBoolean("value")
                 prefs.edit().putBoolean(name,enabled).apply()
@@ -359,11 +363,30 @@ class AudioApp : Application() {
         change { library.erase(id) }
     }
 
+    // У приложения и IME общий процесс. Сериализуем первый запуск CPython
+    // и последующие обращения к редактору с общей сессией ONNX.
+    @Synchronized internal fun formatPhrase(raw: String): String = try {
+        if (!Python.isStarted()) Python.start(AndroidPlatform(this))
+        Python.getInstance().getModule("audio2txt_editor")
+            .callAttr("format_phrase", raw).toString().ifBlank { raw }
+    } catch (_: Exception) {
+        // Сбой редактора не отменяет успешную диктовку. Текст не логируем.
+        raw
+    } catch (_: UnsatisfiedLinkError) {
+        raw
+    }
+
     internal val canDictate get() = models.ready(false)
 
     internal suspend fun recognizePhrase(wav: ByteArray): String {
         try {
-            val result = engine.dictate(wav,dictionary())
+            val smart = smartFormatting
+            val raw = engine.dictate(wav,dictionary())
+            // Оба вызова, из приложения и клавиатуры, ждут одну законченную фразу.
+            // withContext не отдаст её отменённой клавиатуре после смены поля.
+            val result = if (smart && raw.isNotBlank()) withContext(Dispatchers.Default) {
+                formatPhrase(raw)
+            } else raw
             reportUsage(UsageEvent.DICTATION_OK)
             return result
         } catch (e: Exception) {
@@ -792,6 +815,7 @@ class AudioApp : Application() {
             "player" to metrics.opt("player"),
             "recognizing" to recognizing, "alert" to alert, "expired" to expiredSession, "balanceTime" to balanceTime, "dictation" to dictation,
             "dictationHints" to dictionary.hints, "dictationSpelling" to dictionary.spelling,
+            "smartFormatting" to smartFormatting,
             "sendUsage" to sendUsage, "account" to me?.email,"auto" to autoEnabled(),"retention" to retention,
             "micAllowed" to (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
                 android.content.pm.PackageManager.PERMISSION_GRANTED),

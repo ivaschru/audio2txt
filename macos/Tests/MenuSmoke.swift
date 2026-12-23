@@ -191,10 +191,25 @@ struct MenuSmoke {
         // Сбой воспроизводился при выделении текста до клика по карандашу.
         // Простое выделение в уже открытом поле ввода его не вызывало.
         host.layoutSubtreeIfNeeded()
-        guard let label = find(NSTextField.self, in: host), label.isSelectable else {
-            throw Failure("Название нельзя выделить перед переименованием.")
+        // В новых SDK SwiftUI создаёт AXStaticText без NSTextField.
+        // Проверяем публичные признаки и реальное выделение, без привязки
+        // к имени приватного класса, которым реализован Text.
+        func selectableTitle(in view: NSView) -> NSView? {
+            if let label = view as? NSTextField, label.isSelectable, label.stringValue == name { return label }
+            if view.accessibilityRole() == .staticText, view.accessibilityValue() as? String == name,
+               view.responds(to: #selector(NSText.selectAll(_:))) { return view }
+            for child in view.subviews {
+                if let label = selectableTitle(in: child) { return label }
+            }
+            return nil
         }
-        label.selectText(nil)
+        guard let label = selectableTitle(in: host) else { throw Failure("Название нельзя выделить перед переименованием.") }
+        if let field = label as? NSTextField {
+            field.selectText(nil)
+        } else {
+            _ = label.perform(#selector(NSText.selectAll(_:)), with: nil)
+            guard label.accessibilitySelectedText() == name else { throw Failure("Не выделился текст названия.") }
+        }
         host.rootView = title(renaming: true)
         host.layoutSubtreeIfNeeded()
         guard let editor = find(NSTextView.self, in: host), window.makeFirstResponder(editor),
@@ -212,8 +227,7 @@ struct MenuSmoke {
         // саму отрисовку на белом фоне без доступа к содержимому экрана.
         for _ in 0..<20 {
             try await Task.sleep(for: .milliseconds(25))
-            guard let restored = find(NSTextField.self, in: host), restored.isSelectable,
-                  restored.stringValue == name,
+            guard selectableTitle(in: host) != nil,
                   let image = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { continue }
             host.cacheDisplay(in: host.bounds, to: image)
             for y in 0..<image.pixelsHigh {

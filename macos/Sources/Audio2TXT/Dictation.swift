@@ -8,11 +8,6 @@ enum DictationStart: String, Codable, CaseIterable {
     var title: String { self == .hold ? "Удерживать" : "По нажатию" }
 }
 
-enum DictationInsertion: String, Codable, CaseIterable {
-    case after, streaming
-    var title: String { self == .after ? "После окончания" : "По ходу распознавания" }
-}
-
 enum DictationRetention: Int, Codable, CaseIterable {
     case immediately = 0, minute = 60, fiveMinutes = 300, halfHour = 1800, always = -1
 
@@ -36,7 +31,13 @@ struct DictationSettings: Codable, Equatable {
     var enabled = false
     var shortcut: DictationShortcut?
     var start = DictationStart.hold
-    var insertion = DictationInsertion.after
+    // Старый JSON содержит insertion, но ещё не содержит smartFormatting.
+    // Optional даёт декодеру сохранить горячую клавишу, словарь и прочие поля.
+    private var smartFormatting: Bool?
+    var formatDictation: Bool {
+        get { smartFormatting ?? true }
+        set { smartFormatting = newValue }
+    }
     var retention = DictationRetention.minute
     // Optional fields keep saved shortcuts readable when upgrading.
     var dictionaryHints: String?
@@ -86,7 +87,7 @@ final class Dictation: ObservableObject {
     }
 
     private final class Session {
-        let mode: DictationInsertion
+        let formatDictation: Bool
         var fragments: [String] = []
         var capture: DictationCapture?
         var finalSignal = DictationSignal()
@@ -97,8 +98,8 @@ final class Dictation: ObservableObject {
         var undeliveredText = ""
         var completedRecognition = false
 
-        init(mode: DictationInsertion) {
-            self.mode = mode
+        init(formatDictation: Bool) {
+            self.formatDictation = formatDictation
         }
     }
 
@@ -268,7 +269,7 @@ final class Dictation: ObservableObject {
             return
         }
         undelivered = nil
-        let session = Session(mode: preferences.insertion)
+        let session = Session(formatDictation: preferences.formatDictation)
         // Freeze both fields before asking for microphone access. In this
         // path the worker performs the only spelling pass on stable text.
         let terms = dictionary.value
@@ -309,19 +310,19 @@ final class Dictation: ObservableObject {
             }
             do {
                 if let engine = prepared?.engineForCurrentDevice() {
-                    let capture = DictationCapture(engine: engine, streaming: session.mode == .streaming, onChunk: onChunk)
+                    let capture = DictationCapture(engine: engine, onChunk: onChunk)
                     // Core Audio can reconfigure the input even without a
                     // device change. Rebuild the graph if the cached one fails.
                     if (try? capture.start()) != nil { session.capture = capture }
                 }
                 if session.capture == nil {
-                    let capture = DictationCapture(streaming: session.mode == .streaming, onChunk: onChunk)
+                    let capture = DictationCapture(onChunk: onChunk)
                     try capture.start()
                     session.capture = capture
                 }
                 self.phase = .listening
                 self.paste.prepareActiveEditor()
-                worker.warm(hints: terms.hints, spelling: terms.spelling) { [weak self, weak session] result in
+                worker.warm(hints: terms.hints, spelling: terms.spelling, smart: session.formatDictation) { [weak self, weak session] result in
                     guard let self, let session, self.session === session else { return }
                     if case .failure(let error) = result { self.fail(error.localizedDescription) }
                 }
@@ -362,7 +363,6 @@ final class Dictation: ObservableObject {
                     // The spelling pass can split a fragment before a
                     // pending phrase. Its reply already owns all spaces.
                     session.fragments.append(text)
-                    if session.mode == .streaming { self.deliver(text, session: session) }
                 }
                 self.finishIfReady(session)
             case .failure(let error):
@@ -386,14 +386,14 @@ final class Dictation: ObservableObject {
         guard session.inputClosed, session.pendingChunks == 0 else { return }
         if !session.completedRecognition {
             session.completedRecognition = true
-            // Одна фраза может распознаваться и вставляться по частям.
+            // Дождались последнего блока и закрытия входа. Вставляем фразу целиком.
             // Считаем только её итог до возможного повторного входа из paste.
             UsageStatistics.shared.record(session.fragments.isEmpty ? .dictationError : .dictationOK)
             lastFinished = ProcessInfo.processInfo.systemUptime
             let text = session.fragments.joined()
             if !text.isEmpty { lastText = text }
             paste.finish()
-            if session.mode == .after, !text.isEmpty { deliver(text, session: session); return }
+            if !text.isEmpty { deliver(text, session: session); return }
         }
         // The last failed batch can complete synchronously inside finish().
         guard self.session === session, session.pendingPastes == 0 else { return }

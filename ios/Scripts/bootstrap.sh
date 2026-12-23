@@ -91,6 +91,15 @@ sherpa="$work/build-ios-no-tts/sherpa-onnx.xcframework"
 # В комплекте Sherpa старый ONNX Runtime. Для opset 21 Nemotron линкуем
 # только 1.24.4, вместе с ним собираются операторы Accelerate сборки 27.
 ort="$work/ort/onnxruntime-ios-static-xcframework-1.24.4/onnxruntime.xcframework"
+# Программный код редактора зашит в пакет. У расширения тот же Python,
+# одна копия весов и свой процесс. Срез для симулятора оставляем отдельным.
+take_file "${AUDIO2TXT_PYTHON_IOS:-$cache/python-ios.tar.gz}" \
+    https://github.com/beeware/Python-Apple-support/releases/download/3.13-b20/Python-3.13-iOS-support.b20.tar.gz \
+    python.tar.gz 817b564fc4cc89be39ae1b165c8e1840efcbbfa3dfdd4e66dc2937319ce229a5
+tar -xzf python.tar.gz Python.xcframework
+python3 -B "$project/../shared/transcription/prepare_editor.py" "$work/Editor" --ort
+cp "$bridge/EditorBridge.h" "$native/include/"
+printf '\nmodule Audio2TXTEditor { header "EditorBridge.h" export * }\n' >> "$native/include/module.modulemap"
 build_slice() {
     local platform="$1" target="$2" slice="$3" dst="$native/$1"
     mkdir -p "$dst"
@@ -103,12 +112,19 @@ build_slice() {
     xcrun nmedit -arch arm64 -R factory.txt -o sherpa.a "$sherpa/$slice/libsherpa-onnx.a"
     xcrun libtool -static -arch_only arm64 -o "$dst/libAudio2TXT.a" bridge.o sherpa.a "$ort/$slice/onnxruntime.framework/onnxruntime"
     rm bridge.o sherpa.a
+    xcrun --sdk "$platform" clang++ -target "$target" -std=c++17 -O3 -fobjc-arc \
+        -I"$work/Python.xcframework/$slice/include/python3.13" \
+        -I"$ort/ios-arm64/onnxruntime.framework/Headers" -c "$bridge/EditorBridge.mm" -o "$dst/editor.o"
+    ln -s "../../Python.xcframework/$slice/Python.framework" "$dst/Python.framework"
+    # Основное приложение уже линкует ORT для GigaAM. Клавиатуре нужен только ORT.
+    xcrun lipo "$ort/$slice/onnxruntime.framework/onnxruntime" -thin arm64 -output "$dst/libEditorORT.a" 2>/dev/null ||
+        cp "$ort/$slice/onnxruntime.framework/onnxruntime" "$dst/libEditorORT.a"
 }
 build_slice iphoneos arm64-apple-ios17.0 ios-arm64
 build_slice iphonesimulator arm64-apple-ios17.0-simulator ios-arm64_x86_64-simulator
 # Меняем только генерируемые ресурсы уже после сборки и проверки обоих
 # срезов. Весам и скачанным файлам на iPhone эта операция не нужна.
-for folder in PortableEngine Native; do
+for folder in PortableEngine Native Editor Python.xcframework; do
     if [[ -d "$deps/$folder" ]]; then mv "$deps/$folder" "$work/$folder.previous"; fi
     mv "$work/$folder" "$deps/"
 done

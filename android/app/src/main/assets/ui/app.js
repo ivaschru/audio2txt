@@ -669,6 +669,7 @@ function drawSheet(force = false) {
                 selectSetting("Хранить аудио",[[1,"1 день"],[7,"7 дней"],[30,"30 дней"],[365,"365 дней"],[0,"Всегда"]],
                     state.retention,value=>setting("retention",Number(value)))),
                 el("small","muted","Срок отсчитывается после сохранения расшифровки."),
+                group(check("Умное оформление",state.smartFormatting ?? true,value=>setting("smartFormatting",value))),
                 group(check("Отправлять статистику",state.sendUsage ?? true,value=>setting("sendUsage",value))),
                 el("small","muted","Считаем активные установки по дням, локальные расшифровки, диктовки и ошибки. Без аудио, текста и идентификаторов."),
                 group(link("Политика конфиденциальности",()=>native("privacy"),"text"),
