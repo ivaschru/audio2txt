@@ -402,15 +402,26 @@ public partial class MainWindow : Window
     {
         if (capture is { } current && capturing is { } item)
         {
-            ShowCapture();
             capturing = null;
             EmptyRecord.IsEnabled = false;
             trayRecord.Enabled = false;
             trayRecord.Text = "Сохранение записи…";
-            captureWindow?.Saving(0);
+            // Один источник времени и один прогресс для двух окон. Если
+            // панель скрыта, остановка из библиотеки не открывает её снова.
+            void Saving(int percent)
+            {
+                // Progress<T> доставляет сообщения через очередь диспетчера.
+                // Последний процент может прийти после закрытия этой записи.
+                if (capture != current) return;
+                var elapsed = current.Elapsed.ToString(@"hh\:mm\:ss");
+                ShowCaptureBar(elapsed, percent);
+                captureWindow?.Saving(elapsed, percent);
+            }
             try
             {
-                var recording = await current.StopAsync(new Progress<int>(p => captureWindow?.Saving(p)));
+                var stopping = current.StopAsync(new Progress<int>(Saving));
+                Saving(0);
+                var recording = await stopping;
                 item.AudioName = Path.GetFileName(recording);
                 item.Duration = (int)Math.Min(int.MaxValue, current.Elapsed.TotalMilliseconds);
                 library.Add(item);
@@ -423,7 +434,9 @@ public partial class MainWindow : Window
             finally
             {
                 captureWindow?.ForceClose();
+                captureWindow = null;
                 capture = null;
+                CaptureBar.Visibility = Visibility.Collapsed;
                 trayStatus.Visible = false;
                 trayRecord.Enabled = true;
                 EmptyRecord.Content = "Старт записи";
@@ -436,22 +449,43 @@ public partial class MainWindow : Window
         var now = DateTimeOffset.Now;
         var created = new Recording { Created = now, LocalOwner = account?.AccountId, Title = $"Запись на Windows · {now:dd.MM.yyyy HH:mm}" };
         capture = new AudioCapture(library.Folder(created), systemAudio: true);
+        try { await capture.StartAsync(); }
+        catch (Exception ex) { capture = null; Status("Не удалось открыть аудиовход или выход. " + ex.Message); ShowLibrary(); SetupRecording(); return; }
         capturing = created;
-        try { await capture.StartAsync(); EmptyRecord.Content = "Остановить запись"; ShowCapture(); trayStatus.Visible = true; }
-        catch (Exception ex) { capture = null; capturing = null; Status("Не удалось открыть аудиовход или выход. " + ex.Message); ShowLibrary(); SetupRecording(); }
+        EmptyRecord.Content = "Остановить запись";
+        trayStatus.Visible = true;
+        captureWindow = new CaptureWindow(capture, () => _ = ToggleRecord(), library.Preferences, library.SaveSettings);
+        captureWindow.IsVisibleChanged += (_, e) => CaptureVisibility((bool)e.NewValue);
+        var elapsed = capture.Elapsed.ToString(@"hh\:mm\:ss");
+        ShowCaptureBar(elapsed);
+        captureWindow.UpdateLevels(elapsed);
+        ShowCapture();
     }
 
-    private void ShowCapture()
+    private void ShowCapture() => captureWindow?.ShowPanel();
+
+    private void ShowCaptureBar(string elapsed, int? percent = null)
     {
-        if (capture is null) return;
-        if (captureWindow is null)
-        {
-            captureWindow = new CaptureWindow(capture, () => _ = ToggleRecord());
-            captureWindow.Closed += CaptureClosed;
-        }
-        captureWindow.Show();
+        CaptureState.Text = percent is null ? "Идёт запись" : $"Сохранение · {percent}%";
+        CaptureTime.Text = elapsed;
+        CaptureStop.Visibility = percent is null ? Visibility.Visible : Visibility.Collapsed;
+        CaptureBar.Visibility = Visibility.Visible;
     }
-    private void CaptureClosed(object? sender, EventArgs e) => captureWindow = null;
+
+    // Событие видимости учитывает также закрытие через Alt+F4 и возврат из трея.
+    private void CaptureVisibility(bool shown) =>
+        CaptureToggle.Content = shown ? "Скрыть панель" : "Показать панель";
+
+    private void ToggleCaptureClick(object sender, RoutedEventArgs e)
+    {
+        if (captureWindow is { IsVisible: true }) captureWindow.Hide();
+        else ShowCapture();
+    }
+
+    private async void StopCaptureClick(object sender, RoutedEventArgs e)
+    {
+        if (capturing is not null) await ToggleRecord();
+    }
 
     private void Tick()
     {
@@ -461,7 +495,8 @@ public partial class MainWindow : Window
             var label = active.Elapsed.ToString(@"hh\:mm\:ss");
             trayRecord.Text = $"Остановить запись ({label})";
             tray.Text = $"Audio2TXT · запись {label}";
-            captureWindow?.UpdateLevels();
+            CaptureTime.Text = label;
+            captureWindow?.UpdateLevels(label);
             if (active.Failure is not null) _ = ToggleRecord();
         }
         else if (capture is null) { tray.Text = "Audio2TXT"; trayRecord.Text = "Старт записи"; }

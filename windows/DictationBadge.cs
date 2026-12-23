@@ -1,10 +1,8 @@
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Threading;
-using Forms = System.Windows.Forms;
 
 namespace Audio2TXT;
 
@@ -15,8 +13,7 @@ namespace Audio2TXT;
 /// </summary>
 internal sealed class DictationBadge : Window
 {
-    private readonly Settings settings;
-    private readonly Action saveSettings;
+    private readonly FloatingPanel position;
     private readonly DispatcherTimer dismiss = new() { Interval = TimeSpan.FromSeconds(5) };
     private readonly TextBlock label = new() { TextWrapping = TextWrapping.Wrap, MaxWidth = 290, FontWeight = FontWeights.SemiBold };
     private readonly StackPanel buttons = new() { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 10, 0, 0) };
@@ -24,13 +21,9 @@ internal sealed class DictationBadge : Window
     private readonly TextBlock duration = new() { Margin = new Thickness(10, 0, 0, 0) };
     private readonly StackPanel waveform = new() { Orientation = Orientation.Horizontal, Height = 38,
         HorizontalAlignment = HorizontalAlignment.Center };
-    private IntPtr handle;
-    private System.Drawing.Point? drag;
 
     public DictationBadge(Settings settings, Action saveSettings)
     {
-        this.settings = settings;
-        this.saveSettings = saveSettings;
         Title = "Диктовка Audio2TXT";
         ShowActivated = false;
         ShowInTaskbar = false;
@@ -44,7 +37,7 @@ internal sealed class DictationBadge : Window
         SetResourceReference(FontSizeProperty, "BodySize");
         SetResourceReference(ForegroundProperty, "Ink");
         dot.SetResourceReference(TextBlock.ForegroundProperty, "Accent");
-        var heading = new DockPanel { Cursor = Cursors.SizeAll };
+        var heading = new DockPanel { Background = System.Windows.Media.Brushes.Transparent };
         heading.Children.Add(dot);
         DockPanel.SetDock(duration, Dock.Right);
         heading.Children.Add(duration);
@@ -72,40 +65,17 @@ internal sealed class DictationBadge : Window
         dismiss.Tick += (_, _) => { dismiss.Stop(); Hide(); };
         SourceInitialized += (_, _) =>
         {
-            handle = new WindowInteropHelper(this).Handle;
+            var handle = new WindowInteropHelper(this).Handle;
             const int exStyle = -20, noActivate = 0x08000000, toolWindow = 0x80;
             SetWindowLong(handle, exStyle, GetWindowLong(handle, exStyle) | noActivate | toolWindow);
         };
-        // Only the heading drags. A click on a recovery button must not
-        // move the panel or give it the user's keyboard focus.
-        heading.MouseLeftButtonDown += (_, e) =>
-        {
-            GetWindowRect(handle, out var rect);
-            var point = Forms.Cursor.Position;
-            drag = new(point.X - rect.Left, point.Y - rect.Top);
-            heading.CaptureMouse();
-            e.Handled = true;
-        };
-        heading.MouseMove += (_, _) =>
-        {
-            if (drag is not { } offset) return;
-            var point = Forms.Cursor.Position;
-            Move(point.X - offset.X, point.Y - offset.Y);
-        };
-        heading.MouseLeftButtonUp += (_, _) =>
-        {
-            if (drag is null) return;
-            drag = null;
-            heading.ReleaseMouseCapture();
-            var screen = Forms.Screen.FromPoint(Forms.Cursor.Position);
-            GetWindowRect(handle, out var rect);
-            settings.BadgeScreen = screen.DeviceName;
-            settings.BadgeRight = screen.WorkingArea.Right - rect.Right;
-            settings.BadgeTop = rect.Top - screen.WorkingArea.Top;
-            saveSettings();
-            Position();
-        };
-        heading.LostMouseCapture += (_, _) => drag = null;
+        position = new FloatingPanel(this, heading,
+            () => (settings.BadgeScreen, settings.BadgeRight, settings.BadgeTop),
+            (screen, right, top) =>
+            {
+                (settings.BadgeScreen, settings.BadgeRight, settings.BadgeTop) = (screen, right, top);
+                saveSettings();
+            });
         Closed += (_, _) => dismiss.Stop();
     }
 
@@ -128,7 +98,7 @@ internal sealed class DictationBadge : Window
         }
         if (!IsVisible) Show();
         UpdateLayout();
-        if (drag is null) Position();
+        position.Position();
         if (transient) dismiss.Start();
     }
 
@@ -147,23 +117,6 @@ internal sealed class DictationBadge : Window
         }
     }
 
-    private void Position()
-    {
-        var screen = Forms.Screen.AllScreens.FirstOrDefault(s => s.DeviceName == settings.BadgeScreen);
-        var area = (screen ?? Forms.Screen.FromPoint(Forms.Cursor.Position)).WorkingArea;
-        GetWindowRect(handle, out var rect);
-        int right = area.Right - (rect.Right - rect.Left), bottom = area.Bottom - (rect.Bottom - rect.Top);
-        int left = right - (screen is not null ? settings.BadgeRight : 12);
-        int top = area.Top + (screen is not null ? settings.BadgeTop : 12);
-        Move(Math.Max(area.Left, Math.Min(right, left)), Math.Max(area.Top, Math.Min(bottom, top)));
-    }
-
-    private void Move(int left, int top) =>
-        SetWindowPos(handle, IntPtr.Zero, left, top, 0, 0, 0x0001 | 0x0004 | 0x0010);
-
-    [StructLayout(LayoutKind.Sequential)] private struct Bounds { public int Left, Top, Right, Bottom; }
-    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, out Bounds bounds);
-    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr window, IntPtr other, int x, int y, int width, int height, int flags);
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] private static extern int GetWindowLong(IntPtr window, int index);
     [DllImport("user32.dll", EntryPoint = "SetWindowLongW")] private static extern int SetWindowLong(IntPtr window, int index, int value);
 }

@@ -22,6 +22,25 @@ public partial class MainWindow
             var window = new MainWindow(library);
             try
             {
+                // Экран слева от основного, панель задач сверху. Проверяем
+                // обычный отступ и возврат в границы меньшего монитора.
+                var area = new System.Drawing.Rectangle(-1280, 40, 1280, 720);
+                if (FloatingPanel.Origin(area, 336, 240, 24, 72) != new System.Drawing.Point(-360, 112) ||
+                    FloatingPanel.Origin(area, 336, 240, 2000, 900) != new System.Drawing.Point(-1280, 520) ||
+                    FloatingPanel.Origin(area, 336, 240, -20, -30) != new System.Drawing.Point(-336, 40))
+                    throw new InvalidDataException("Панель оказалась вне рабочей области.");
+                var settings = library.Preferences;
+                settings.BadgeScreen = "primary";
+                settings.CaptureScreen = "left";
+                settings.CaptureRight = 24;
+                settings.CaptureTop = 72;
+                library.SaveSettings();
+                var restored = new Library(root.FullName).Preferences;
+                if (restored is not { BadgeScreen: "primary", BadgeRight: 12, BadgeTop: 12,
+                    CaptureScreen: "left", CaptureRight: 24, CaptureTop: 72 })
+                    throw new InvalidDataException("Потеряно отдельное положение панели записи.");
+                if (window.CaptureBar.Visibility != Visibility.Collapsed)
+                    throw new InvalidDataException("Плашка записи видна до старта.");
                 foreach (var theme in new[] { "Светлая", "Тёмная" })
                 {
                     library.Preferences.Theme = theme;
@@ -38,6 +57,27 @@ public partial class MainWindow
                         window.SyncRing.ActualWidth != 16 || window.SyncRing.ActualHeight != 16)
                         throw new InvalidDataException("Индикатор синхронизации смещён.");
                     window.ShowSync(false);
+
+                    // Показываем состояния без открытия микрофона и
+                    // системного выхода на установочном runner Windows.
+                    window.ShowCaptureBar("01:23:45");
+                    window.CaptureVisibility(false);
+                    panel.Measure(size);
+                    panel.Arrange(new Rect(size));
+                    if (window.CaptureBar.Visibility != Visibility.Visible ||
+                        window.CaptureTime.Text != "01:23:45" || window.CaptureState.Text != "Идёт запись" ||
+                        window.CaptureStop.Visibility != Visibility.Visible ||
+                        !Equals(window.CaptureToggle.Content, "Показать панель") ||
+                        window.CaptureTime.ActualWidth <= 0 || window.CaptureToggle.ActualWidth <= 0 ||
+                        window.CaptureStop.ActualWidth <= 0)
+                        throw new InvalidDataException("При скрытой панели недоступны время или управление.");
+                    window.CaptureVisibility(true);
+                    window.ShowCaptureBar("01:23:45", 46);
+                    if (window.CaptureTime.Text != "01:23:45" || window.CaptureState.Text != "Сохранение · 46%" ||
+                        !Equals(window.CaptureToggle.Content, "Скрыть панель") ||
+                        window.CaptureStop.Visibility != Visibility.Collapsed)
+                        throw new InvalidDataException("Во время сохранения неверный прогресс или доступен повторный стоп.");
+                    window.CaptureBar.Visibility = Visibility.Collapsed;
                 }
 
                 var args = new RoutedEventArgs();

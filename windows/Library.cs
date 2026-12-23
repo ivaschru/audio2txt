@@ -224,6 +224,11 @@ internal sealed partial class Settings
     public string? BadgeScreen { get; set; }
     public int BadgeRight { get; set; } = 12;
     public int BadgeTop { get; set; } = 12;
+    // Координаты двух окон относятся к мониторам этого компьютера.
+    // Храним их независимо, вне синхронизируемых настроек кабинета.
+    public string? CaptureScreen { get; set; }
+    public int CaptureRight { get; set; } = 12;
+    public int CaptureTop { get; set; } = 12;
     public string DictationKey { get; set; } = "F8";
     public HashSet<string> AutoSyncAccounts { get; set; } = [];
 }

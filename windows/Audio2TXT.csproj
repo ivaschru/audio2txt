@@ -8,7 +8,7 @@
     <Nullable>enable</Nullable>
     <AssemblyName>Audio2TXT</AssemblyName>
     <RootNamespace>Audio2TXT</RootNamespace>
-    <Version>1.7.0</Version>
+    <Version>1.7.1</Version>
     <!-- Канал хранится отдельно от числовой ProductVersion, общей для
          программы и установщика. В стабильной сборке номер беты равен 0. -->
     <WindowsBeta>1</WindowsBeta>

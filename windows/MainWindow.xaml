@@ -43,6 +43,7 @@
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
         <DockPanel x:Name="TopBar" Margin="18,15,10,8">
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
@@ -271,7 +272,21 @@
         </Grid>
         <ContentControl Grid.RowSpan="2" x:Name="SettingsView" Visibility="Collapsed"
                         HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"/>
-        <DockPanel Grid.Row="2" Margin="16,6,16,9">
+        <!-- Общее управление остаётся доступным и в настройках, и в
+             библиотеке. Статус загрузки модели занимает отдельную строку. -->
+        <Border x:Name="CaptureBar" Grid.Row="2" Margin="16,6,16,0" Padding="12,8"
+                Visibility="Collapsed" Background="{DynamicResource Panel}" CornerRadius="12">
+            <DockPanel>
+                <Button x:Name="CaptureStop" DockPanel.Dock="Right" Click="StopCaptureClick"
+                        Content="Стоп" AutomationProperties.Name="Остановить запись"
+                        Style="{StaticResource Primary}" Margin="10,0,0,0"/>
+                <Button x:Name="CaptureToggle" DockPanel.Dock="Right" Click="ToggleCaptureClick" Margin="0"/>
+                <TextBlock Text="●" Foreground="{DynamicResource Accent}" Margin="0,0,8,0" VerticalAlignment="Center"/>
+                <TextBlock x:Name="CaptureState" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                <TextBlock x:Name="CaptureTime" Typography.NumeralAlignment="Tabular" VerticalAlignment="Center"/>
+            </DockPanel>
+        </Border>
+        <DockPanel Grid.Row="3" Margin="16,6,16,9">
             <Button x:Name="UndoTrash" DockPanel.Dock="Right" Visibility="Collapsed" Click="UndoTrashClick"
                     Padding="10,4" Margin="10,0,0,0" AutomationProperties.Name="Отменить перенос в корзину">Отменить</Button>
             <Button x:Name="CancelModelDownload" DockPanel.Dock="Right" Visibility="Collapsed"
@@ -282,7 +297,7 @@
                        AutomationProperties.LiveSetting="Polite" TextWrapping="Wrap"/>
         </DockPanel>
         <!-- The guide is a transient layer. Its examples never create fake library entries. -->
-        <Grid x:Name="Tour" Grid.RowSpan="3" Background="#55000000" Visibility="Collapsed" KeyboardNavigation.TabNavigation="Cycle">
+        <Grid x:Name="Tour" Grid.RowSpan="4" Background="#55000000" Visibility="Collapsed" KeyboardNavigation.TabNavigation="Cycle">
             <Border x:Name="Highlight" IsHitTestVisible="False" BorderBrush="#FF976D" BorderThickness="3"
                     CornerRadius="11" HorizontalAlignment="Left" VerticalAlignment="Top"/>
             <Border x:Name="Guide" Background="{DynamicResource Paper}" BorderBrush="{DynamicResource Edge}"

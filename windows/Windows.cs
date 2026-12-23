@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
-using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using NAudio.CoreAudioApi;
@@ -28,6 +27,7 @@ internal static class Corner
 
 internal sealed class CaptureWindow : Window
 {
+    private readonly FloatingPanel position;
     private readonly AudioCapture capture;
     private readonly TextBlock time = new() { FontSize = 30, FontWeight = FontWeights.SemiBold };
     private readonly TextBlock microphoneText = new(), systemText = new();
@@ -41,12 +41,13 @@ internal sealed class CaptureWindow : Window
     private long nextDb;
     private bool allowClose;
 
-    internal CaptureWindow(AudioCapture capture, Action stop)
+    internal CaptureWindow(AudioCapture capture, Action stop, Settings settings, Action saveSettings)
     {
         this.capture = capture;
         Style = (Style)Application.Current.FindResource(typeof(Window));
         Title = "Запись Audio2TXT";
         Width = 336;
+        WindowStyle = WindowStyle.None;
         SizeToContent = SizeToContent.Height;
         ResizeMode = ResizeMode.NoResize;
         ShowInTaskbar = false;
@@ -57,13 +58,17 @@ internal sealed class CaptureWindow : Window
         DockPanel.SetDock(stopButton, Dock.Right);
         stopButton.Style = (Style)Application.Current.FindResource("Primary");
         controls.Children.Add(stopButton);
+        var grip = new TextBlock { Text = "⠿", FontSize = 22, Margin = new Thickness(0, 0, 8, 0),
+            VerticalAlignment = VerticalAlignment.Center, ToolTip = "Перетащите панель записи" };
+        grip.SetResourceReference(TextBlock.ForegroundProperty, "Secondary");
+        controls.Children.Add(grip);
         controls.Children.Add(time);
         stopButton.Click += (_, _) => stop();
         panel.Children.Add(controls);
         // Скрытая панель по-прежнему доступна из трея, в том числе
         // при сведении дорожек. Не вызываем stop при сворачивании.
         var hide = new Button { Content = "Скрыть", Margin = new Thickness(0, 12, 0, 0),
-            ToolTip = "Скрыть панель. Вернуть её можно из меню Audio2TXT в трее." };
+            ToolTip = "Запись продолжится. Вернуть панель можно в главном окне или в трее." };
         hide.Click += (_, _) => Hide();
         var levels = new StackPanel();
         levels.Children.Add(microphoneText); levels.Children.Add(microphone);
@@ -83,15 +88,32 @@ internal sealed class CaptureWindow : Window
         AutomationProperties.SetName(microphone, "Уровень микрофона");
         AutomationProperties.SetName(system, "Уровень системного звука");
         AutomationProperties.SetName(saving, "Сохранение записи");
-        Content = panel;
-        SourceInitialized += (_, _) => Corner.Place(this);
+        var frame = new Border { Child = panel, BorderThickness = new Thickness(1) };
+        frame.SetResourceReference(Border.BorderBrushProperty, "Edge");
+        frame.SetResourceReference(Border.BackgroundProperty, "Paper");
+        Content = frame;
+        position = new FloatingPanel(this, frame,
+            () => (settings.CaptureScreen, settings.CaptureRight, settings.CaptureTop),
+            (screen, right, top) =>
+            {
+                (settings.CaptureScreen, settings.CaptureRight, settings.CaptureTop) = (screen, right, top);
+                saveSettings();
+            });
         Closing += (_, e) => { if (!allowClose) { e.Cancel = true; Hide(); } };
-        UpdateLevels();
     }
 
-    internal void UpdateLevels()
+    internal void ShowPanel()
     {
-        time.Text = capture.Elapsed.ToString(@"hh\:mm\:ss");
+        // После Show у окна уже есть HWND и итоговый размер. При возврате
+        // из трея монитор или его рабочая область могли измениться.
+        Show();
+        UpdateLayout();
+        position.Position();
+    }
+
+    internal void UpdateLevels(string elapsed)
+    {
+        time.Text = elapsed;
         microphone.Value = capture.MicrophoneLevel;
         system.Value = capture.SystemLevel;
         // Bars follow the 200 ms clock; the numbers change only twice a
@@ -103,9 +125,9 @@ internal sealed class CaptureWindow : Window
         systemText.Text = $"Звук Windows · {Decibels(system.Value)}";
     }
 
-    internal void Saving(int percent)
+    internal void Saving(string elapsed, int percent)
     {
-        time.Text = capture.Elapsed.ToString(@"hh\:mm\:ss");
+        time.Text = elapsed;
         Title = "Сохранение записи";
         stopButton.Content = $"{percent}%";
         AutomationProperties.SetName(stopButton, $"Сохранение записи · {percent}%");
