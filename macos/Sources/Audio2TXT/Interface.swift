@@ -994,9 +994,10 @@ private struct RecordingSetupView: View {
                     if checkingSystemAudio {
                         ProgressView().controlSize(.small).accessibilityLabel("Проверяем доступ к звуку Mac")
                     } else if access.systemAudio {
-                        permissionGranted
+                        Label("Подключено", systemImage: "checkmark.circle")
+                            .audioFont(.callout, weight: .semibold).foregroundStyle(positive)
                     } else {
-                        Button(access.issue == nil && access.probeFailure == nil ? "Разрешить" : "Проверить снова",
+                        Button(access.issue == nil && access.probeFailure == nil ? "Проверить" : "Проверить снова",
                                action: requestSystemAudio)
                             .buttonStyle(ActionButtonStyle(.secondary))
                             .accessibilityLabel("Проверить доступ к звуку Mac")
@@ -1008,12 +1009,8 @@ private struct RecordingSetupView: View {
                 RoundedRectangle(cornerRadius: 10).strokeBorder(stroke, lineWidth: 1).allowsHitTesting(false)
             }
             if access.issue != nil {
-                Text(access.issue == .restartRequired
-                     ? "macOS показывает, что доступ есть, но не разрешила начать захват. Перезапустите Audio2TXT."
-                     : "macOS не дала Audio2TXT доступ к звуку. Включите приложение в разделе «Запись экрана и системного звука».")
+                Text("В разделе «Запись экрана и системного звука» разрешите Audio2TXT запись системного звука. Если вы изменили доступ, нажмите «Проверить снова».")
                     .audioFont(.callout).foregroundStyle(secondary)
-                Text("Если переключатель уже включён, удалите Audio2TXT из списка разрешений и через «+» добавьте заново ту копию, которую запускаете. Затем перезапустите приложение.")
-                    .audioFont(.caption).foregroundStyle(secondary)
                 Button("Открыть настройки macOS") {
                     returningFromSoundSettings = true
                     RecordingAccess.openPrivacySettings("Privacy_ScreenCapture")
@@ -1021,8 +1018,11 @@ private struct RecordingSetupView: View {
                 .buttonStyle(ActionButtonStyle(.secondary))
             } else if let failure = access.probeFailure {
                 Text(failure).audioFont(.callout).foregroundStyle(secondary)
-            } else if !access.systemAudio {
-                Text("macOS называет это разрешение «Запись экрана и системного звука». Audio2TXT сохраняет только аудио.")
+            } else if access.systemAudio {
+                Text("Проверьте шкалу «Звук Mac», когда говорит собеседник. Если шкала не двигается, проверьте разрешение на запись системного звука в настройках macOS.")
+                    .audioFont(.caption).foregroundStyle(secondary)
+            } else {
+                Text("При проверке Audio2TXT кратко подключится к звуку Mac без сохранения. Доступ к изображению экрана не нужен.")
                     .audioFont(.caption).foregroundStyle(secondary)
             }
             HStack(spacing: 8) {
@@ -1062,7 +1062,7 @@ private struct RecordingSetupView: View {
             // sheet cancels the task and discards any late response.
             let result: Result<Void, Error>
             do {
-                _ = try await Recorder.captureDisplay()
+                try await MeetingSystemAudio.probe()
                 result = .success(())
             } catch {
                 result = .failure(error)

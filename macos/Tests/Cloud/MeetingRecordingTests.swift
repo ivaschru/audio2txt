@@ -1,0 +1,220 @@
+import AppKit
+import AVFoundation
+import CoreAudio
+import XCTest
+@testable import Audio2TXT
+
+// Подменяем только аппаратные входы. Часы, пересчёт частоты, запись CAF,
+// сведение и сохранение M4A проходят тем же путём, что и на встрече.
+final class MeetingRecordingTests: XCTestCase {
+    private final class Input: MeetingInput {
+        var receive: Receive?
+        var changed: (() -> Void)?
+        var starts = 0
+        var stops = 0
+        var failAt = 0
+        var didStart: (() -> Void)?
+
+        func start(receive: @escaping Receive, changed: @escaping () -> Void) throws {
+            starts += 1
+            if starts == failAt { throw AppError.message("Устройство отключено") }
+            self.receive = receive
+            self.changed = changed
+            didStart?()
+        }
+
+        func stop() {
+            receive = nil
+            changed = nil
+            stops += 1
+        }
+
+        // Воспроизводим реальный срок жизни аппаратного буфера. После
+        // возврата вызывающего кода в нём уже могут быть другие данные.
+        func send(at seconds: Double, level: Float, stereo: Bool = false, rate: Double = 48_000,
+                  size: AVAudioFrameCount? = nil, right: Float? = nil) throws {
+            let format = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate,
+                channels: stereo ? 2 : 1, interleaved: stereo))
+            let frames = size ?? AVAudioFrameCount(rate / 10)
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames))
+            buffer.frameLength = frames
+            let data = try XCTUnwrap(buffer.floatChannelData?[0])
+            let count = Int(frames * format.channelCount)
+            data.update(repeating: level, count: count)
+            if stereo, let right {
+                for i in stride(from: 1, to: count, by: 2) { data[i] = right }
+            }
+            let copy = try XCTUnwrap(Self.copyPCM(buffer.audioBufferList, format: format))
+            try XCTUnwrap(receive)(copy, AVAudioTime.hostTime(forSeconds: seconds))
+            data.update(repeating: 0, count: count)
+        }
+    }
+
+    private final class Power {
+        var events = [Bool]()
+        func acquire() -> () -> Void {
+            events.append(true)
+            return { self.events.append(false) }
+        }
+    }
+
+    private let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    private let mic = Input()
+    private let output = Input()
+    private let power = Power()
+
+    override func setUpWithError() throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    }
+
+    override func tearDownWithError() throws {
+        try FileManager.default.removeItem(at: directory)
+    }
+
+    private func recorder() -> Recorder {
+        Recorder(directory: directory, microphone: mic, system: output, preventSleep: power.acquire)
+    }
+
+    private func samples(_ name: String) throws -> [Float] {
+        let file = try AVAudioFile(forReading: directory.appendingPathComponent(name))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: file.processingFormat,
+                                                    frameCapacity: AVAudioFrameCount(file.length)))
+        var values = [Float]()
+        while file.framePosition < file.length {
+            try file.read(into: buffer)
+            guard buffer.frameLength > 0 else { break }
+            values += UnsafeBufferPointer(start: try XCTUnwrap(buffer.floatChannelData?[0]),
+                                          count: Int(buffer.frameLength))
+        }
+        return values
+    }
+
+    func testDisplaySleepAndWakeLeaveBothTracksRunning() async throws {
+        let capture = recorder()
+        try await capture.start()
+        XCTAssertEqual(power.events, [true])
+        // Три одинаковых интервала до, во время и после сна дисплея.
+        // Уведомления отправляем только в процессе теста, экран CI не гасим.
+        for i in 0..<3 {
+            if i > 0 {
+                let event = i == 1 ? NSWorkspace.screensDidSleepNotification : NSWorkspace.screensDidWakeNotification
+                NSWorkspace.shared.notificationCenter.post(name: event, object: nil)
+            }
+            let time = 1_000 + Double(i) / 10
+            try mic.send(at: time, level: 0.15)
+            try output.send(at: time + 0.025, level: 0.35, stereo: true)
+        }
+        let result = try await capture.finish { _ in }
+        XCTAssertEqual(power.events, [true, false])
+        XCTAssertEqual(mic.starts, 1)
+        XCTAssertEqual(output.starts, 1)
+        XCTAssertEqual(output.stops, 1)
+        XCTAssertEqual(mic.stops, 1)
+        XCTAssertEqual(result.duration, 0.325, accuracy: 0.001)
+        for (name, value) in [("microphone.caf", Float(0.15)), ("system.caf", Float(0.35))] {
+            let pcm = try samples(name)
+            XCTAssertEqual(pcm.count, 14_400)
+            for i in [2_400, 7_200, 12_000] where i < pcm.count {
+                XCTAssertEqual(pcm[i], value, accuracy: 0.002)
+            }
+        }
+        XCTAssertGreaterThan(try samples("mix.m4a").count, 14_400)
+    }
+
+    func testRightChannelAndFractionalBlocks() async throws {
+        // Тон идёт только справа. Размер блока 512 при 44,1 кГц даёт
+        // нецелое число кадров на 48 кГц. Накопленного сдвига быть не должно.
+        let capture = recorder()
+        try await capture.start()
+        let rate = 44_100.0
+        for index in 0..<400 {
+            try output.send(at: 10 + Double(index * 512) / rate, level: 0, stereo: true,
+                            rate: rate, size: 512, right: 0.4)
+        }
+        let result = try await capture.finish { _ in }
+        let expected = Double(400 * 512) / rate
+        XCTAssertEqual(result.duration, expected, accuracy: 2 / 48_000.0)
+        let pcm = try samples("system.caf")
+        for index in stride(from: 512, to: pcm.count, by: 512) {
+            XCTAssertEqual(pcm[index], 0.2, accuracy: 0.005)
+        }
+    }
+
+    func testReconfigurationKeepsOtherInputAndRejectsOldCallbacks() async throws {
+        let capture = recorder()
+        try await capture.start()
+        try mic.send(at: 10, level: 0.2)
+        try output.send(at: 10, level: 0.3, stereo: true)
+        let reopened = expectation(description: "Микрофон снова подключён")
+        mic.didStart = { reopened.fulfill() }
+        let previous = try XCTUnwrap(mic.receive)
+        mic.changed?()
+        await fulfillment(of: [reopened], timeout: 3)
+        let obsolete = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: AudioMixer.format, frameCapacity: 100))
+        obsolete.frameLength = 100
+        previous(obsolete, AVAudioTime.hostTime(forSeconds: 15))
+        try output.send(at: 10.1, level: 0.3, stereo: true)
+        try mic.send(at: 10.2, level: 0.2, rate: 24_000)
+        let result = try await capture.finish { _ in }
+        XCTAssertEqual(result.duration, 0.3, accuracy: 0.003)
+        XCTAssertEqual(output.starts, 1)
+        XCTAssertEqual(mic.starts, 2)
+        XCTAssertEqual(power.events, [true, false])
+        let values = try samples("microphone.caf")
+        XCTAssertEqual(try XCTUnwrap(values.dropFirst(7_200).first), 0)
+        XCTAssertEqual(try XCTUnwrap(values.dropFirst(12_000).first), 0.2, accuracy: 0.002)
+    }
+
+    func testStartupFailureClosesTapWithoutPowerAssertion() async throws {
+        mic.failAt = 1
+        let capture = recorder()
+        do { try await capture.start(); XCTFail("Не заметили отказ микрофона") }
+        catch { XCTAssertEqual(error.localizedDescription, "Устройство отключено") }
+        XCTAssertNil(output.receive)
+        XCTAssertEqual(output.stops, 1)
+        XCTAssertTrue(power.events.isEmpty)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
+    }
+
+    func testInterruptionReleasesPowerBeforeRecovery() async throws {
+        let capture = recorder()
+        let failure = expectation(description: "Оповещение о сбое")
+        capture.onFailure = { _ in failure.fulfill() }
+        output.failAt = 2
+        try await capture.start()
+        try mic.send(at: 10, level: 0.17)
+        output.changed?()
+        await fulfillment(of: [failure], timeout: 3)
+        XCTAssertEqual(power.events, [true, false])
+        XCTAssertNil(mic.receive)
+        let result = try await capture.finish { _ in }
+        XCTAssertEqual(result.duration, 0.1, accuracy: 0.001)
+        XCTAssertEqual(power.events, [true, false])
+    }
+
+    func testEmptyMeetingReleasesPowerEvenIfSavingFails() async throws {
+        let capture = recorder()
+        try await capture.start()
+        do { _ = try await capture.finish { _ in }; XCTFail("Пустая встреча") } catch {}
+        XCTAssertEqual(power.events, [true, false])
+    }
+
+    func testSystemAudioConfigurationAndPermissionErrors() throws {
+        let tap = MeetingSystemAudio.description()
+        XCTAssertTrue(tap.isPrivate)
+        XCTAssertTrue(tap.isExclusive)
+        XCTAssertTrue(tap.processes.isEmpty)
+        XCTAssertEqual(tap.muteBehavior, .unmuted)
+        let config = MeetingSystemAudio.configuration(for: tap.uuid.uuidString)
+        XCTAssertEqual(config[kAudioAggregateDeviceIsPrivateKey] as? Bool, true)
+        XCTAssertEqual(config[kAudioAggregateDeviceTapAutoStartKey] as? Bool, false)
+        let taps = try XCTUnwrap(config[kAudioAggregateDeviceTapListKey] as? [[String: Any]])
+        XCTAssertEqual(taps.first?[kAudioSubTapUIDKey] as? String, tap.uuid.uuidString)
+        XCTAssertThrowsError(try MeetingSystemAudio.check(kAudioDevicePermissionsError, "Доступ")) {
+            XCTAssertEqual($0 as? RecordingAccessError, .missing)
+        }
+        XCTAssertThrowsError(try MeetingSystemAudio.check(kAudioHardwareBadDeviceError, "Устройство")) {
+            XCTAssertFalse($0 is RecordingAccessError)
+        }
+    }
+}

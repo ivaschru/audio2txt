@@ -39,8 +39,6 @@
 	<string>Audio2TXT записывает звук других приложений, чтобы слышать собеседников.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Audio2TXT записывает ваш голос после нажатия «Старт записи».</string>
-	<key>NSScreenCaptureUsageDescription</key>
-	<string>Audio2TXT использует ScreenCaptureKit для записи системного звука. Изображение экрана не сохраняется.</string>
 	<key>SUAllowsAutomaticUpdates</key>
 	<true/>
 	<key>SUEnableAutomaticChecks</key>

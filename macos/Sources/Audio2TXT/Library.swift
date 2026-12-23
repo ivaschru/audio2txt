@@ -951,7 +951,7 @@ final class Library: ObservableObject {
     func startRecording() async {
         guard recorder == nil, !captureBusy else { return }
         // Keep microphone onboarding explicit. Only the actual system audio
-        // request can tell if ScreenCaptureKit will accept this process.
+        // request can tell if Core Audio can open the private tap.
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             showRecordingSetup = true
             return
@@ -963,6 +963,9 @@ final class Library: ObservableObject {
         let directory = folder(id)
         let owner = account?.accountId
         let capture = Recorder(directory: directory)
+        // Первая запись на диск может завершиться ошибкой, пока главный
+        // поток ещё ждёт возврата из start(). Не теряем это прерывание.
+        var earlyFailure: Error?
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             capture.onLevels = { [weak self, weak capture] levels in
@@ -973,7 +976,12 @@ final class Library: ObservableObject {
             }
             capture.onFailure = { [weak self, weak capture] error in
                 Task { @MainActor in
-                    guard let self, self.recorder === capture, !self.captureBusy else { return }
+                    guard let self, let capture else { return }
+                    if self.recorder == nil && self.captureBusy {
+                        earlyFailure = error
+                        return
+                    }
+                    guard self.recorder === capture, !self.captureBusy else { return }
                     await self.stopRecording()
                     self.failure = "Запись прервана. \(error.localizedDescription)"
                 }
@@ -983,7 +991,13 @@ final class Library: ObservableObject {
             recorder = capture
             recordingOwner = owner
             recordingSince = Date()
-            onRecording?(true)
+            if let earlyFailure {
+                captureBusy = false
+                await stopRecording()
+                failure = "Запись прервана. \(earlyFailure.localizedDescription)"
+            } else {
+                onRecording?(true)
+            }
         } catch {
             detector.isRecording = false
             // A failed permission request creates an empty folder. If macOS

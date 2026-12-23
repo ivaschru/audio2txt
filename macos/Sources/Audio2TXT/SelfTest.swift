@@ -146,21 +146,19 @@ enum SelfTest {
         }
 
         // Model the sequence without querying the runner's privacy settings.
-        // A stale preflight must not prevent a successful ScreenCaptureKit
-        // response from clearing an earlier denial, or grant microphone access.
+        // An earlier denial must not prevent a successful Core Audio
+        // probe or grant microphone access.
         var access = RecordingAccess(microphone: .authorized, systemAudio: false)
         access.applySystemProbe(.success(()))
         guard access.ready else { throw AppError.message("Устаревшая проверка заблокировала звук Mac.") }
-        for issue in [RecordingAccessError.restartRequired, .missing] {
-            access.applySystemProbe(.failure(issue))
-            guard !access.ready, access.issue == issue, access.probeFailure == nil else {
-                throw AppError.message("Не распознано отсутствие доступа к звуку Mac.")
-            }
+        access.applySystemProbe(.failure(RecordingAccessError.missing))
+        guard !access.ready, access.issue == .missing, access.probeFailure == nil else {
+            throw AppError.message("Не распознано отсутствие доступа к звуку Mac.")
         }
-        let failure = "Нет дисплея"
+        let failure = "Недоступен аудиовход"
         access.applySystemProbe(.failure(AppError.message(failure)))
         guard !access.ready, access.issue == nil, access.probeFailure == failure else {
-            throw AppError.message("Ошибка дисплея ошибочно принята за отказ в доступе.")
+            throw AppError.message("Ошибка аудиоустройства ошибочно принята за отказ в доступе.")
         }
         access.microphone = .denied
         access.applySystemProbe(.success(()))
