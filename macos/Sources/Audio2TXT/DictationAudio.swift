@@ -45,6 +45,10 @@ final class DictationCapture {
     private let lock = NSLock()
     private var active = true
     private var chunker: DictationChunker
+    // Во время записи только делим звук по паузам и рисуем уровень.
+    // Микрофон и stop() используют один lock. При отмене не отправляем
+    // воркеру даже те окна, которые успели заполниться целиком.
+    private var recorded: [DictationChunk] = []
     private let onChunk: (DictationChunk) -> Void
 
     init(engine: AVAudioEngine = AVAudioEngine(), onChunk: @escaping (DictationChunk) -> Void) {
@@ -91,7 +95,7 @@ final class DictationCapture {
                 }
                 guard status != .error, let channel = output.floatChannelData?[0] else { return }
                 let samples = UnsafeBufferPointer(start: channel, count: Int(output.frameLength))
-                for chunk in self.chunker.appendPCM(samples) { self.emit(chunk) }
+                self.recorded.append(contentsOf: self.chunker.appendPCM(samples))
                 if status != .haveData { break }
             } while output.frameLength > 0
         }
@@ -111,8 +115,10 @@ final class DictationCapture {
         lock.lock()
         active = false
         if flush {
-            for chunk in chunker.finishPCM() { emit(chunk) }
+            recorded.append(contentsOf: chunker.finishPCM())
+            for chunk in recorded { emit(chunk) }
         }
+        recorded.removeAll()
         DispatchQueue.main.async(execute: finished)
         lock.unlock()
     }

@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Json;
-using System.Threading.Channels;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Input;
@@ -106,8 +105,11 @@ internal sealed class Dictation : IDisposable
             };
             delivery = new();
             failure = null;
-            var chunks = Channel.CreateUnbounded<DictationChunk>(
-                new UnboundedChannelOptions { SingleWriter = true, SingleReader = true });
+            // У каждого нажатия своя очередь. Пока микрофон работает,
+            // допускаем только прогрев модели, без передачи ей звука.
+            var chunks = new Queue<DictationChunk>();
+            var stopped = new TaskCompletionSource<Queue<DictationChunk>>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
             var chunker = new DictationChunker();
             signal = chunker.Signal;
             source.DataAvailable += (_, e) =>
@@ -117,15 +119,16 @@ internal sealed class Dictation : IDisposable
                 var pcm = MemoryMarshal.Cast<byte, short>(e.Buffer.AsSpan(0, e.BytesRecorded));
                 var samples = new float[pcm.Length];
                 for (int i = 0; i < samples.Length; i++) samples[i] = pcm[i] / 32768f;
-                if (chunker.Append(samples) is { } chunk) chunks.Writer.TryWrite(chunk);
+                if (chunker.Append(samples) is { } chunk) chunks.Enqueue(chunk);
             };
             source.RecordingStopped += (_, e) =>
             {
                 // RecordingStopped follows the last DataAvailable even when
-                // an audio endpoint vanishes. The channel guarantees order
-                // between audio chunks and the final overlap-only flush.
-                if (chunker.Finish() is { } final) chunks.Writer.TryWrite(final);
-                chunks.Writer.TryComplete(e.Exception);
+                // an audio endpoint vanishes. Only now can the reader take
+                // ownership and release each PCM buffer as it is decoded.
+                if (chunker.Finish() is { } final) chunks.Enqueue(final);
+                if (e.Exception is { } error) stopped.TrySetException(error);
+                else stopped.TrySetResult(chunks);
                 hotkeyWindow.Dispatcher.InvokeAsync(() =>
                 {
                     if (!disposed && capture == source && !stopping) _ = StopAsync(alreadyStopped: true);
@@ -134,7 +137,7 @@ internal sealed class Dictation : IDisposable
             capture = source;
             unloadAt = DateTimeOffset.MaxValue;
             source.StartRecording();
-            recognition = DecodeAsync(chunks.Reader);
+            recognition = DecodeAsync(stopped.Task);
             badge.UpdateSignal(signal);
             badge.Display("Идёт диктовка", listening: true);
             status("Идёт диктовка");
@@ -176,7 +179,7 @@ internal sealed class Dictation : IDisposable
         if (signal != null) badge.UpdateSignal(signal);
     }
 
-    private async Task DecodeAsync(ChannelReader<DictationChunk> chunks)
+    private async Task DecodeAsync(Task<Queue<DictationChunk>> stopped)
     {
         try
         {
@@ -201,7 +204,8 @@ internal sealed class Dictation : IDisposable
             using (var started = await ReplyAsync(worker))
                 if (!started.RootElement.TryGetProperty("ready", out var startedState) || !startedState.GetBoolean())
                     throw new InvalidOperationException("Не удалось запустить модель диктовки.");
-            await foreach (var chunk in chunks.ReadAllAsync())
+            var chunks = await stopped;
+            while (chunks.TryDequeue(out var chunk))
             {
                 if (disposed || worker is null) return;
                 var message = await Task.Run(() => JsonSerializer.Serialize(new
