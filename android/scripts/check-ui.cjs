@@ -96,7 +96,16 @@ async function main() {
         await button("Словарь").click();
         assert.equal(await spelling.inputValue(),"пул реквест = pull request");
         await button("К настройкам").click();
-        await page.getByLabel("Оформление").selectOption("dark");
+        // У старой установки нет значения smartFormatting. Проверяем начальный
+        // выбор и повторный показ после ответа Android с явным отказом.
+        // Тема «Оформление» и флажок диктовки должны меняться независимо.
+        const smart = page.getByRole("checkbox",{name:"Умное оформление",exact:true});
+        assert(await smart.isChecked());
+        await smart.uncheck();
+        assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"setting",name:"smartFormatting",value:false});
+        await render({...empty,smartFormatting:false});
+        assert.equal(await smart.isChecked(),false);
+        await page.getByLabel("Оформление",{exact:true}).selectOption("dark");
         await last("setting");
         await render({...empty,dark:true,theme:"dark"});
         assert(await page.locator("html").evaluate(node=>node.classList.contains("dark")));
