@@ -70,13 +70,22 @@ class AudioApp : Application() {
     private var attaching = false
     private var inlineJob = false
     private var auto: Job? = null
+    private var polling: Job? = null
+    private var balanceRequest: Job? = null
+    private var balanceTime: String? = null
+    private var expiredSession = false
+    // Ручная остановка запрещает фоновое возобновление этого задания.
+    // После нового явного запуска запись снова участвует в опросе.
+    private fun pauseKey(owner: String, row: String) = "stopped.$owner.$row"
     @Volatile private var account: Account? = null
     // Готовность возобновить задание показываем только после GET этого
     // аккаунта. При смене профиля его статус нельзя перенести в другой.
     private val readyJobs = mutableMapOf<String,String>()
     internal val processing = ProcessingQueue()
     private var dictation: String? = null
-    private var pendingDictation: String? = null
+    private var phrase: VoicePhrase? = null
+    private var phraseTask: Job? = null
+    private var recognizing = false
     private var alert: String? = null
     private var nowPlaying: String? = null
     private var player: MediaPlayer? = null
@@ -93,7 +102,7 @@ class AudioApp : Application() {
         .format(Date())
     fun update() = changed?.invoke()
     fun message(text: String) { alert = text; update() }
-    fun clearMessage() { alert = null; update() }
+    fun clearMessage() { expiredSession = false; alert = null; update() }
     fun clearDictation() { dictation = null; update() }
     fun setTake(state: Take?) {
         val previous = capture
@@ -181,10 +190,28 @@ class AudioApp : Application() {
         // свёрнуто. В таком случае запуск отложен до следующего onResume.
         if (!ready || changed == null) return
         maintenance()
-        pendingDictation?.let { id ->
-            if (!processing.busy) {
-                pendingDictation = null
-                transcribe(id,false,true)
+        // После завершения процесса можно продолжить только установку.
+        // Для распознавания нужно новое нажатие в карточке пользователя.
+        if (!processing.busy && prefs.contains("installModels"))
+            getModels(prefs.getBoolean("installModels",true))
+        polling?.cancel()
+        account?.let { user ->
+            refreshBalance()
+            // Не зависим от переключателя автосинхронизации. Передаём
+            // только существующие job ID, без создания нового намерения.
+            polling = scope.launch {
+                while (account === user) {
+                    if (processing.exclusive == null && !inlineJob) {
+                        val busy = processing.rows
+                        for (row in library.items) {
+                            val job = row.jobs[user.id] ?: continue
+                            if (row.visible(user.id) && row.deleted == null && row.id !in busy &&
+                                readyJobs[row.id] != job && !prefs.getBoolean(pauseKey(user.id,row.id),false))
+                                cloud(row.id,false,automatic=true)
+                        }
+                    }
+                    delay(30000)
+                }
             }
         }
         auto?.cancel()
@@ -198,19 +225,64 @@ class AudioApp : Application() {
         }
     }
 
-    fun background() { auto?.cancel(); auto = null }
-    internal fun complete(finished: Ticket) {
-        processing.finish(finished)
+    // Баланс округляет сам кабинет. Поздний результат из предыдущего
+    // сеанса не должен замещать значение после входа или оплаты.
+    private fun refreshBalance() {
+        val user = account ?: return
+        balanceRequest?.cancel()
+        balanceRequest = scope.launch {
+            try {
+                val value = withContext(Dispatchers.IO) { api.balance(user) }
+                if (account === user) { balanceTime = value; update() }
+            } catch (e: CloudError) { if (e.status == 401) expire(user) }
+            catch (_: IOException) { /* Без сети по-прежнему доступна библиотека. */ }
+            catch (_: org.json.JSONException) { /* Старый кабинет не возвращает availableTime. */ }
+        }
+    }
+
+    private suspend fun expire(session: Account) {
+        if (account !== session) return
+        withContext(Dispatchers.IO) { vault.forget(session) }
+        if (account === session) {
+            clearSession()
+            expiredSession = true
+            message("Сеанс истёк. Войдите в Audio2TXT снова.")
+        }
+    }
+
+    fun background() {
+        polling?.cancel()
+        auto?.cancel()
+        auto = null
+        // Обычная запись остаётся в foreground-службе. У диктовки нет
+        // фонового микрофона, закрытие экрана отменяет текущую фразу.
+        phraseTask?.cancel()
+    }
+    internal fun complete(finished: Ticket): Ticket? {
+        val next = processing.finish(finished)
+        if (finished.cloudAccount != null && account?.id == finished.cloudAccount) refreshBalance()
         update()
+        return next
     }
 
     private fun work(state: Work, inference: Boolean = false, quiet: Boolean = false,
                      cloudAccount: String? = null, run: suspend (Progress) -> Unit) {
-        val next = Ticket(state,inference,quiet,cloudAccount,run)
+        val session = account
+        val next = Ticket(state,inference,quiet,cloudAccount) { report ->
+            try {
+                run(report)
+            } catch (e: CloudError) {
+                if (e.status != 401 || session == null || account !== session) throw e
+                expire(session)
+            }
+        }
         if (inlineJob || !processing.start(next)) {
             if (!quiet) message("Дождитесь окончания текущей операции.")
             return
         }
+        // Следующую запись заберёт уже запущенная служба. Второй
+        // startForegroundService из фона Android может запретить.
+        if (processing[next.id] == null) { update(); return }
         try {
             ContextCompat.startForegroundService(this,Intent(this,ProcessingService::class.java).putExtra("row",next.id))
             update()
@@ -219,7 +291,14 @@ class AudioApp : Application() {
             if (!quiet) message("Откройте Audio2TXT и повторите операцию.")
         }
     }
+    internal fun stopped(ticket: Ticket) {
+        val owner = ticket.cloudAccount ?: return
+        val row = ticket.work.row ?: return
+        prefs.edit().putBoolean(pauseKey(owner,row),true).apply()
+    }
+
     fun cancelWork(id: String) {
+        if (processing.cancelWaiting(id)) { update(); return }
         if (processing[id] == null) return
         startService(Intent(this,ProcessingService::class.java).setAction("cancel").putExtra("row",id))
     }
@@ -238,6 +317,16 @@ class AudioApp : Application() {
             withContext(Dispatchers.IO) { block() }
             update()
         } catch (e: Exception) { if (e !is CancellationException) message(e.localizedMessage ?: "Не удалось сохранить изменение.") }
+    }
+
+    internal fun edit(id: String, cloud: Boolean) = EditSession(active(id), account?.id, cloud)
+    internal suspend fun save(session: EditSession, request: JSONObject) {
+        val id = session.source.id
+        check(selected == id && account?.id == session.account) { "Откройте запись заново." }
+        withContext(Dispatchers.IO) {
+            library.change(id) { session.apply(it,request) }
+        }
+        update()
     }
 
     fun rename(id: String, title: String) {
@@ -270,29 +359,63 @@ class AudioApp : Application() {
         change { library.erase(id) }
     }
 
+    internal val canDictate get() = models.ready(false)
+
+    internal suspend fun recognizePhrase(wav: ByteArray): String {
+        try {
+            val result = engine.dictate(wav,dictionary())
+            reportUsage(UsageEvent.DICTATION_OK)
+            return result
+        } catch (e: Exception) {
+            if (e !is CancellationException) reportUsage(UsageEvent.DICTATION_ERROR)
+            throw e
+        }
+    }
+
     fun record(dictate: Boolean) {
         check(ready) { "Библиотека ещё открывается." }
-        if (dictate && !models.ready(false)) {
-            message("Сначала скачайте локальные модели в настройках Audio2TXT.")
+        if (capture != null || recognizing) return
+        stopPlayer()
+        if (!dictate) {
+            ContextCompat.startForegroundService(this,Intent(this,RecorderService::class.java)
+                .setAction("start").putExtra("localOwner",account?.id))
             return
         }
-        if (capture != null) return
-        stopPlayer()
-        ContextCompat.startForegroundService(this,Intent(this,RecorderService::class.java)
-            .setAction("start").putExtra("dictation",dictate).putExtra("localOwner",account?.id))
+        check(canDictate) { "Сначала скачайте GigaAM в настройках Audio2TXT." }
+        val mic = VoicePhrase()
+        val user = account
+        phrase = mic
+        setTake(Take(mic.id,true))
+        phraseTask = scope.launch {
+            try {
+                val wav = mic.record { setTake(it) }
+                recognizing = true
+                setTake(null)
+                val result = recognizePhrase(wav)
+                if (user === account) dictation = result
+            } catch (e: Exception) {
+                if (e !is CancellationException) message(e.localizedMessage ?: "Диктовка прервана.")
+            } finally {
+                recognizing = false
+                phrase = null
+                phraseTask = null
+                setTake(null)
+                update()
+            }
+        }
     }
+
     fun captureAction(action: String) {
+        phrase?.let {
+            when (action) {
+                "cancelPhrase" -> phraseTask?.cancel()
+                "pause","resume" -> it.paused = action == "pause"
+                "stop" -> it.stop()
+            }
+            return
+        }
         val current = capture ?: return
         startService(Intent(this,RecorderService::class.java).setAction(action).putExtra("row",current.id))
-    }
-    fun captured(id: String, dictated: Boolean) {
-        update()
-        if (!dictated || library.get(id)?.visible(account?.id) != true) return
-        // Android may disallow a second foreground service when the
-        // recording was stopped from the lock screen. Defer that case to
-        // the next visible visit. The WAV itself was already committed.
-        if (changed != null && !processing.busy) transcribe(id,false,true)
-        else pendingDictation = id
     }
 
     suspend fun importFiles(sources: List<Uri>) {
@@ -432,39 +555,49 @@ class AudioApp : Application() {
         update()
     }
 
-    fun getModels() = work(Work("Загрузка моделей",modelDownload=true)) { report ->
-        withContext(Dispatchers.IO) { models.download(true,report) }
+    private suspend fun installModels(speakers: Boolean, report: Progress) {
+        prefs.edit().putBoolean("installModels",speakers).apply()
+        try {
+            withContext(Dispatchers.IO) { models.download(speakers,report) }
+        } finally {
+            // Отмена и обычная ошибка обработаны. Если Android уничтожил
+            // весь процесс, ключ останется до следующего открытия.
+            prefs.edit().remove("installModels").apply()
+        }
     }
-    fun transcribe(id: String, speakers: Boolean, dictated: Boolean = false) {
+    fun getModels(speakers: Boolean = true) = work(Work("Загрузка моделей",modelDownload=true)) { report ->
+        installModels(speakers,report)
+    }
+
+    fun transcribe(id: String, speakers: Boolean, install: Boolean = false) {
         val item = active(id)
         val file = library.audio(item) ?: throw IOException("Аудиозапись недоступна на телефоне.")
-        if (!models.ready(speakers)) {
-            message("Сначала скачайте локальные модели в настройках Audio2TXT.")
-            return
-        }
-        work(Work("Подготовка аудио",id,0),inference=true) { report ->
-            // Повторная расшифровка берёт текущие настройки и аудио с нуля.
-            // Уже сохранённый текст, включая ручные изменения, не служит входом словаря.
-            val owner = account?.id
-            val document = try {
-                val result = engine.run(file,speakers,dictated,dictionary(),report)
-                val document = result.document
+        val download = !models.ready(speakers)
+        check(!download || install) { "Сначала скачайте локальные модели." }
+        val owner = account?.id
+        val terms = dictionary()
+        check(item.history(owner).preview == null) { "Сначала выберите вариант новой расшифровки." }
+        val start = if (download) Work("Загрузка моделей",id,0,modelDownload=true) else Work("Подготовка аудио",id,0)
+        work(start,inference=true) { report ->
+            if (download && !models.ready(speakers)) installModels(speakers,report)
+            if (download) report("Подготовка аудио",0)
+            // Ожидающая запись хранит параметры запуска. Не переключаем
+            // карточку при завершении, пока пользователь редактирует другую.
+            val timer = LocalProgress(speakers,item.duration,prefs.getFloat("speed.$speakers",0f),report)
+            try {
+                val result = engine.run(file,speakers,false,terms,timer::progress)
                 withContext(Dispatchers.IO) {
-                    library.change(id) { it.copy(local=document,localEdited=false,duration=result.duration,
-                        localOwner=if (it.owner == null) owner else it.localOwner,
-                        saved=System.currentTimeMillis()).mark(owner,"document") }
+                    library.change(id) { row ->
+                        check(row.visible(owner) && row.deleted == null) { "Запись больше недоступна." }
+                        row.recognized(owner,result)
+                    }
                 }
-                document
+                timer.finish(result.duration)?.let { prefs.edit().putFloat("speed.$speakers",it).apply() }
+                reportUsage(UsageEvent.TRANSCRIPT_OK)
             } catch (e: Exception) {
-                // Отмена пользователем не является сбоем движка.
                 if (e !is CancellationException && kotlinx.coroutines.currentCoroutineContext().isActive)
-                    reportUsage(if (dictated) UsageEvent.DICTATION_ERROR else UsageEvent.TRANSCRIPT_ERROR)
+                    reportUsage(UsageEvent.TRANSCRIPT_ERROR)
                 throw e
-            }
-            reportUsage(if (dictated) UsageEvent.DICTATION_OK else UsageEvent.TRANSCRIPT_OK)
-            if (owner == account?.id) {
-                if (dictated) dictation = document.cues.joinToString(" ") { it.text }
-                open(id)
             }
         }
     }
@@ -494,10 +627,12 @@ class AudioApp : Application() {
                         selected = null
                         readyJobs.clear()
                         dictation = null
-                        pendingDictation = null
+                        phraseTask?.cancel()
                     }
                     dictionaries.signIn(user.id)
                     account = user
+                    if (expiredSession) clearMessage()
+                    balanceTime = null
                     foreground()
                     update()
                     // Новая сессия уже сохранена. Отзываем только прежнюю,
@@ -509,20 +644,23 @@ class AudioApp : Application() {
             } catch (e: Exception) { if (e !is CancellationException) message(e.localizedMessage ?: "Не удалось войти в Audio2TXT.") }
         }
     }
+    private fun clearSession() {
+        balanceRequest?.cancel()
+        balanceTime = null
+        account = null
+        dictation = null
+        readyJobs.clear()
+        selected = null
+        background()
+        stopPlayer()
+    }
     fun logout() {
         val user = user()
         work(Work("Выход из кабинета")) {
             try { withContext(Dispatchers.IO) { api.revoke(user) } }
             finally {
-                withContext(Dispatchers.IO) { vault.save("account",null); vault.save("pending",null) }
-                stopPlayer()
-                account = null
-                dictation = null
-                pendingDictation = null
-                readyJobs.clear()
-                selected = null
-                background()
-                update()
+                withContext(Dispatchers.IO) { vault.forget(user) }
+                if (account === user) clearSession()
             }
         }
     }
@@ -567,12 +705,14 @@ class AudioApp : Application() {
         if (row.file != null || row.cloud(user.id)?.audio != true) return
         work(Work("Загрузка аудио",id)) { withContext(Dispatchers.IO) { sync.download(user,row) } }
     }
-    fun cloud(id: String, speakers: Boolean) {
+    fun cloud(id: String, speakers: Boolean, automatic: Boolean = false) {
         val user = user()
         val row = active(id)
+        if (automatic && row.jobs[user.id] == null) return
+        if (!automatic) prefs.edit().remove(pauseKey(user.id,id)).apply()
         val terms = dictionaries.current(user.id)
-        val resume = readyJobs[id]?.takeIf { it == row.jobs[user.id] }
-        work(Work("Проверка задания",id),cloudAccount=user.id) { report ->
+        val resume = readyJobs[id]?.takeIf { !automatic && it == row.jobs[user.id] }
+        work(Work("Проверка задания",id),quiet=automatic,cloudAccount=user.id) { report ->
             readyJobs.remove(id)
             val ready = withContext(Dispatchers.IO) {
                 sync.transcribe(user,row,speakers,terms,resume,{ account === user },report)
@@ -648,12 +788,14 @@ class AudioApp : Application() {
             },
             "take" to metrics.opt("take"),
             "work" to if (inlineJob) Work("Импорт файлов").json() else ticket?.work?.json(ticket.id),
-            "cloudJobs" to JSONObject(cloudJobs),
+            "cloudJobs" to JSONObject(cloudJobs), "localJobs" to JSONObject(processing.localProgress()),
             "player" to metrics.opt("player"),
-            "alert" to alert, "dictation" to dictation,
+            "recognizing" to recognizing, "alert" to alert, "expired" to expiredSession, "balanceTime" to balanceTime, "dictation" to dictation,
             "dictationHints" to dictionary.hints, "dictationSpelling" to dictionary.spelling,
             "sendUsage" to sendUsage, "account" to me?.email,"auto" to autoEnabled(),"retention" to retention,
-            "giga" to models.ready(false),"models" to models.ready(true),
+            "micAllowed" to (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED),
+            "missingModels" to JSONArray(models.missing()), "giga" to models.ready(false),"models" to models.ready(true),
             "theme" to options.theme,"dark" to isDark,"textSize" to options.textSize,"diarize" to options.diarize,
             "speakerExport" to options.exportSpeakers,"timeExport" to options.exportTimes)
     }

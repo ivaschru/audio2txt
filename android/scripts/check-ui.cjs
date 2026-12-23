@@ -9,7 +9,7 @@ const assets = path.join(__dirname,"../app/src/main/assets/ui");
 
 async function main() {
     const server = http.createServer((request,response)=>{
-        const types = {"/":"text/html","/app.js":"text/javascript","/style.css":"text/css"};
+        const types = {"/":"text/html","/app.js":"text/javascript","/editor.js":"text/javascript","/style.css":"text/css"};
         const name = request.url;
         if (!types[name]) return response.writeHead(404).end();
         response.writeHead(200,{"Content-Type":types[name]});
@@ -40,6 +40,15 @@ async function main() {
         await button("Импорт из файлов").click();
         await last("import");
         await button("Настройки").click();
+        // Запрос должен быть доступен и без сеанса. В нативную команду
+        // подготовки письма не передаются адрес пользователя и содержимое библиотеки.
+        await button("Политика конфиденциальности").click();
+        await last("privacy");
+        await button("Удаление аккаунта").click();
+        assert(await page.getByText(/info@ravelin-ai\.ru/).isVisible());
+        await button("Подготовить письмо").click();
+        assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"requestDeletion"});
+        await button("К настройкам").click();
         const usage = page.getByRole("checkbox",{name:"Отправлять статистику"});
         assert.equal(await usage.isChecked(),true);
         await usage.uncheck();
@@ -57,8 +66,9 @@ async function main() {
         assert.equal(await button("Скачать локальные модели").count(),0);
         await button("Отменить загрузку").click();
         assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"cancelWork",ticket:"attempt1"});
-        await render({...empty,models:false});
-        await button("Скачать локальные модели").click();
+        await render({...empty,models:false,missingModels:["Nemotron"]});
+        assert.equal(await page.getByText("Осталось скачать Nemotron").count(),1);
+        await button("Докачать модели").click();
         await last("models");
         await render({...downloading,work:{...downloading.work,ticket:"attempt2"}});
         await button("Готово").click();
@@ -211,6 +221,8 @@ async function main() {
         // клиента остаётся обычный выход, без второго способа входа.
         assert.equal(await button("Сменить аккаунт").count(),0);
         assert(await button("Выйти").isVisible());
+        assert(await button("Удаление аккаунта").isVisible());
+        assert(await button("Политика конфиденциальности").isVisible());
         await button("Синхронизировать").click();
         assert.deepEqual(await drain(),[{action:"sync"}]);
         await button("Готово").click();
@@ -413,8 +425,102 @@ async function main() {
         assert.equal(await page.getByText(/Стоимость|Подтвердите стоимость/).count(),0);
         await button("В облаке").click();
         assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"cloud",id:"2",speakers:true});
+        {
+            await render({...empty,models:false,giga:false,selected:untranscribed});
+            await button("Скачать модели").click();
+            assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"transcribe",id:"1",speakers:true,install:true});
+            await render({...empty,models:false,giga:true,selected:untranscribed});
+            await page.getByRole("checkbox",{name:"Разделять по говорящим"}).uncheck();
+            await button("На устройстве").click();
+            assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"transcribe",id:"1",speakers:false});
+            await render({...empty,expired:true,alert:"Сеанс истёк."});
+            await button("Позже").click();
+            await last("dismiss");
+            await render({...empty,account:"demo@example.invalid",balanceTime:"1 ч 30 мин"});
+            await button("Настройки").click();
+            assert.equal(await page.getByText(/1 ч 30 мин/).count(),1);
+            await render({...empty,account:"demo@example.invalid",dictation:"Тестовая фраза"});
+            await button("Готово").click();
+            await page.getByText("Тестовая фраза").waitFor();
+            await button("Скопировать").click();
+            await last("copyDictation");
+            await render(empty);
+
+            // Два локальных задания. Новое не блокируется соседним, а
+            // отмена ожидающей строки адресована её собственной попытке.
+            const current={row:"1",ticket:"local1",label:"Подготовка аудио",percent:5,cancel:true};
+            const queued={row:"2",ticket:"local2",label:"В очереди · 1",percent:-1,cancel:true,cancelLabel:"Убрать из очереди"};
+            const localState={...empty,work:current,rows:[untranscribed,second],selected:second};
+            await render({...localState,localJobs:{"1":current}});
+            await button("В очередь").click();
+            assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"transcribe",id:"2",speakers:true});
+            await render({...localState,localJobs:{"1":current,"2":queued}});
+            await button("Убрать из очереди").click();
+            assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"cancelWork",ticket:"local2"});
+            await render(empty);
+            await button("Диктовка с клавиатуры").click();
+            await button("Разрешить микрофон").click();
+            await last("keyboardMic");
+            await button("Включить Audio2TXT в Android").click();
+            await last("keyboardSettings");
+            await button("Готово").click();
+
+            const draft={speakers:{a:"Аня",b:"Иван"},cues:[
+                {start:0,end:1600,speaker:"a",text:"Первая вторая"},
+                {start:2000,end:4000,speaker:"b",text:"Ответ."}]};
+            const editRow={...row,document:draft,versions:true};
+            const snap={number:6,id:"1",current:draft,duration:21000,original:full.document};
+            await render({...empty,rows:[row],selected:editRow});
+            await button("Изменить").click();
+            await last("openEdit");
+            await page.evaluate(x=>window.openEdit(x),snap);
+            const modal=page.getByRole("dialog");
+            await modal.getByText("Первая вторая").click();
+            const phrase=modal.getByLabel("Текст реплики");
+            await phrase.fill("Привет мир");
+            await modal.getByLabel("Начало").fill("00:00:02.500");
+            await modal.getByRole("button",{name:"Готово"}).click();
+            assert.match(await modal.getByRole("alert").innerText(),/Проверьте порядок/);
+            await modal.getByLabel("Начало").fill("00:00:00.100");
+            await modal.getByLabel("Имя",{exact:true}).fill("Анна");
+            await phrase.evaluate(t=>t.setSelectionRange(6,6));
+            await button("Разделить у курсора").click();
+            assert.equal(await modal.locator(".edit-line").count(),3);
+            await modal.getByText("мир",{exact:true}).click();
+            await button("Объединить со следующей").click();
+            assert.equal(await modal.getByText("мир Ответ.").count(),1);
+            await button("Отменить правку").click();
+            await modal.getByText("Ответ.",{exact:true}).click();
+            await modal.getByLabel("Объединить говорящего с…").selectOption("a");
+            await button("Готово").click();
+            await button("Сохранить").click();
+            const saved=await page.evaluate(()=>commands.at(-1));
+            assert.equal(saved.action,"saveEdit");
+            assert.deepEqual(saved.document.speakers,{a:"Анна"});
+            assert.deepEqual(saved.document.cues.map(c=>[c.start,c.end,c.speaker,c.text]),
+                [[100,1000,"a","Привет"],[1000,1600,"a","мир"],[2000,4000,"a","Ответ."]]);
+            // Ошибка записи оставляет черновик. Успешный ответ закрывает только его.
+            await page.evaluate(()=>window.editResult(6,false));
+            assert.equal(await modal.locator(".edit-line").count(),3);
+            await page.evaluate(()=>window.editResult(6,true));
+            await button("Версии").click();
+            await page.evaluate(x=>window.openEdit(x),snap);
+            await button("Исходная расшифровка").click();
+            assert.equal(await modal.getByText("Привет <img>").count(),1);
+            assert.equal(await modal.locator("img").count(),0);
+            await button("Использовать эту версию").click();
+            assert.equal(await page.evaluate(()=>commands.at(-1).mode),"original");
+            await page.evaluate(()=>window.editResult(6,true));
+            await render({...empty,selected:{...editRow,conflicts:["document"]}});
+            await button("Сравнить правки").click();
+            await page.evaluate(x=>window.openEdit(x),{...snap,conflict:full.document,disputed:[0]});
+            await modal.getByRole("checkbox").check();
+            await button("Сохранить выбор").click();
+            assert.deepEqual(await page.evaluate(()=>commands.at(-1).selected),[0]);
+            await page.evaluate(()=>window.editResult(6,true));
+        }
         assert.deepEqual(errors,[]);
-        console.log("Library, import, recorder controls, theme, search, transcript and audio export, rename and direct cloud start passed");
+        console.log("Library, import, recorder controls, theme, search, transcript and audio export, rename, cloud start, voice panel, local queue, editing and history passed");
     } finally { if(browser) await browser.close(); server.close(); }
 }
 

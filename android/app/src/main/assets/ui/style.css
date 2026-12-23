@@ -131,6 +131,10 @@ i { font-style:normal; }
 .item-text b { overflow-wrap:anywhere; }
 .item .tail { color:var(--muted); display:flex; gap:4px; }
 .tail .icon { width:18px; height:18px; }
+.tail > span { display:inline-flex; align-items:center; }
+.tail .cloud-ready { color:#228354; }
+.dark .tail .cloud-ready { color:#7DD99A; }
+.tail .job-spin { color:var(--mark); animation:refresh-spin 1.2s linear infinite; }
 .small-row { font-size:14px; justify-self:start; }
 .player { gap:7px; }
 .player input { touch-action:none; flex:1; min-width:0; accent-color:var(--accent); }
@@ -157,6 +161,16 @@ dialog {
     color:var(--ink); background:var(--paper); border:1px solid var(--stroke);
     border-radius:24px 24px 0 0; box-shadow:0 -10px 42px var(--shadow);
 }
+.editor { height:calc(100% - 12px); overflow:auto; }
+.editor .sheet { padding-top:0; grid-template-columns:minmax(0,1fr); }
+.editor .sheet-head { position:sticky; top:0; z-index:1; background:var(--paper); padding:8px 0; border-bottom:1px solid var(--stroke); }
+.editor .sheet-head .quiet { padding:0 3px; flex:none; }
+.editor .stack { grid-template-columns:minmax(0,1fr); }
+.edit-field:not([hidden]), .edit-line { display:grid; gap:7px; min-width:0; }
+.edit-line { width:100%; padding:12px 0; border-bottom:1px solid var(--stroke); text-align:left; }
+.editor-control { width:100%; min-width:0; font:inherit; border:1px solid var(--stroke); background:var(--card); color:var(--ink); padding:12px; border-radius:12px; }
+.editor .danger { color:var(--danger); }
+.editor [role=alert]:empty { display:none; }
 dialog::backdrop { background:#15120e55; }
 .sheet { padding:11px 20px 19px; display:grid; gap:15px; }
 .grab { width:33px; height:4px; border-radius:10px; background:var(--stroke); margin:0 auto; }

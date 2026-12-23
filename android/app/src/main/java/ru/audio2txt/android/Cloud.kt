@@ -69,6 +69,12 @@ class Vault(context: Context) {
         target.atomicBytes(aes.iv + aes.doFinal(value.toString().toByteArray()))
     }
 
+    // Ответ старого запроса может прийти уже после повторного входа.
+    // Сверяем именно сессию под тем же монитором, что и у save.
+    @Synchronized fun forget(user: Account) {
+        if (read("account")?.stringOrNull("token") == user.bearer) save("account",null)
+    }
+
     @Synchronized fun read(name: String): JSONObject? {
         val target = File(dir,name)
         if (!target.exists()) return null
@@ -147,15 +153,24 @@ class Api(private val origin: String = ORIGIN) {
     }
     fun revoke(user: Account) { call("/api/v1/macos/revoke",user,"POST") }
     fun changes(user: Account, cursor: String?) = call(
-        "$library?sync=1" + (cursor?.let { "&cursor=" + java.net.URLEncoder.encode(it,"UTF-8") } ?: ""),user)
+        "$library?sync=1&cards=1" + (cursor?.let { "&cursor=" + java.net.URLEncoder.encode(it,"UTF-8") } ?: ""),user)
     fun legacyPage(user: Account, after: String) = call("$library?after=$after",user)
-    fun get(user: Account, id: String) = call("$library/$id",user)
+    fun get(user: Account, id: String) = call("$library/$id?cards=1&includeOriginal=1",user)
     // JSONObject.put с null оставляет поле за пределами запроса. Для старой
     // облачной копии это сохраняет различие между датой записи и загрузки.
     fun put(user: Account, row: Recording) = call(library + "/" + row.id,user,"PUT",obj(
         "title" to row.title,"duration" to row.duration,"document" to checkNotNull(row.local).json())
         .put("recordedAt", row.recordedAt)
         .put("trashedAt", row.deleted?.takeIf { row.trashAccount == user.id }?.div(1000.0))).getString("id")
+    // Сервер явно сообщает поддержку пустых карточек. На этом маршруте
+    // нет ни байтов аудио, ни фиктивного документа с пустой строкой.
+    fun putCard(user: Account, row: Recording) = call("/api/v1/macos/recordings/"+row.id,user,"PUT",
+        obj("title" to row.title,"duration" to row.duration,"sourceClient" to "Android")
+            .put("recordedAt",row.recordedAt).put("trashedAt",row.deleted?.div(1000.0)))
+    fun link(user: Account, card: String, job: String, preview: Boolean) {
+        call("$library/$card/processing",user,"POST",obj("jobId" to job,"preview" to preview))
+    }
+    fun balance(user: Account) = call("/api/v1/balance",user).getString("availableTime")
     fun setRecordedAt(user: Account, id: String, seconds: Double) =
         call("$library/$id/recorded-at", user, "PATCH", obj("recordedAt" to seconds))
     fun job(user: Account,id: String) = call("/api/v1/jobs/$id",user)
@@ -271,11 +286,11 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
         return copy(created = (seconds * 1000).roundToLong(), cloudRecordedAt = seconds)
     }
 
-    private fun snapshot(entry: JSONObject, text: Transcript): CabinetCopy {
+    private fun snapshot(entry: JSONObject, text: Transcript?): CabinetCopy {
         val version = entry.getLong("version")
         return CabinetCopy(entry.getString("id"),version,entry.getBoolean("audio"),text,
             documentVersion=entry.optLong("documentVersion",version),
-            title=entry.stringOrNull("title"),
+            title=entry.stringOrNull("title"),sourceClient=entry.stringOrNull("recordingSource"),
             trashedAt=if (entry.isNull("trashedAt")) null else (entry.getDouble("trashedAt")*1000).roundToLong())
     }
 
@@ -284,17 +299,24 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
      * Одинаковые изменения, включая повтор после потери ответа, погашают
      * очередь. Изменения одного поля с разным результатом храним обеими
      * версиями, пока пользователь сам не выберет одну из них. */
+    private fun Recording.withOriginal(account: String, original: Transcript?): Recording {
+        if (original == null || history(account).original != null) return this
+        return remember(account,history(account).copy(original=original.paragraphs()))
+    }
+
     private fun Recording.receive(account: String, entry: JSONObject, remote: CabinetCopy,
                                   acknowledged: Recording? = null): Recording {
         // Если PUT успел создать запись, а ответ потерялся, у нас ещё нет
         // CabinetCopy. Привязываем изменения к отправленному снимку. Для
         // старой локальной корзины без команды переноса не создаём PATCH.
+        if (cloud(account)?.let { it.id == remote.id && it.version > remote.version } == true) return this
         val sent = initial?.takeIf { localOwner == account && (
             entry.stringOrNull("localId")?.equals(id,ignoreCase=true) == true || acknowledged?.initial != null) }
-        val old = cloud(account)?.takeIf { it.id == remote.id } ?: sent?.let { base ->
+        val old = cloud(account)?.takeIf { it.id == remote.id && !(it.text == null && sent?.text != null) }
+            ?: sent?.let { base ->
             val changes = buildSet {
                 if (title != base.title) add("title")
-                if (local != base.text) add("document")
+                if (base.text != null && local != base.text) add("document")
                 if (deleted != base.deleted && (trashAccount == account || deleted == null)) add("trashedAt")
             }
             CabinetCopy(remote.id,0,false,base.text,title=base.title,trashedAt=base.deleted,pending=changes)
@@ -326,40 +348,71 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
         val takeTitle = field("title",title,remote.title,old?.title,acknowledged?.title)
         val takeTrash = field("trashedAt",deleted,remote.trashedAt,old?.trashedAt,acknowledged?.deleted)
         val takeDocument = field("document",local,remote.text,old?.text,acknowledged?.local)
-        val next = remote.copy(pending=pending,conflicts=conflicts,preferCloud=takeDocument &&
+        var result = withRecordedAt(entry)
+        val history = history(account)
+        // Обычные независимые правки объединяются до повторного PATCH.
+        // Если правка спорная, оставляем обе стороны до решения в редакторе.
+        if ("document" in conflicts && old?.text != null && remote.text != null && localEdited && local != null &&
+            ("document" !in old.conflicts || old.text != remote.text)) {
+            val base = if (old.documentVersion > 0) old.text else old.text.paragraphs()
+            val there = if (remote.documentVersion > 0) remote.text else remote.text.paragraphs()
+            val merged = if ("document" in old.conflicts) null else mergeEdits(base,local,there)
+            if (merged != null) {
+                result = result.copy(local=merged.text)
+                if (merged.disputed.isEmpty()) {
+                    conflicts.remove("document")
+                    if (merged.text != there) pending.add("document")
+                }
+            }
+            result = result.remember(account,history.copy(disputed=merged?.disputed,
+                previous=if (merged != null && local != merged.text) local else history.previous))
+        } else if (takeDocument && old?.text != null && remote.text != null && old.text != remote.text && acknowledged == null &&
+            old.id == remote.id && sent == null) {
+            val before = if (old.documentVersion > 0) old.text else old.text.paragraphs()
+            result = result.remember(account,history.copy(original=history.original ?: before,
+                previous=before,disputed=null))
+        }
+        // Синхронизация предыдущей версии карточки не завершает новое
+        // задание. Связанный результат может иметь отдельный transcriptionJobId.
+        val completed = remote.text != null && jobs[account]?.let {
+            it == remote.id || it == entry.stringOrNull("transcriptionJobId")
+        } == true
+        val next = remote.copy(pending=pending,conflicts=conflicts,preferCloud=remote.text != null && takeDocument &&
             (old?.preferCloud == true || old?.text != remote.text || old.documentVersion != remote.documentVersion))
         // Старую корзину Android нельзя автоматически выталкивать в кабинет
         // или оживлять при переименовании записи на другом устройстве.
         val localTrash = deleted != null && old?.trashedAt == null && trashAccount == null
-        return withRecordedAt(entry).copy(
+        return result.copy(
             title=if (takeTitle && entry.has("documentVersion")) remote.title ?: title else title,
             deleted=if (takeTrash && !localTrash && entry.has("trashedAt")) remote.trashedAt else deleted,
             trashAccount=if (entry.has("trashedAt")) null else trashAccount,
             initial=if (sent != null) null else initial,
             cabinet=cabinet + (account to next),suppressed=suppressed - account,
-            cloudStarts=if (jobs[account] == remote.id) cloudStarts - account else cloudStarts,
-            jobs=if (jobs[account] == remote.id) jobs - account else jobs,
-            saved=saved ?: System.currentTimeMillis().takeIf { remote.text.cues.isNotEmpty() })
+            cloudStarts=if (completed) cloudStarts - account else cloudStarts,
+            jobs=if (completed) jobs - account else jobs,
+            duration=if (file == null) entry.optLong("duration",duration) else duration,
+            saved=saved ?: System.currentTimeMillis().takeIf { remote.text?.cues?.isNotEmpty() == true })
     }
 
     private fun accept(user: Account, result: JSONObject, match: String? = null, sent: Recording? = null) {
         val entry = result.getJSONObject("entry")
-        val text = Transcript.read(result.getJSONObject("document"))
+        val text = if (entry.optBoolean("hasTranscript",true)) Transcript.read(result.getJSONObject("document")) else null
         val copy = snapshot(entry,text)
+        val original = result.optJSONObject("original")?.let(Transcript::read)
         val local = entry.stringOrNull("localId")?.let { UUID.fromString(it).toString() }
         synchronized(db) {
             val row = db.items.firstOrNull { it.visible(user.id) && (it.id == match ||
                 it.cloud(user.id)?.id == copy.id || (match == null && it.id == local)) }
             if (row != null) {
                 db.change(row.id) { live ->
-                    live.receive(user.id,entry,copy,sent)
+                    live.withOriginal(user.id,original).receive(user.id,entry,copy,sent)
                 }
             } else {
                 // A server localId may refer to a different account's cached
                 // row. Never use it to reveal or overwrite that user's audio.
                 val id = local?.takeIf { db.get(it) == null } ?: UUID.randomUUID().toString()
                 db.add(Recording(entry.getString("title"),id=id,created=(entry.getDouble("created")*1000).roundToLong(),
-                    duration=entry.getLong("duration"),owner=user.id,deleted=copy.trashedAt,cabinet=mapOf(user.id to copy)).withRecordedAt(entry))
+                    duration=entry.getLong("duration"),owner=user.id,deleted=copy.trashedAt,cabinet=mapOf(user.id to copy)).withRecordedAt(entry).withOriginal(user.id,original))
             }
         }
     }
@@ -371,8 +424,10 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
         // отправляются отдельно после сверки с фактической версией.
         val request = marked.copy(title=first.title,local=first.text,duration=first.duration,
             deleted=first.deleted,trashAccount=user.id.takeIf { first.deleted != null })
-        val id = api.put(user,request)
-        accept(user,api.get(user,id),row.id,request)
+        val card = if (first.text == null) api.putCard(user,request) else null
+        val response = if (card != null && !card.optBoolean("hasTranscript",true))
+            obj("entry" to card) else api.get(user,card?.getString("id") ?: api.put(user,request))
+        accept(user,response,row.id,request)
         publish(user,row.id)
     }
 
@@ -383,6 +438,7 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
         val entries = mutableMapOf<String,JSONObject>()
         val removed = mutableSetOf<String>()
         var snapshot = false
+        var supportsCards = false
     }
 
     private suspend fun changes(user: Account): Changes {
@@ -392,6 +448,7 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
         do {
             context.ensureActive()
             val page = after?.let { api.legacyPage(user,it) } ?: api.changes(user,batch.cursor)
+            batch.supportsCards = page.optBoolean("supportsRecordingCards")
             val rows = page.getJSONArray("entries")
             // Старый API игнорирует sync=1 и возвращает первую страницу
             // без курсора. Переиспользуем её и продолжаем по after.
@@ -431,14 +488,14 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
         return batch
     }
 
-    private suspend fun pull(user: Account) {
+    private suspend fun pull(user: Account): Boolean {
         val batch = changes(user)
         val context = currentCoroutineContext()
         context.ensureActive()
         val account = user.id
         if (!batch.snapshot && batch.entries.isEmpty() && batch.removed.isEmpty()) {
             db.applySync(account,batch.cursor) { it }
-            return
+            return batch.supportsCards
         }
 
         // Для большой первой загрузки индексируем локальные идентификаторы
@@ -462,13 +519,19 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
                 entry = api.setRecordedAt(user,id,row.created / 1000.0)
             }
             val cached = row?.cloud(account)
-            val unchanged = cached?.takeIf { it.id == id && it.version == entry.getLong("version") }
-            val copy = if (unchanged != null) {
+            val unchanged = cached?.takeIf { it.id == id && it.version == entry.getLong("version") &&
+                (it.text != null) == entry.optBoolean("hasTranscript",true) }
+            var original: Transcript? = null
+            val copy = if (!entry.optBoolean("hasTranscript",true)) snapshot(entry,null)
+            else if (unchanged != null) {
                 val audioAvailable = entry.getBoolean("audio")
-                if (unchanged.audio == audioAvailable && row.withRecordedAt(entry) === row && row.jobs[account] != id) continue
-                unchanged.copy(audio=audioAvailable)
+                val source = entry.stringOrNull("recordingSource") ?: unchanged.sourceClient
+                if (unchanged.audio == audioAvailable && unchanged.sourceClient == source && row.withRecordedAt(entry) === row &&
+                    row.jobs[account] != id && row.jobs[account]?.let { it == entry.stringOrNull("transcriptionJobId") } != true) continue
+                unchanged.copy(audio=audioAvailable,sourceClient=source)
             } else {
                 val result = api.get(user,id)
+                original = result.optJSONObject("original")?.let(Transcript::read)
                 entry = result.getJSONObject("entry")
                 snapshot(entry,Transcript.read(result.getJSONObject("document")))
             }
@@ -476,16 +539,12 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
                 // localId другого аккаунта не даёт права открыть его файл.
                 added += Recording(entry.getString("title"),id=local?.takeUnless { it in current } ?: UUID.randomUUID().toString(),
                     created=(entry.getDouble("created")*1000).roundToLong(),duration=entry.getLong("duration"),
-                    owner=account,deleted=copy.trashedAt,cabinet=mapOf(account to copy)).withRecordedAt(entry)
+                    owner=account,deleted=copy.trashedAt,cabinet=mapOf(account to copy)).withRecordedAt(entry).withOriginal(account,original)
             } else {
                 // Применяем правку к актуальной строке, сохраняя переименование
                 // и состояние корзины, даже если они изменились во время запроса.
                 updates[row.id] = { live ->
-                    if (unchanged == null) live.receive(account,entry,copy)
-                    else live.withRecordedAt(entry).copy(
-                        cabinet=live.cabinet + (account to (live.cloud(account) ?: copy).copy(audio=copy.audio)),
-                        cloudStarts=if (live.jobs[account] == id) live.cloudStarts - account else live.cloudStarts,
-                        jobs=if (live.jobs[account] == id) live.jobs - account else live.jobs)
+                    live.withOriginal(account,original).receive(account,entry,copy)
                 }
             }
         }
@@ -509,6 +568,7 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
             }
             if (added.isNotEmpty()) added + merged else if (changed) merged else rows
         }
+        return batch.supportsCards
     }
 
     private suspend fun publish(user: Account, id: String) {
@@ -546,12 +606,16 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
         for (row in db.items) if (row.visible(user.id) && row.cloud(user.id)?.pending?.isNotEmpty() == true)
             publish(user,row.id)
         val interrupted = db.items.filter { it.initial != null && it.localOwner == user.id }
-        pull(user)
+        val cards = pull(user)
         // Если дельта уже содержит созданный localId, не нужен повторный
         // PUT. Завершаем обмен новыми изменениями в этом же цикле.
         for (row in interrupted) if (db.get(row.id)?.cloud(user.id) != null) publish(user,row.id)
-        val candidates = db.items.filter { it.visible(user.id) && (it.deleted == null || it.trashAccount == user.id) && it.local != null &&
-            it.cloud(user.id) == null && user.id !in it.suppressed && user.id !in it.jobs }
+        val candidates = db.items.filter {
+            val remote = it.cloud(user.id)
+            it.visible(user.id) && (it.deleted == null || it.trashAccount == user.id) &&
+                user.id !in it.suppressed && user.id !in it.jobs && remote?.text == null &&
+                (it.local != null || (cards && remote == null && it.file != null && it.owner == null))
+        }
         for ((index,candidate) in candidates.withIndex()) {
             context.ensureActive()
             val row = db.get(candidate.id) ?: continue
@@ -579,7 +643,9 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
             api.upload(user, row, file, speakers, report)
         }
         if (existing == null || resume == id) {
-            val request = CloudStart(id,dictionary.hints,dictionary.spelling,dictionary.builtinsEnabled)
+            val card = row.cloud(user.id)
+            val request = CloudStart(id,dictionary.hints,dictionary.spelling,dictionary.builtinsEnabled,
+                card?.id,card?.text != null)
             db.change(row.id) {
                 it.copy(jobs=it.jobs + (user.id to id),cloudStarts=it.cloudStarts + (user.id to request),
                     localOwner=if (it.owner == null) user.id else it.localOwner)
@@ -590,13 +656,18 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
         }
         repeat(90) {
             currentCoroutineContext().ensureActive()
+            if (!activeAccount()) return null
             val state = try { api.job(user,id) } catch (e: CloudError) {
                 if (e.status == 404) finish()
                 throw e
             }
+            currentCoroutineContext().ensureActive()
+            if (!activeAccount() || db.get(row.id)?.jobs?.get(user.id) != id) return null
             when (state.getString("state")) {
                 "done" -> {
-                    accept(user,api.get(user,id),row.id)
+                    val document = api.get(user,id)
+                    if (!activeAccount()) return null
+                    accept(user,document,row.id)
                     finish()
                     return null
                 }
@@ -607,6 +678,18 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
                     val live = db.require(row.id)
                     if (!activeAccount() || live.deleted != null || live.jobs[user.id] != id) return null
                     val intent = live.cloudStarts[user.id]?.takeIf { it.job == id } ?: return id
+                    intent.card?.let { card ->
+                        // Повторная привязка безопасна при потере ответа. После
+                        // конфликта не оплачиваем замену изменившейся карточки.
+                        try { api.link(user,card,id,intent.preview) }
+                        catch (failure: CloudError) {
+                            if (failure.status in setOf(404,409))
+                                db.change(row.id) { it.copy(cloudStarts=it.cloudStarts - user.id) }
+                            throw failure
+                        }
+                    }
+                    currentCoroutineContext().ensureActive()
+                    if (!activeAccount()) return null
                     // Запись зарезервирована службой. До POST атомарно снимаем
                     // разрешение, сохраняя ID для GET даже при потере ответа.
                     db.change(row.id) { it.copy(cloudStarts=it.cloudStarts - user.id) }

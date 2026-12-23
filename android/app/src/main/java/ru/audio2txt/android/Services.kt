@@ -82,10 +82,9 @@ class RecorderService : Service() {
                 }
             }
             "start" -> if (existing == null) {
-                val dictated = intent.getBooleanExtra("dictation",false)
-                val row = Recording(if (dictated) "Диктовка" else "Запись на Android · " + app.dateTitle(),
+                val row = Recording("Запись на Android · " + app.dateTitle(),
                     file="audio.wav",localOwner=intent.getStringExtra("localOwner"))
-                val first = Take(row.id,dictated)
+                val first = Take(row.id,false)
                 take = first
                 try {
                     notifications(channel,"Запись Audio2TXT")
@@ -205,7 +204,7 @@ class RecorderService : Service() {
                 if (seconds == 0L) app.message(failure ?: "Запись не содержит звука.")
                 else {
                     if (failure != null) app.message("Сохранил записанную часть. " + failure)
-                    app.captured(row.id,initial.dictated)
+                    app.update()
                 }
             } catch (e: Exception) {
                 if (e !is CancellationException) app.message(e.localizedMessage ?: "Не удалось сохранить запись.")
@@ -265,7 +264,10 @@ class ProcessingService : Service() {
         val id = intent?.getStringExtra("row")
         val ticket = app.processing[id]
         if (intent?.action == "cancel" || ticket == null) {
-            if (intent?.action == "cancel") tasks[id]?.cancel()
+            if (intent?.action == "cancel" && ticket != null) {
+                app.stopped(ticket)
+                tasks[id]?.cancel()
+            }
             if (!app.processing.busy) stopSelf(startId)
             return START_NOT_STICKY
         }
@@ -276,23 +278,43 @@ class ProcessingService : Service() {
         try {
             startTyped(notification,notice(ticket,tasks.size + 1),type)
         } catch (_: SecurityException) {
+            app.processing.dropWaiting()
             app.complete(ticket)
             app.message("Android не разрешил фоновую обработку.")
             refreshNotification()
             return START_NOT_STICKY
         }
+        runTicket(ticket)
+        return START_NOT_STICKY
+    }
+
+    private fun runTicket(ticket: Ticket) {
         val wake = if (ticket.inference) getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"audio2txt:process").apply { acquire(21600000L) } else null
         // Регистрируем Job до старта. Даже синхронное завершение на
         // Main.immediate должно удалить её из таблицы в finally.
         val job = app.scope.launch(start=CoroutineStart.LAZY) {
             try {
+                // Входим в try синхронно, чтобы даже немедленная отмена
+                // до запуска движка гарантированно прошла через finally.
+                kotlinx.coroutines.yield()
                 ticket.run { label, percent ->
                     // Запоздалое событие от старого WebView или сети не
                     // должно обновлять повторную попытку той же записи.
                     app.scope.launch {
                         if (ticket.id in tasks) {
-                            ticket.work = ticket.work.copy(label=label,percent=percent)
+                            val wasDownload = ticket.work.modelDownload
+                            ticket.work = ticket.work.copy(label=label,percent=percent,
+                                modelDownload=wasDownload && percent != 100)
+                            if (wasDownload && percent == 100 && app.changed == null &&
+                                (Build.VERSION.SDK_INT < 33 || checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+                                android.content.pm.PackageManager.PERMISSION_GRANTED)) {
+                                getSystemService(NotificationManager::class.java).notify(181,
+                                    Notification.Builder(this@ProcessingService,channel)
+                                        .setSmallIcon(R.drawable.status).setContentTitle("Audio2TXT")
+                                        .setContentText("Локальные модели готовы").setAutoCancel(true)
+                                        .setContentIntent(appIntent()).build())
+                            }
                             app.update()
                             if (tasks.size == 1) refreshNotification()
                         }
@@ -302,20 +324,22 @@ class ProcessingService : Service() {
                 val owner = ticket.cloudAccount
                 if (e !is CancellationException && !ticket.quiet && (owner == null || app.isCurrentAccount(owner))) {
                     val error = e.localizedMessage ?: "Обработка прервалась."
-                    val title = ticket.work.row?.takeIf { ticket.cloudAccount != null && it != app.selected }
+                    val title = ticket.work.row?.takeIf { it != app.selected }
                         ?.let { app.library.get(it)?.title }
                     app.message(if (title == null) error else "«$title». $error")
                 }
             } finally {
                 wake?.takeIf { it.isHeld }?.release()
                 tasks.remove(ticket.id)
-                app.complete(ticket)
+                // Следующая локальная задача остаётся в той же foreground-службе.
+                // Запуск через очередь Looper исключает рекурсию при серии ошибок.
+                val next = app.complete(ticket)
+                if (next != null) runTicket(next)
                 refreshNotification()
             }
         }
         tasks[ticket.id] = job
         job.start()
-        return START_NOT_STICKY
     }
 
     private fun refreshNotification() {
@@ -346,11 +370,13 @@ class ProcessingService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
+        app.processing.dropWaiting()
         tasks.values.toList().forEach { it.cancel() }
         stopSelf()
     }
 
     override fun onDestroy() {
+        app.processing.dropWaiting()
         tasks.values.toList().forEach { it.cancel() }
         super.onDestroy()
     }

@@ -43,9 +43,9 @@ class CloudTest {
             server.enqueue(page("base",listOf(entry("other"))))
             server.enqueue(document(entry("other"),text))
             Sync(db,api,rawAudio).synchronize(user) { _,_ -> }
-            assertEquals("$path?sync=1",server.takeRequest().path)
-            assertEquals("$path?sync=1&cursor=half",server.takeRequest().path)
-            assertEquals("$path/other",server.takeRequest().path)
+            assertEquals("$path?sync=1&cards=1",server.takeRequest().path)
+            assertEquals("$path?sync=1&cards=1&cursor=half",server.takeRequest().path)
+            assertEquals("$path/other?cards=1&includeOriginal=1",server.takeRequest().path)
             val restored = Library(temp.root).apply { load() }
             val copy = restored.items.single { it.owner == user.id }
             val sync = Sync(restored,api,rawAudio)
@@ -79,19 +79,19 @@ class CloudTest {
                     assertEquals(edited,detached.text("a",preferCloud=true))
                     assertEquals(text,detached.text("b",preferCloud=true))
                 }
-                assertEquals("$path?sync=1&cursor=base",server.takeRequest().path)
-                assertEquals("$path?sync=1&cursor=mid",server.takeRequest().path)
-                assertEquals("$path/other",server.takeRequest().path)
+                assertEquals("$path?sync=1&cards=1&cursor=base",server.takeRequest().path)
+                assertEquals("$path?sync=1&cards=1&cursor=mid",server.takeRequest().path)
+                assertEquals("$path/other?cards=1&includeOriginal=1",server.takeRequest().path)
             }
 
             // Пустая дельта не разрывает связи. Сброс позиции требует
             // полного обхода и сверки даже при пустом новом снимке.
             server.enqueue(page("reset",reset=true))
             sync.synchronize(user) { _,_ -> }
-            assertEquals("$path?sync=1&cursor=done",server.takeRequest().path)
+            assertEquals("$path?sync=1&cards=1&cursor=done",server.takeRequest().path)
             assertNotNull(restored.require(copy.id).cloud("a"))
             sync.synchronize(user) { _,_ -> }
-            assertEquals("$path?sync=1&cursor=idle",server.takeRequest().path)
+            assertEquals("$path?sync=1&cards=1&cursor=idle",server.takeRequest().path)
             val final = Library(temp.root).apply { load() }
             assertEquals("reset",final.cursor("a"))
             assertNull(final.require(copy.id).cloud("a"))
@@ -126,7 +126,7 @@ class CloudTest {
             server.enqueue(MockResponse().setBody(entry("local").put("recordedAt",1700000000.123).toString()))
             client.synchronize(user) { _,_ -> }
             assertEquals(3,server.requestCount)
-            assertEquals("/api/v1/macos/library?sync=1",server.takeRequest().path)
+            assertEquals("/api/v1/macos/library?sync=1&cards=1",server.takeRequest().path)
             assertEquals("/api/v1/macos/library?after=legacy",server.takeRequest().path)
             val patch = server.takeRequest()
             assertEquals("PATCH",patch.method)

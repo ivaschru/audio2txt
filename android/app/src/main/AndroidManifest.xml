@@ -13,7 +13,7 @@
          replace broad storage permissions, including on Android 13+. -->
     <application android:name=".AudioApp" android:label="Audio2TXT"
         android:icon="@mipmap/ic_launcher" android:theme="@style/AppTheme"
-        android:allowBackup="false" android:usesCleartextTraffic="false"
+        android:allowBackup="false" android:usesCleartextTraffic="false" android:networkSecurityConfig="@xml/local_engine"
         android:supportsRtl="true">
         <activity android:name=".MainActivity" android:exported="true"
             android:launchMode="singleTop" android:windowSoftInputMode="adjustResize"
@@ -44,6 +44,15 @@
                 <data android:scheme="ru.audio2txt.android" android:host="oauth" android:path="/callback"/>
             </intent-filter>
         </activity>
+        <!-- Подключение только через системный диспетчер клавиатур.
+             Разрешение микрофона пользователь даёт в самой Activity. -->
+        <service android:name=".VoiceKeyboard" android:label="Audio2TXT"
+            android:permission="android.permission.BIND_INPUT_METHOD" android:exported="true">
+            <intent-filter>
+                <action android:name="android.view.InputMethod"/>
+            </intent-filter>
+            <meta-data android:name="android.view.im" android:resource="@xml/keyboard"/>
+        </service>
         <service android:name=".RecorderService" android:exported="false"
             android:foregroundServiceType="microphone"/>
         <service android:name=".ProcessingService" android:exported="false"

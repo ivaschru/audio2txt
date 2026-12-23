@@ -150,20 +150,20 @@ data class Transcript(val speakers: Map<String, String>, val cues: List<Cue>) {
 
 // Версия записи меняется и при переименовании. Только documentVersion
 // определяет, редактировали ли разбивку текста. Старый сервер отдаёт version.
-data class CabinetCopy(val id: String, val version: Long, val audio: Boolean, val text: Transcript,
+data class CabinetCopy(val id: String, val version: Long, val audio: Boolean, val text: Transcript?,
     val documentVersion: Long = version, val title: String? = null, val trashedAt: Long? = null,
     val pending: Set<String> = emptySet(), val conflicts: Set<String> = emptySet(),
-    val preferCloud: Boolean = false) {
-    fun json() = obj("id" to id, "version" to version, "audio" to audio, "text" to text.json(),
+    val preferCloud: Boolean = false, val sourceClient: String? = null) {
+    fun json() = obj("id" to id, "version" to version, "audio" to audio, "text" to text?.json(), "sourceClient" to sourceClient,
         "documentVersion" to documentVersion, "title" to title, "trashedAt" to trashedAt,
         "pending" to JSONArray(pending), "conflicts" to JSONArray(conflicts), "preferCloud" to preferCloud)
     companion object {
         fun read(value: JSONObject): CabinetCopy {
             fun names(key: String) = value.optJSONArray(key)?.let { list -> list.list { list.getString(it) }.toSet() }.orEmpty()
             return CabinetCopy(value.getString("id"), value.getLong("version"), value.getBoolean("audio"),
-                Transcript.read(value.getJSONObject("text")), value.optLong("documentVersion", value.getLong("version")),
+                value.optJSONObject("text")?.let(Transcript::read), value.optLong("documentVersion", value.getLong("version")),
                 value.stringOrNull("title"), value.longOrNull("trashedAt"), names("pending"), names("conflicts"),
-                value.optBoolean("preferCloud"))
+                value.optBoolean("preferCloud"),value.stringOrNull("sourceClient"))
         }
     }
 }
@@ -171,22 +171,24 @@ data class CabinetCopy(val id: String, val version: Long, val audio: Boolean, va
 /** До получения серверного id восстановить исходное состояние по
  * CabinetCopy нельзя. Храним снимок вместе с записью до ответа PUT или
  * обнаружения того же localId в выдаче после обрыва связи. */
-data class InitialSync(val title: String, val text: Transcript, val deleted: Long?, val duration: Long) {
-    fun json() = obj("title" to title,"text" to text.json(),"deleted" to deleted,"duration" to duration)
+data class InitialSync(val title: String, val text: Transcript?, val deleted: Long?, val duration: Long) {
+    fun json() = obj("title" to title,"text" to text?.json(),"deleted" to deleted,"duration" to duration)
     companion object {
         fun read(data: JSONObject) = InitialSync(data.getString("title"),
-            Transcript.read(data.getJSONObject("text")),data.longOrNull("deleted"),data.getLong("duration"))
+            data.optJSONObject("text")?.let(Transcript::read),data.longOrNull("deleted"),data.getLong("duration"))
     }
 }
 
 // Отдельный снимок для каждого задания. Старый индекс с одним jobs
 // можно открыть как раньше, без разрешения на автоматическое списание.
-data class CloudStart(val job: String, val hints: String, val spelling: String, val builtins: Boolean) {
+data class CloudStart(val job: String, val hints: String, val spelling: String, val builtins: Boolean,
+                      val card: String? = null, val preview: Boolean = false) {
     internal fun dictionary() = DictationDictionary(hints,spelling,builtins)
-    fun json() = dictionary().json().put("job",job)
+    fun json() = dictionary().json().put("job",job).put("card",card).put("preview",preview)
     companion object {
         fun read(o: JSONObject) = CloudStart(o.getString("job"),o.getString("hints"),
-            o.getString("spelling"),o.getBoolean("builtinsEnabled"))
+            o.getString("spelling"),o.getBoolean("builtinsEnabled"),
+            o.stringOrNull("card"),o.optBoolean("preview"))
     }
 }
 
@@ -217,14 +219,18 @@ data class Recording(
     val trashAccount: String? = null,
     val localOwner: String? = null,
     val initial: InitialSync? = null,
-    val cloudStarts: Map<String,CloudStart> = emptyMap()
+    val cloudStarts: Map<String,CloudStart> = emptyMap(),
+    val histories: Map<String,TextHistory> = emptyMap()
 ) {
     // Гостевой оригинал закрепляем за профилем до отправки, включая
     // случай, когда соединение оборвалось до первого ответа.
     fun startSync(account: String): Recording {
         check(visible(account)) { "Запись принадлежит другому аккаунту." }
         if (initial != null) return this
-        return copy(localOwner=account,initial=InitialSync(title,checkNotNull(local),
+        // Первичная отправка сохраняет исходник. Ручная разбивка затем
+        // публикуется версионным PATCH, как правка уже связанной записи.
+        val original = if (localEdited) history(account).original else null
+        return copy(localOwner=account,initial=InitialSync(title,original ?: local,
             deleted.takeIf { trashAccount == account },duration))
     }
 
@@ -247,6 +253,9 @@ data class Recording(
             return if (field == "trashedAt") copy(trashAccount = account.takeIf {
                 deleted != null && local != null && it !in suppressed
             }) else this
+        // Первый текст к карточке без документа отправляется через PUT по
+        // тому же UUID. PATCH меняет только уже существующую расшифровку.
+        if (field == "document" && copy.text == null) return this
         val updated = copy.copy(pending = copy.pending + field, conflicts = copy.conflicts - field,
             preferCloud = copy.preferCloud && field != "document")
         return copy(cabinet = cabinet + (account to updated))
@@ -313,7 +322,8 @@ data class Recording(
         val result = obj("id" to id, "title" to title, "created" to created, "duration" to duration,
             "audio" to (file != null), "text" to (text(account) != null), "deleted" to deleted,
             "sharedTrash" to sharedTrash,
-            "cloud" to (remote != null), "hasLocal" to (local != null),
+            "cloud" to (remote != null), "cloudText" to (remote?.text != null),
+            "sourceClient" to remote?.sourceClient, "hasLocal" to (local != null),
             "cloudAudio" to (remote?.audio == true), "job" to (account != null && account in jobs))
         if (remote != null && remote.conflicts.isNotEmpty()) {
             result.put("conflicts", JSONArray(remote.conflicts))
@@ -321,6 +331,9 @@ data class Recording(
         }
         if (detail) {
             result.put("preferCloud", remote?.preferCloud == true)
+            val h = history(account)
+            result.put("preview",h.preview != null)
+            result.put("versions",h.original != null || h.previous != null || h.preview != null)
             val primary = readingText(account)
             result.put("document", primary?.json())
             if (cabinet[account] != null && local != null) {
@@ -337,7 +350,8 @@ data class Recording(
         "jobs" to JSONObject(jobs), "suppressed" to JSONArray(suppressed), "cloudRecordedAt" to cloudRecordedAt,
         "localEdited" to localEdited, "trashAccount" to trashAccount,
         "localOwner" to localOwner, "initial" to initial?.json(),
-        "cloudStarts" to JSONObject(cloudStarts.mapValues { it.value.json() }))
+        "cloudStarts" to JSONObject(cloudStarts.mapValues { it.value.json() }),
+        "histories" to JSONObject(histories.mapValues { it.value.json() }))
 
     companion object {
         fun read(o: JSONObject): Recording {
@@ -350,7 +364,8 @@ data class Recording(
                 skipped.list { skipped.getString(it) }.toSet(),
                 if (o.isNull("cloudRecordedAt")) null else o.getDouble("cloudRecordedAt"), o.optBoolean("localEdited"), o.stringOrNull("trashAccount"),
                 o.stringOrNull("localOwner"),o.optJSONObject("initial")?.let(InitialSync::read),
-                o.optJSONObject("cloudStarts")?.mapValues { v,k -> CloudStart.read(v.getJSONObject(k)) }.orEmpty())
+                o.optJSONObject("cloudStarts")?.mapValues { v,k -> CloudStart.read(v.getJSONObject(k)) }.orEmpty(),
+                o.optJSONObject("histories")?.mapValues { v,k -> TextHistory.read(v.getJSONObject(k)) }.orEmpty())
         }
     }
 }
@@ -374,17 +389,20 @@ fun File.atomicBytes(bytes: ByteArray) {
 object Wave {
     const val RATE = 16000
     const val HEADER = 44
-    fun finalize(file: File): Long {
-        val length = (file.length() - HEADER) / 2 * 2
-        if (length <= 0) return 0
+    fun header(length: Long): ByteArray {
         val header = ByteBuffer.allocate(HEADER).order(ByteOrder.LITTLE_ENDIAN).apply {
             put("RIFF".toByteArray()); putInt((36 + length).toInt()); put("WAVEfmt ".toByteArray())
             putInt(16); putShort(1); putShort(1); putInt(RATE); putInt(RATE * 2)
             putShort(2); putShort(16); put("data".toByteArray()); putInt(length.toInt())
         }
+        return header.array()
+    }
+    fun finalize(file: File): Long {
+        val length = (file.length() - HEADER) / 2 * 2
+        if (length <= 0) return 0
         RandomAccessFile(file, "rw").use { out ->
             out.setLength(HEADER + length)
-            out.write(header.array())
+            out.write(header(length))
             out.fd.sync()
         }
         return length * 1000 / (RATE * 2)

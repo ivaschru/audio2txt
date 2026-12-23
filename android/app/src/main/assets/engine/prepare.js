@@ -31,7 +31,9 @@ async function sink(root, name) {
 
 self.onmessage = async ({data}) => {
   try {
-    const root = await navigator.storage?.getDirectory?.();
+    // Для диктовки и исходные байты, и PCM остаются в памяти.
+    // Для длинной записи используем временные файлы текущего задания.
+    const root = data.memory ? null : await navigator.storage?.getDirectory?.();
     const response = await fetch(data.url, {cache:"no-store"});
     if (!response.ok) throw Error("Не удалось открыть запись.");
     const total = Number(response.headers.get("content-length"));

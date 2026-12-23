@@ -1,7 +1,8 @@
 package ru.audio2txt.android
 
 import android.Manifest
-import android.app.Activity
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -27,11 +28,14 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 
-class MainActivity : Activity() {
+class MainActivity : ComponentActivity() {
     private val app get() = application as AudioApp
     private lateinit var screen: WebView
     private var loaded = false
     private var resumeDictation = false
+    private val KEYBOARD_MIC = 7019
+    private var editing: EditSession? = null
+    private var editNumber = 0
     private data class PendingSave(val file: File, val audio: Boolean)
     private var pendingSave: PendingSave? = null
     private var preparingAudioExport = false
@@ -43,6 +47,19 @@ class MainActivity : Activity() {
         }
         WindowCompat.setDecorFitsSystemWindows(window,false)
         installScreen()
+        // Один и тот же обработчик принимает кнопку и жест «Назад».
+        // Сначала даём редактору закрыть реплику или сохранить черновик.
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (!loaded) {
+                    moveTaskToBack(true)
+                    return
+                }
+                screen.evaluateJavascript("window.nativeBack()") { handled ->
+                    if (handled != "true" && !isDestroyed) moveTaskToBack(true)
+                }
+            }
+        })
         // Don't read the same share intent again on Activity recreation.
         val incoming = intent.takeIf { savedInstanceState == null }
         app.scope.launch {
@@ -92,13 +109,16 @@ class MainActivity : Activity() {
                 }
             }
         },"NativeAudio")
-        ViewCompat.setOnApplyWindowInsetsListener(screen) { view, insets ->
+        // WebView рисует страницу под собственным padding. Отступы
+        // у контейнера действительно сокращают область движка на Android 15.
+        val frame = android.widget.FrameLayout(this).apply { addView(screen) }
+        ViewCompat.setOnApplyWindowInsetsListener(frame) { view, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
             val keyboard = insets.getInsets(WindowInsetsCompat.Type.ime())
             view.setPadding(bars.left,bars.top,bars.right,maxOf(bars.bottom,keyboard.bottom))
             insets
         }
-        setContentView(screen)
+        setContentView(frame)
         sendState()
         screen.loadUrl(UI_PAGE)
     }
@@ -143,13 +163,6 @@ class MainActivity : Activity() {
     override fun onConfigurationChanged(configuration: Configuration) {
         super.onConfigurationChanged(configuration)
         sendState()
-    }
-    @Deprecated("Compatibility with devices before predictive back")
-    override fun onBackPressed() {
-        if (!loaded) super.onBackPressed()
-        else screen.evaluateJavascript("window.nativeBack()") { handled ->
-            if (handled != "true") moveTaskToBack(true)
-        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -235,6 +248,7 @@ class MainActivity : Activity() {
     }
 
     private fun notifyThenRecord(dictated: Boolean) {
+        if (dictated) { app.record(true); return }
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
             !getPreferences(MODE_PRIVATE).getBoolean("askedRecordNotice",false)) {
             resumeDictation = dictated
@@ -243,10 +257,15 @@ class MainActivity : Activity() {
         } else app.record(dictated)
     }
 
-    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
+    override fun onRequestPermissionsResult(code: Int, permissions: Array<String>, results: IntArray) {
         super.onRequestPermissionsResult(code,permissions,results)
         try {
             when (code) {
+                KEYBOARD_MIC -> {
+                    if (results.firstOrNull() != PackageManager.PERMISSION_GRANTED)
+                        app.message("Разрешите микрофон в настройках Audio2TXT в Android.")
+                    sendState()
+                }
                 MIC -> if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) notifyThenRecord(resumeDictation)
                     else app.message("Разрешите микрофон в настройках Android, чтобы начать запись.")
                 // Android allows foreground recording even when its
@@ -323,17 +342,44 @@ class MainActivity : Activity() {
             "select" -> app.open(id.ifBlank { null })
             "import" -> chooseFiles()
             "record" -> mic(request.optBoolean("dictation"))
-            "pause","resume","stop" -> app.captureAction(request.getString("action"))
+            "pause","resume","stop","cancelPhrase" -> app.captureAction(request.getString("action"))
             "play" -> app.play(id,request.longOrNull("position")?.toInt())
             "beginSeek" -> app.beginSeek(id)
             "seek" -> app.seek(id,request.longOrNull("position")?.toInt())
+            "openEdit" -> {
+                val session = app.edit(id,prefer)
+                editing = session
+                val data = session.json().put("number",++editNumber)
+                val json = JSONObject.quote(data.toString()).replace("\u2028","\\u2028").replace("\u2029","\\u2029")
+                screen.evaluateJavascript("window.openEdit(JSON.parse($json))",null)
+            }
+            "closeEdit" -> if (request.getInt("number") == editNumber) editing = null
+            "saveEdit" -> {
+                val number = request.getInt("number")
+                val session = editing
+                try {
+                    check(session != null && number == editNumber) { "Откройте редактор заново." }
+                    app.save(session,request)
+                    if (editing === session) {
+                        editing = null
+                        screen.evaluateJavascript("window.editResult($number,true)",null)
+                    }
+                } catch (error: Exception) {
+                    if (!isDestroyed) screen.evaluateJavascript("window.editResult($number,false)",null)
+                    throw error
+                }
+            }
             "rename" -> app.rename(id,request.getString("title"))
             "trash" -> app.trash(id)
             "restore" -> app.restore(id)
             "resolve" -> app.resolve(id,request.getBoolean("keepLocal"))
             "erase" -> app.erase(id)
+            "keyboardSettings" -> startActivity(Intent(android.provider.Settings.ACTION_INPUT_METHOD_SETTINGS))
+            "keyboardPicker" -> getSystemService(android.view.inputmethod.InputMethodManager::class.java).showInputMethodPicker()
+            "keyboardMic" -> if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO),KEYBOARD_MIC)
             "models" -> app.getModels()
-            "transcribe" -> app.transcribe(id,speakers)
+            "transcribe" -> app.transcribe(id,speakers,request.optBoolean("install"))
             "cancelWork" -> app.cancelWork(request.getString("ticket"))
             "setting" -> app.setting(request.getString("name"),request)
             "dismiss" -> app.clearMessage()
@@ -341,6 +387,21 @@ class MainActivity : Activity() {
             "login" -> browser(app.beginLogin())
             "logout" -> app.logout()
             "cabinet" -> browser("$ORIGIN/audio/library")
+            "privacy" -> browser("$ORIGIN/audio/legal/privacy")
+            "requestDeletion" -> {
+                // ACTION_SENDTO только открывает черновик. Адрес получателя задаёт
+                // приложение. Не передаём WebView выбор адресата, токен или файлы.
+                val subject = Uri.encode("Удаление аккаунта Audio2TXT")
+                val body = Uri.encode("Прошу удалить мой аккаунт Audio2TXT и связанные с ним данные, включая записи и тексты.")
+                val address = Uri.parse("mailto:info@ravelin-ai.ru?subject=$subject&body=$body")
+                try {
+                    startActivity(Intent(Intent.ACTION_SENDTO, address))
+                } catch (_: android.content.ActivityNotFoundException) {
+                    // На планшете может не быть почтового клиента. Адрес и порядок
+                    // запроса остаются на экране, чтобы письмо можно было отправить с другого устройства.
+                    Toast.makeText(this, "Напишите на info@ravelin-ai.ru из своей почты.", Toast.LENGTH_LONG).show()
+                }
+            }
             "editor" -> browser(app.editor(id))
             "sync" -> app.synchronize()
             "downloadAudio" -> app.downloadAudio(id)
