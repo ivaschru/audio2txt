@@ -65,6 +65,9 @@ internal static class ModelDownloadCheck
         var editor = new ModelFile("editor-v11.onnx", "", digest, url + "/missing", "", data.Length);
         File.WriteAllText(Path.Combine(root, "editor-model.json"), JsonSerializer.Serialize(editor, Library.Json));
         if (store.EditorReady) throw new InvalidDataException("Редактор не установлен.");
+        // Даже при первой установке маркер должен появиться перед
+        // последним запросом, если все обязательные файлы проверены.
+        File.Delete(Path.Combine(root, "ready-portable-overlap-v2.windows"));
         var additional = store.EnsureAsync(null, cancellation: timeout.Token, includeEditor: true);
         using var request = await ReceiveRequest();
         if (!store.IsReady) throw new InvalidDataException("Загрузка редактора отключила распознавание.");

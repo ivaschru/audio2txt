@@ -62,7 +62,7 @@ def report_model_progress(received, total, verified=False, detail=None):
     }), flush=True)
 
 
-def download_models(files):
+def download_models(files, *, before_editor=None):
     # Размеры закреплены за контрольными суммами. Заголовок Content-Length
     # не нужен даже при перенаправлении на зеркало. Готовые файлы проверяем
     # до расчёта общего объёма, иначе полоса меняла бы масштаб на ходу.
@@ -72,6 +72,10 @@ def download_models(files):
     total = sum(sizes[digest] for _, _, digest, _ in missing)
     done = 0
     for url, path, digest, mirror in missing:
+        # Редактор последний в очереди. До начала его передачи все файлы
+        # распознавания уже проверены, даже если часть была в кеше.
+        if digest == EDITOR_SHA and before_editor is not None:
+            before_editor()
         end = done + sizes[digest]
 
         def progress(received, detail=None):
@@ -176,9 +180,15 @@ def setup(root, bundled_uv=None, selection="speech"):
         # Наличие редактора не участвует в готовности обычной расшифровки.
         if selection == "dictation":
             files.append(editor_file(root))
-        download_models(files)
-        (root / "ready").touch()
-        (root / "ready-portable-overlap-v2").touch()
+        def mark_speech_ready():
+            (root / "ready").touch()
+            (root / "ready-portable-overlap-v2").touch()
+
+        # Обрыв или отмена докачки редактора не должны закрыть доступ
+        # к уже установленному распознаванию. При попадании в кеш редактора
+        # вызова перед передачей не будет, поэтому отмечаем успех и в конце.
+        download_models(files, before_editor=mark_speech_ready)
+        mark_speech_ready()
         return
 
     # В сборке без WebKit-движка в общий объём входят также архив NeMo

@@ -87,19 +87,27 @@ internal sealed class ModelStore(string resources, string root)
             progress?.Report(new("Проверка моделей", 0));
             var missing = new List<ModelFile>();
             IEnumerable<ModelFile> requested = speechReady ? Array.Empty<ModelFile>() : models;
-            if (includeEditor) requested = requested.Append(Editor);
+            var editor = includeEditor ? Editor : null;
+            if (editor != null) requested = requested.Append(editor);
             foreach (var file in requested)
                 if (!await MatchesAsync(Path.Combine(root, file.File), file.Digest, cancellation).ConfigureAwait(false))
                 {
                     // Если отменить повторную проверку до первого запроса,
                     // старый маркер не должен скрыть уже найденную порчу.
-                    if (file.Asset != "") File.Delete(Marker);
+                    if (file != editor) File.Delete(Marker);
                     missing.Add(file);
                 }
 
             long done = 0, total = missing.Sum(file => file.Size);
             foreach (var model in missing)
             {
+                // Редактор всегда идёт последним. До первого запроса за ним
+                // фиксируем готовность всех моделей обычной расшифровки.
+                if (model == editor && !speechReady)
+                {
+                    File.WriteAllText(Marker, "");
+                    speechReady = true;
+                }
                 var path = Path.Combine(root, model.File);
                 // Зеркало начинает с нуля. Предыдущая попытка не входит в done,
                 // пока файл не проверен и не перенесён на постоянное место.

@@ -92,4 +92,25 @@ with tempfile.TemporaryDirectory() as directory:
         assert offline.editor_file(root) not in offline.download_models.call_args.args[0]
         offline.setup(root, sys.executable, "dictation")
         assert offline.download_models.call_args.args[0].count(offline.editor_file(root)) == 1
+# Воспроизводим обрыв на последнем файле новой установки. Уже готовые
+# записи и диктовка должны работать без ещё одной сетевой попытки.
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    (root / "python/bin").mkdir(parents=True)
+    (root / "python/bin/python").touch()
+
+    def interrupt_editor(url, path, digest, **kwargs):
+        if digest == offline.EDITOR_SHA:
+            raise ConnectionError("Оборвалась передача редактора")
+        assert not (root / "ready").exists()
+        path.touch()
+
+    with patch.object(offline, "PORTABLE_BUNDLE", root), patch.object(offline.subprocess, "run"), \
+            patch.object(offline, "download", interrupt_editor), patch.object(offline, "report_model_progress"):
+        try:
+            offline.setup(root, sys.executable, "dictation")
+            raise AssertionError("Ожидался обрыв сети")
+        except ConnectionError:
+            assert (root / "ready").exists() and (root / "ready-portable-overlap-v2").exists()
+            assert not (root / offline.EDITOR_FILE).exists()
 print("One bundled decoder, local model cache reused")
