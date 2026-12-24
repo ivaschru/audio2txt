@@ -8,7 +8,7 @@ class DictationDictionaryTest {
         val document = Transcript(emptyMap(), listOf(
             Cue(0, 1000, null, "ФИПО, «Фипо» и фипо! Фипотест фипо2 дофипо фипо_а.")
         ))
-        val dictionary = DictationDictionary("", "")
+        val dictionary = DictationDictionary("")
         val expected = "Fippo, «Fippo» и Fippo! Фипотест фипо2 дофипо фипо_а."
         assertEquals(expected, dictionary.apply(document, false).cues.single().text)
         assertEquals(expected, dictionary.copy(spelling = "Fippo = повтор").apply(document, true).cues.single().text)
@@ -25,9 +25,7 @@ class DictationDictionaryTest {
             Cue(0, 1000, null, "Открой «пул"), Cue(1100, 2000, null, "РЕКВЕСТ»."),
             Cue(2200, 3000, null, "Кот, котик.")
         ))
-        val dictionary = DictationDictionary("Трелио\n трелио\n ГИГААМ : ",
-            "пул = пулл\nпул реквест = pull request\npull request = каскад\nкот = \$1")
-        assertEquals("трелио\nгигаам", dictionary.hotwords)
+        val dictionary = DictationDictionary("пул = пулл\nпул реквест = pull request\npull request = каскад\nкот = \$1")
         assertEquals(listOf(Cue(0, 2000, null, "Открой «pull request»."),
             Cue(2200, 3000, null, "\$1, котик.")), dictionary.apply(document, diarized = false).cues)
     }
@@ -39,7 +37,7 @@ class DictationDictionaryTest {
             Cue(5100, 6100, "b", "Поставь задачу ФИПО."), Cue(6200, 7200, null, "пул"),
             Cue(7200, 8200, "b", "реквест")
         ))
-        val dictionary = DictationDictionary("", "пул реквест = pull request\nфипо = Fippo\nFippo = повтор")
+        val dictionary = DictationDictionary("пул реквест = pull request\nфипо = Fippo\nFippo = повтор")
         assertEquals(document.copy(cues = listOf(
             Cue(0, 2500, "a", "Открой pull request."),
             Cue(3000, 4000, "a", "пул"), Cue(4000, 5000, "b", "реквест"),
@@ -49,7 +47,7 @@ class DictationDictionaryTest {
     }
 
     @Test fun unknownVoicesAndAlreadyCorrectPhrasesDoNotLoseTimecodes() {
-        val dictionary = DictationDictionary("", "пул реквест = pull request\npull request = pull request")
+        val dictionary = DictationDictionary("пул реквест = pull request\npull request = pull request")
         val document = Transcript(emptyMap(), listOf(
             Cue(0, 1000, null, "пул"), Cue(1100, 2000, null, "реквест"),
             Cue(2400, 3500, "a", "pull"), Cue(3500, 4000, "a", "request")

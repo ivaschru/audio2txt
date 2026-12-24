@@ -5,7 +5,7 @@ using System.Text.Json;
 // чтение звука при синхронизации было бы ошибкой.
 internal sealed class AccountSyncCheck : IRecordCloud, IPreferenceCloud, IDictionaryCloud
 {
-    private DictionaryRevision dictionary = new(1, "телефон", "");
+    private DictionaryRevision dictionary = new(1, "");
     private PreferenceRevision preferences = new(2, "dark", "large", false, false, false);
     private CloudEntry entry = new("id", "с телефона", 100, 1, 0, false, null, DocumentVersion: 0);
     private Transcript document = new(new(), [new(0, 100, null, "первый")]);
@@ -85,16 +85,27 @@ internal sealed class AccountSyncCheck : IRecordCloud, IPreferenceCloud, IDictio
 
     public static async Task Run(string root)
     {
+        var legacy = Path.Combine(root, "legacy");
+        Directory.CreateDirectory(legacy);
+        var file = Path.Combine(legacy, "settings.json");
+        File.WriteAllText(file, """
+            {"dictationHints":"старое","dictationSpelling":"мак = Mac",
+             "dictionaries":{"user":{"hints":"имя","baseline":{"revision":3,"spelling":"а = б","hints":"имя"}}}}
+            """);
+        var migrated = new Library(legacy);
+        Check(!File.ReadAllText(file).Contains("hints", StringComparison.OrdinalIgnoreCase) &&
+            migrated.Preferences.DictationSpelling == "мак = Mac" &&
+            migrated.Preferences.Dictionaries["user"].Baseline is { Revision: 3, Spelling: "а = б" }, "dictionary migration");
         var remote = new AccountSyncCheck();
         var user = new CloudAccount("", "first", "", DateTimeOffset.MaxValue);
         var a = new Library(root);
         var b = new Library(Path.Combine(root, "b"));
-        a.Preferences.DictationHints = "ПК";
+        a.Preferences.DictationSpelling = "пк = ПК";
         a.Preferences.DictationBuiltinsEnabled = false;
         a.SwitchAccount(user.AccountId);
         b.SwitchAccount(user.AccountId);
         await a.SyncDictionaryAsync(remote, user, () => true);
-        Check(remote.dictionary is { Hints: "телефон\nПК", Spelling: "ФИПО = Fippo", BuiltinsEnabled: false }, "dictionary merge after conflict");
+        Check(remote.dictionary is { Spelling: "ФИПО = Fippo\nпк = ПК", BuiltinsEnabled: false }, "dictionary merge after conflict");
         await b.SyncDictionaryAsync(remote, user, () => true);
         Check(b.Preferences.ActiveDictionary.Spelling == remote.dictionary.Spelling &&
             !b.Preferences.ActiveDictionary.BuiltinsEnabled, "dictionary pull without local recordings");
@@ -121,9 +132,9 @@ internal sealed class AccountSyncCheck : IRecordCloud, IPreferenceCloud, IDictio
         await a.SyncPreferencesAsync(remote, user, () => true);
         Check(remote.preferences.ExportTimes && a.Preferences.Theme == "Светлая", "preferences merge");
         a.SwitchAccount("other");
-        Check(a.Preferences.ActiveDictionary.Hints == "" && a.Preferences.Theme == "Системная", "account isolation");
+        Check(a.Preferences.ActiveDictionary.Spelling == "фипо = Fippo" && a.Preferences.Theme == "Системная", "account isolation");
         a.SwitchAccount(user.AccountId);
-        Check(a.Preferences.ActiveDictionary.Hints == remote.dictionary.Hints && a.Preferences.Theme == "Светлая", "account restore");
+        Check(a.Preferences.ActiveDictionary.Spelling == remote.dictionary.Spelling && a.Preferences.Theme == "Светлая", "account restore");
 
         remote.raceTheme = true;
         a.Preferences.Theme = "Тёмная";

@@ -1,38 +1,40 @@
-"""Регрессия GigaAM при повторении подсказки. Нужны только четыре файла модели."""
+"""Проверка рабочего декодера диктовки и смены правил в одном процессе."""
 import argparse
-from collections import Counter
+import io
+import json
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
+from unittest.mock import patch
 
 
 def decode(models):
+    # Берём именно код и Sherpa приложения. Два старта с разными
+    # настройками должны использовать одну модель без повторной загрузки.
+    import dictation
     import numpy as np
-    import sherpa_onnx
 
-    # Слишком сильная подсказка заставляет NeMo снова выбирать слово
-    # вместо перехода к следующему кадру даже на тишине. Это специальный
-    # вход теста, вес в приложениях по-прежнему равен 1.5.
-    with tempfile.TemporaryDirectory() as directory:
-        hints = Path(directory) / "hints.txt"
-        hints.write_text("да\n", encoding="utf-8")
-        recognizer = sherpa_onnx.OfflineRecognizer.from_transducer(
-            encoder=str(models / "encoder.int8.onnx"), decoder=str(models / "decoder.onnx"),
-            joiner=str(models / "joiner.onnx"), tokens=str(models / "tokens.txt"),
-            sample_rate=16000, feature_dim=64, num_threads=1, model_type="nemo_transducer",
-            decoding_method="modified_beam_search", modeling_unit="bpe",
-            bpe_vocab=str(Path(__file__).parent / "dictation/bpe.vocab"),
-            hotwords_file=str(hints), hotwords_score=10_000,
-        )
-        stream = recognizer.create_stream()
-        stream.accept_waveform(16000, np.zeros(8000, dtype=np.float32))
-        recognizer.decode_stream(stream)
-        frames = Counter(stream.result.timestamps)
-        # Пустой ответ или обычное распознавание без словаря не проверяют
-        # дефект. Должны дойти до предела и продолжить на следующих кадрах.
-        assert len(frames) > 1 and max(frames.values()) == 10, frames
-        print(f"Sherpa {sherpa_onnx.__version__}: {len(frames)} кадров, до 10 символов на кадр")
+    requests = [{"start": {"hints": "термин", "spelling": "фипо = Fippo"}},
+                {"start": {"spelling": "фипо = Другое"}}]
+    stream = io.BytesIO(b"".join(json.dumps(r).encode() + b"\n" for r in requests))
+    with patch.object(sys, "stdin", io.TextIOWrapper(stream)), patch.object(dictation, "reply") as reply, \
+            patch.object(dictation.sherpa_onnx.OfflineRecognizer, "from_transducer",
+                         wraps=dictation.sherpa_onnx.OfflineRecognizer.from_transducer) as create, \
+            patch.object(dictation, "Spelling", wraps=dictation.Spelling) as spelling:
+        dictation.run(models)
+        create.assert_called_once()
+        options = create.call_args.kwargs
+        assert options.get("decoding_method", "greedy_search") == "greedy_search"
+        assert not any("hotword" in key or "bpe" in key for key in options)
+        assert [call.args[0] for call in spelling.call_args_list][-2:] == ["фипо = Fippo", "фипо = Другое"]
+        assert reply.call_count == 3
+    # Прогоняем числовой буфер через ту же сборку с настоящими весами.
+    model = dictation.recognizer(models)
+    sample = model.create_stream()
+    sample.accept_waveform(16000, np.zeros(8000, dtype=np.float32))
+    model.decode_stream(sample)
+    assert not sample.result.text.strip()
+    print("GigaAM: одна загрузка при смене словаря, тишина без ложных слов")
 
 
 if __name__ == "__main__":
@@ -42,11 +44,9 @@ if __name__ == "__main__":
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.child:
-        if args.bundle:
-            sys.path.insert(0, str(args.bundle))
+        sys.path.insert(0, str(args.bundle or Path(__file__).resolve().parents[2] / "macos/Resources"))
         decode(args.models)
     else:
-        # На 1.12.40 нативная функция не возвращает управление в Python.
         # Ограничиваем время только тестового процесса, а не записи пользователя.
         subprocess.run([sys.executable, "-I", "-B", __file__, "--child", *sys.argv[1:]],
                        timeout=30, check=True)

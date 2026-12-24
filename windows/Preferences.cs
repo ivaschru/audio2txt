@@ -311,8 +311,6 @@ public partial class MainWindow
                 };
                 body.Children.Add(input);
             }
-            Editor("Подсказки", "Имена и термины, которые модели стоит искать в речи. По одной подсказке на строку.",
-                prefs.ActiveDictionary.Hints, value => prefs.ActiveDictionary.Hints = value);
             Editor("Точное написание", "Заменяет распознанные слова и фразы. По одной замене на строку, например: пул реквест = pull request.",
                 prefs.ActiveDictionary.Spelling, value => prefs.ActiveDictionary.Spelling = value);
 

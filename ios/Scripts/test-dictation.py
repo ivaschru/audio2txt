@@ -99,7 +99,7 @@ def check(folder, result):
                 errors.append(f"{name} — ложная речь")
         elif name == "dictionary":
             if "Трелио" not in re.findall(r"\w+", text):
-                errors.append("dictionary — подсказка и точное написание не сработали")
+                errors.append("dictionary — не сработало точное написание")
             separated = " ".join(c["text"] for c in sample.get("diarized", {}).get("cues", []))
             if "Трелио" not in re.findall(r"\w+", separated):
                 errors.append("dictionary — словарь не сработал с разделением по говорящим")

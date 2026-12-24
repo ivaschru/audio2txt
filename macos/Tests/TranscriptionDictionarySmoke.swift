@@ -73,20 +73,27 @@ struct TranscriptionDictionarySmoke {
     }
 
     @MainActor static func main() async throws {
+        let queued = Data(#"[{"title":"hints","cloudStarts":{"a":{"job":"1","dictionary":{"hints":"имя","spelling":"a=b"}}}}]"#.utf8)
+        let migration = try TranscriptionDictionary.removingLegacyHints(from: queued)
+        let cleanedIndex = migration!
+        let expected = Data(#"[{"title":"hints","cloudStarts":{"a":{"job":"1","dictionary":{"spelling":"a=b"}}}}]"#.utf8)
+        let rows = try JSONSerialization.jsonObject(with: cleanedIndex) as! NSArray
+        let expectedRows = try JSONSerialization.jsonObject(with: expected) as! NSArray
+        precondition(rows == expectedRows)
+        let again = try TranscriptionDictionary.removingLegacyHints(from: cleanedIndex)
+        precondition(again == nil)
         checkReadingParagraphs()
-        let terms = TranscriptionDictionary(hints: "Фиппо\nFippo\n ФИППО \nметка: тест",
-                                            spelling: "фипо = Fippo\nFippo = продукт\nпул реквест → pull request")
-        precondition(terms.hotwords == "фиппо\nfippo\nметка тест")
-        let disabled = TranscriptionDictionary(hints: "", spelling: "", builtinsEnabled: false)
-        let initial = TranscriptionDictionary(hints: "", spelling: "фипо = Fippo", builtinsEnabled: false)
+        let terms = TranscriptionDictionary(spelling: "фипо = Fippo\nFippo = продукт\nпул реквест → pull request")
+        let disabled = TranscriptionDictionary(spelling: "", builtinsEnabled: false)
+        let initial = TranscriptionDictionary(spelling: "фипо = Fippo", builtinsEnabled: false)
         precondition(TranscriptionDictionary.empty.forEditing == initial)
         precondition(disabled.forEditing == disabled)
         for personal in ["фипо=Fippo", " ФИПО → Моё ", "x = y\nФипо = Другое"] {
-            let upgraded = TranscriptionDictionary(hints: "term", spelling: personal).forEditing
+            let upgraded = TranscriptionDictionary(spelling: personal).forEditing
             precondition(upgraded.spelling == personal && !upgraded.builtinsEnabled)
             precondition(upgraded.forEditing == upgraded)
         }
-        precondition(TranscriptionDictionary(hints: "", spelling: "в фипо = в приложении").forEditing.spelling
+        precondition(TranscriptionDictionary(spelling: "в фипо = в приложении").forEditing.spelling
                      == "в фипо = в приложении\nфипо = Fippo")
         // Check the actual wire keys: a round trip alone would mask an
         // omitted true via the backwards-compatible decoder.
@@ -94,7 +101,7 @@ struct TranscriptionDictionarySmoke {
             let body = try value.cloudStartBody()
             let request = try JSONSerialization.jsonObject(with: body) as! [String: [String: Any]]
             let snapshot = request["dictionary"]!
-            precondition(snapshot["hints"] as? String == value.hints)
+            precondition(snapshot["hints"] == nil)
             precondition(snapshot["spelling"] as? String == value.spelling)
             precondition(snapshot["builtinsEnabled"] as? Bool == value.builtinsEnabled)
         }
@@ -108,9 +115,9 @@ struct TranscriptionDictionarySmoke {
             let result = initial.apply(to: sample, distinguishSpeakers: diarize)
             precondition(result.cues.first?.text == "Fippo, Fippo, фипотест. Фиппо.")
             precondition(disabled.apply(to: sample, distinguishSpeakers: diarize) == sample)
-            let override = TranscriptionDictionary(hints: "", spelling: "Фипо = Моё\nМоё = Продукт")
+            let override = TranscriptionDictionary(spelling: "Фипо = Моё\nМоё = Продукт")
             precondition(override.apply(to: sample, distinguishSpeakers: diarize).cues.first?.text == "Моё, Моё, фипотест. Фиппо.")
-            let chain = TranscriptionDictionary(hints: "", spelling: "Fippo = Продукт\nФиппо = фипо")
+            let chain = TranscriptionDictionary(spelling: "Fippo = Продукт\nФиппо = фипо")
             precondition(chain.apply(to: sample, distinguishSpeakers: diarize).cues.first?.text == "Fippo, Fippo, фипотест. фипо.")
         }
 
@@ -137,14 +144,14 @@ struct TranscriptionDictionarySmoke {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let device = DictionarySync(defaults: defaults)
-        device.select(nil, legacy: .init(hints: "old", spelling: ""))
+        device.select(nil, legacy: .init(spelling: "old = one"))
         var server = DictionaryRevision(.empty, revision: 0)
         var conflict = false
         let exchange: DictionarySync.Transfer = { value in
             guard let value else { return server }
             if conflict {
                 conflict = false
-                server = .init(.init(hints: "remote", spelling: ""), revision: 2)
+                server = .init(.init(spelling: "old = one\nremote = two"), revision: 2)
                 throw DictionaryConflict(current: server)
             }
             precondition(value.revision == server.revision)
@@ -153,11 +160,11 @@ struct TranscriptionDictionarySmoke {
         }
         device.select("a", transfer: exchange)
         let first = await device.sync()
-        precondition(first && server.hints == "old" && server.spelling == initial.spelling && !server.builtinsEnabled)
-        device.hints = "old\nlocal"
+        precondition(first && server.spelling == "old = one\n" + initial.spelling && !server.builtinsEnabled)
+        device.spelling += "\nlocal = three"
         conflict = true
         let second = await device.sync()
-        precondition(second && server.hints == "remote\nlocal" && server.revision == 3)
+        precondition(second && server.spelling == "old = one\nremote = two\nфипо = Fippo\nlocal = three" && server.revision == 3)
         device.select(nil)
         device.select("b")
         precondition(device.value == initial)
@@ -174,13 +181,21 @@ struct TranscriptionDictionarySmoke {
         let legacy = #"{"local":{"hints":"term","spelling":"x = y"},"base":{"revision":4,"hints":"","spelling":""}}"#
         defaults.set(Data(legacy.utf8), forKey: "transcriptionDictionary.account.legacy")
         restored.select("legacy", transfer: exchange)
-        precondition(restored.value == .init(hints: "term", spelling: "x = y\nфипо = Fippo", builtinsEnabled: false))
+        precondition(restored.value == .init(spelling: "x = y\nфипо = Fippo", builtinsEnabled: false))
         server = .init(disabled, revision: 5)
         let migrated = await restored.sync()
-        precondition(migrated && server.value == .init(hints: "term", spelling: "x = y", builtinsEnabled: false))
+        precondition(migrated && server.value == .init(spelling: "x = y", builtinsEnabled: false))
         let saved = try JSONEncoder().encode(server)
         let decoded = try JSONDecoder().decode(DictionaryRevision.self, from: saved)
         precondition(decoded == server)
+        precondition(!String(decoding: saved, as: UTF8.self).contains("hints"))
+        defaults.set(Data(legacy.utf8), forKey: "transcriptionDictionary.account.inactive")
+        defaults.set("старое", forKey: "dictationHints")
+        _ = DictionarySync(defaults: defaults)
+        let cleaned = defaults.data(forKey: "transcriptionDictionary.account.inactive")!
+        precondition(defaults.object(forKey: "dictationHints") == nil)
+        precondition(!String(decoding: cleaned, as: UTF8.self).contains("hints"))
+        precondition(String(decoding: cleaned, as: UTF8.self).contains("x = y"))
 
         // Edit the ordinary starter line, then remove it offline. An untouched
         // guest, restart, server refresh and fresh install must all respect it.

@@ -57,7 +57,7 @@ class AudioApp : Application() {
             val editor = prefs.edit()
             for ((key,value) in fields) editor.putString(key,value)
             editor.apply()
-        }
+        }.also { it.removeLegacyHints(prefs.all.keys) }
     }
 
     // До обновления настройки были общими для всего приложения. Берём
@@ -151,7 +151,7 @@ class AudioApp : Application() {
 
     fun setting(name: String, data: JSONObject) {
         when (name) {
-            "dictationHints","dictationSpelling" -> dictionaries.edit(account?.id,name,data.getString("value"))
+            "dictationSpelling" -> dictionaries.edit(account?.id,name,data.getString("value"))
             "theme","textSize","diarize","speakerExport","timeExport" -> {
                 val key = when (name) {
                     "speakerExport" -> "exportSpeakers"
@@ -818,7 +818,7 @@ class AudioApp : Application() {
             "cloudJobs" to JSONObject(cloudJobs), "localJobs" to JSONObject(processing.localProgress()),
             "player" to metrics.opt("player"),
             "recognizing" to recognizing, "alert" to alert, "expired" to expiredSession, "balanceTime" to balanceTime, "dictation" to dictation,
-            "dictationHints" to dictionary.hints, "dictationSpelling" to dictionary.spelling,
+            "dictationSpelling" to dictionary.spelling,
             "smartFormatting" to smartFormatting,
             "sendUsage" to sendUsage, "account" to me?.email,"auto" to autoEnabled(),"retention" to retention,
             "micAllowed" to (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==

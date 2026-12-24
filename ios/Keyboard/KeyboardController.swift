@@ -205,7 +205,7 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
             fallback("Подготовьте модели в настройках \(appName).")
             return
         }
-        // Reuse the app's signed worker, runtime and BPE vocabulary in the
+        // Reuse the app's signed worker and runtime in the
         // parent .app. Only an ephemeral loopback origin serves the panel.
         let app = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
         display(idleStatus, "Подготовка…", enabled: false)
@@ -290,7 +290,7 @@ final class KeyboardController: UIInputViewController, WKScriptMessageHandlerWit
             snapshot = dictionary
             editKey.showCancel(true)
             status.text = "Говорите…"
-            replyHandler(["hotwords": dictionary.hotwords, "hints": dictionary.hints], nil)
+            replyHandler(true, nil)
             return
         }
         // Только автономная панель возвращает сырой результат. Вторая ветка

@@ -364,7 +364,8 @@ final class Library: ObservableObject {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             let library = root.appendingPathComponent("library.json")
             if FileManager.default.fileExists(atPath: library.path) {
-                var loaded = try JSONDecoder().decode([Item].self, from: Data(contentsOf: library))
+                let data = try Data(contentsOf: library)
+                var loaded = try JSONDecoder().decode([Item].self, from: data)
                 // У уже полученной версии курсор синхронизации не изменится.
                 // Перепроверяем конфликт сразу при загрузке без запросов и записи на диск.
                 for i in loaded.indices {
@@ -374,6 +375,9 @@ final class Library: ObservableObject {
                 }
                 items = loaded
                 cursors.load(in: root)
+                if let cleaned = try TranscriptionDictionary.removingLegacyHints(from: data) {
+                    try cleaned.write(to: library, options: .atomic)
+                }
             }
         } catch { failure = "Не удалось открыть библиотеку. \(error.localizedDescription)" }
         if let session {
@@ -1948,19 +1952,11 @@ enum Offline {
         }
     }
 
-    static func run(interpreter: String, mode: String, models: URL, arguments: [String],
-                    hotwords: String) async throws {
+    static func run(interpreter: String, mode: String, models: URL, arguments: [String]) async throws {
         guard let script = Bundle.main.url(forResource: "offline", withExtension: "py") else {
             throw AppError.message("В сборке отсутствует локальный движок.")
         }
-        // The development Python engine consumes the same plain hint file.
-        // Never put personal terms on the process command line.
-        var command = ["-I", script.path, mode, models.path] + arguments
-        if hotwords.isEmpty { return try await launch(interpreter, command) }
-        let hints = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        try (hotwords + "\n").write(to: hints, atomically: true, encoding: .utf8)
-        defer { try? FileManager.default.removeItem(at: hints) }
-        command += ["--hotwords-file", hints.path]
+        let command = ["-I", script.path, mode, models.path] + arguments
         try await launch(interpreter, command)
     }
 

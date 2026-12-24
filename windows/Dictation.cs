@@ -187,7 +187,7 @@ internal sealed class Dictation : IDisposable
             // recording is picked up by the next dictation.
             var configuration = JsonSerializer.Serialize(new
             {
-                start = new { smart = settings.SmartFormatting && engine.EditorReady, hints = settings.ActiveDictionary.Hints, spelling = new TranscriptionDictionary(settings).EffectiveSpelling }
+                start = new { smart = settings.SmartFormatting && engine.EditorReady, spelling = new TranscriptionDictionary(settings).EffectiveSpelling }
             });
             // Warm up on key-down while speech is still arriving. This
             // single reader is the only owner of the worker's two pipes.

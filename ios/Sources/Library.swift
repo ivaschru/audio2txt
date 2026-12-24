@@ -329,7 +329,11 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
             try manager.createDirectory(at: root, withIntermediateDirectories: true)
             let url = root.appending(path: "library.json")
             if manager.fileExists(atPath: url.path) {
-                items = try JSONDecoder().decode([Recording].self, from: Data(contentsOf: url))
+                let data = try Data(contentsOf: url)
+                items = try JSONDecoder().decode([Recording].self, from: data)
+                if let cleaned = try TranscriptionDictionary.removingLegacyHints(from: data) {
+                    try cleaned.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                }
             }
             cursors.load(in: root)
             recoverCaptures()

@@ -122,21 +122,16 @@ internal static class SelfTest
     {
         var settings = new Settings
         {
-            DictationHints = "  ПУЛ:  реквест\r\nпул реквест\rФиппо\0 ",
             DictationSpelling = "пул = пулл\r\nпул  реквест → pull request\npull request = каскад\n" +
                 "фипо = Fippo\nзнак = $1\nдва слова = два слова\n= пусто\nпул = "
         };
         var dictionary = new TranscriptionDictionary(settings);
         // Правка после начала работы относится уже к следующей расшифровке.
-        settings.DictationHints = "другая";
-        if (dictionary.Hotwords != "пул реквест\nфиппо" ||
-            new TranscriptionDictionary(settings).Hotwords != "другая")
-            throw new InvalidDataException("Проверьте подготовку подсказок GigaAM.");
-
+        string sentSpelling = settings.DictationSpelling.ReplaceLineEndings("\n");
+        settings.DictationSpelling = "тест = Test";
         var payload = JsonSerializer.SerializeToElement(dictionary.StartPayload(), Library.Json);
         var body = payload.GetProperty("dictionary");
-        if (body.GetProperty("hints").GetString() != "  ПУЛ:  реквест\nпул реквест\nФиппо\0 " ||
-            body.GetProperty("spelling").GetString() != settings.DictationSpelling.ReplaceLineEndings("\n") ||
+        if (body.TryGetProperty("hints", out _) || body.GetProperty("spelling").GetString() != sentSpelling ||
             body.GetProperty("builtinsEnabled").GetBoolean())
             throw new InvalidDataException("Проверьте словарь в запросе на запуск облачной расшифровки.");
 
@@ -160,7 +155,7 @@ internal static class SelfTest
         var disabled = new TranscriptionDictionary(old);
         var sent = JsonSerializer.SerializeToElement(disabled.StartPayload(), Library.Json).GetProperty("dictionary");
         if (sent.GetProperty("builtinsEnabled").GetBoolean() || sent.GetProperty("spelling").GetString() != "" ||
-            sent.GetProperty("hints").GetString() != "" || disabled.EffectiveSpelling != "" ||
+            sent.TryGetProperty("hints", out _) || disabled.EffectiveSpelling != "" ||
             Render(disabled) != sample.Cues[0].Text || !Render(defaults).StartsWith("Fippo,"))
             throw new InvalidDataException("Проверьте удаление начальной строки и снимок для облака.");
 
@@ -173,7 +168,7 @@ internal static class SelfTest
 
         // Обе стороны поменяли одно написание по-разному. При построчном
         // объединении сохраняются обе версии, первой идёт строка кабинета.
-        var common = new DictionaryRevision(1, "", "фипо = Первое");
+        var common = new DictionaryRevision(1, "фипо = Первое");
         var remote = common with { Revision = 2, Spelling = "фипо = Кабинет" };
         var local = common with { Spelling = "фипо = Компьютер" };
         profile.Spelling = remote.Merge(common, local).Spelling;

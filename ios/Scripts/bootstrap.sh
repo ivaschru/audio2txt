@@ -58,7 +58,7 @@ for wasm in "$engine"/*/*.wasm; do
 done
 cp "$source/macos/NativeInference/graphs/"{gigaam-weight-only,nemotron-apple}.onnx "$engine/"
 cp "$source/macos/Resources/silero-LICENSE" "$engine/"
-cp "$repo/shared/transcription/dictation/"{bpe.vocab,GigaAM.LICENSE,dictation.js,dictation-worker.js,silero.js} "$engine/"
+cp "$repo/shared/transcription/dictation/"{GigaAM.LICENSE,dictation.js,dictation-worker.js,silero.js} "$engine/"
 # The keyboard uses the same Silero front end as Android. Its ORT binary
 # and module loader are already pinned under diarizer/ in the engine.
 take_file "$mac/.build/ort.wasm.min.mjs" \

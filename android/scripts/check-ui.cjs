@@ -85,13 +85,10 @@ async function main() {
         const spelling = page.getByRole("textbox",{name:"Точное написание"});
         assert.equal(await page.getByRole("checkbox",{name:"Встроенный словарь"}).count(),0);
         assert.equal(await spelling.inputValue(),"фипо = Fippo");
-        await hints.fill("Трелио");
-        assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"setting",name:"dictationHints",value:"Трелио"});
-        await render({...empty,dictationHints:"Трелио"});
-        assert.equal(await hints.inputValue(),"Трелио");
+        assert.equal(await hints.count(),0);
         await spelling.fill("пул реквест = pull request");
         assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"setting",name:"dictationSpelling",value:"пул реквест = pull request"});
-        await render({...empty,dictationHints:"Трелио",dictationSpelling:"пул реквест = pull request"});
+        await render({...empty,dictationSpelling:"пул реквест = pull request"});
         await button("К настройкам").click();
         await button("Словарь").click();
         assert.equal(await spelling.inputValue(),"пул реквест = pull request");

@@ -20,7 +20,7 @@ def words(result, offset, end):
     return [seconds(word) for word in timed_words(result, milliseconds(offset), milliseconds(end))]
 
 
-def recognize_blocks(wav_path, model=None, *, hotwords=""):
+def recognize_blocks(wav_path, model=None):
     # Install this runtime alongside the optional model. PyTorch stays
     # unloaded during the accelerated path and remains available on failure.
     sys.path.insert(0, str(ENGINES / "sherpa-runtime"))
@@ -31,10 +31,6 @@ def recognize_blocks(wav_path, model=None, *, hotwords=""):
         encoder=str(model / "encoder.int8.onnx"), decoder=str(model / "decoder.onnx"),
         joiner=str(model / "joiner.onnx"), tokens=str(model / "tokens.txt"),
         sample_rate=RATE, feature_dim=64, num_threads=1, model_type="nemo_transducer",
-        # Keep the no-hints path byte-for-byte compatible with earlier builds.
-        **({"decoding_method": "modified_beam_search", "modeling_unit": "bpe",
-            "bpe_vocab": str(Path(__file__).with_name("Dictation") / "bpe.vocab"),
-            "hotwords_file": hotwords, "hotwords_score": 1.5} if hotwords else {}),
     )
     segments = []
     with wave.open(str(wav_path), "rb") as audio:

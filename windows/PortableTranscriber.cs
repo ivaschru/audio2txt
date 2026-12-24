@@ -16,7 +16,7 @@ internal static class PortableTranscriber
         bool speakers, IProgress<EngineProgress>? progress = null, TranscriptionDictionary? dictionary = null,
         Settings? settings = null, int durationMs = 0, CancellationToken token = default)
     {
-        using var inference = await Task.Run(() => new NativeInference(resources, models, dictionary?.Hotwords ?? ""), token);
+        using var inference = await Task.Run(() => new NativeInference(resources, models), token);
         token.ThrowIfCancellationRequested();
         var document = await RunAsync(resources, models, audio, speakers, progress, inference, null, settings, durationMs, token)
             ?? throw new InvalidDataException("Движок не вернул расшифровку.");

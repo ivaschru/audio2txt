@@ -125,7 +125,7 @@ extension DictationChannel {
 
     func share(_ dictionary: TranscriptionDictionary) throws {
         // Remove the previous account's snapshot if a replacement cannot
-        // be written. A missing snapshot prevents dictation with stale hints.
+        // be written. A missing snapshot prevents dictation with stale spelling rules.
         do {
             try JSONEncoder().encode(dictionary).write(to: settings, options: [.atomic, .completeFileProtection])
         } catch {

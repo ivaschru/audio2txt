@@ -47,7 +47,7 @@ final class LocalTranscription {
                           progress: @escaping (String, Int) -> Void) async throws -> Data {
         if let engine = Offline.portableEngine {
             return try await MacTranscriber.transcribe(file, models: models, resources: engine,
-                speakers: job.speakers, hotwords: job.dictionary.hotwords, duration: duration, progress: progress)
+                speakers: job.speakers, duration: duration, progress: progress)
         }
         // Только сборка разработки без WebKit-ресурсов получает результат
         // через файл. После выхода Python удаляем и незавершённый результат.
@@ -55,8 +55,7 @@ final class LocalTranscription {
         defer { try? FileManager.default.removeItem(at: result) }
         try await Offline.run(interpreter: models.appendingPathComponent("python/bin/python").path,
                               mode: "recognize", models: models,
-                              arguments: [file.path, result.path] + (job.speakers ? [] : ["--no-speakers"]),
-                              hotwords: job.dictionary.hotwords)
+                              arguments: [file.path, result.path] + (job.speakers ? [] : ["--no-speakers"]))
         return try Data(contentsOf: result)
     }
 }

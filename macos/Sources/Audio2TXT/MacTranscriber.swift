@@ -49,7 +49,7 @@ final class MacTranscriber: NSObject, WKScriptMessageHandler, WKNavigationDelega
     private var view: WKWebView?
     private var pending: CheckedContinuation<Data, Error>?
 
-    static func transcribe(_ file: URL, models: URL, resources: URL, speakers: Bool, hotwords: String = "",
+    static func transcribe(_ file: URL, models: URL, resources: URL, speakers: Bool,
                            duration: TimeInterval? = nil,
                            progress: @escaping (String, Int) -> Void) async throws -> Data {
         // Clear crash leftovers on first use, and never delete another
@@ -68,7 +68,7 @@ final class MacTranscriber: NSObject, WKScriptMessageHandler, WKNavigationDelega
         let engine = MacTranscriber(speakers: speakers, duration: duration, progress: progress)
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
-            return try await engine.load(page, models: models, hotwords: hotwords)
+            return try await engine.load(page, models: models)
         } onCancel: {
             Task { @MainActor in engine.complete(.failure(CancellationError())) }
         }
@@ -118,7 +118,7 @@ final class MacTranscriber: NSObject, WKScriptMessageHandler, WKNavigationDelega
         exit(1)
     }
 
-    private func load(_ page: URL, models: URL, hotwords: String) async throws -> Data {
+    private func load(_ page: URL, models: URL) async throws -> Data {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = Self.scratch.store
         configuration.userContentController.add(self, name: "engine")
@@ -126,7 +126,7 @@ final class MacTranscriber: NSObject, WKScriptMessageHandler, WKNavigationDelega
         // A release bundle ships the native Apple graphs. Developer builds
         // without those graphs keep using the portable workers.
         if Audio2TXTUsesSharedEncoder() {
-            Audio2TXTInstallInference(configuration.userContentController, models, page, hotwords, inFlight)
+            Audio2TXTInstallInference(configuration.userContentController, models, page, inFlight)
         }
         #endif
         // This worker has no visible page. It must finish while the user

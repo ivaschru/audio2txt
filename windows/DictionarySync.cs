@@ -2,10 +2,9 @@ using System.Text.Json.Serialization;
 
 namespace Audio2TXT;
 
-internal sealed record DictionaryRevision(long Revision, string Hints, string Spelling, bool BuiltinsEnabled = true)
+internal sealed record DictionaryRevision(long Revision, string Spelling, bool BuiltinsEnabled = true)
 {
-    // Применяем независимые правки двух полей. Когда обе стороны меняли
-    // одно поле, у общих строк учитываем удаление с любой стороны, у новых
+    // У общих строк учитываем удаление с любой стороны, у новых
     // сохраняем порядок кабинета, а затем добавляем новые строки с ПК.
     private static string MergeLines(string baseline, string local, string remote)
     {
@@ -25,14 +24,12 @@ internal sealed record DictionaryRevision(long Revision, string Hints, string Sp
     // Начальная строка в базе при первом обмене позволяет отличить
     // удаление этой строки на другом устройстве от нового правила на ПК.
     internal DictionaryRevision Merge(DictionaryRevision? baseline, DictionaryRevision local) =>
-        new(Revision, MergeLines(baseline?.Hints ?? "", local.Hints, Hints),
-            MergeLines(baseline?.Editable ?? TranscriptionDictionary.EditableSpelling("", true),
+        new(Revision, MergeLines(baseline?.Editable ?? TranscriptionDictionary.EditableSpelling("", true),
                 local.Editable, Editable), false);
 }
 
 internal sealed class DictionaryProfile
 {
-    public string Hints { get; set; } = "";
     public string Spelling { get; set; } = "";
     public bool BuiltinsEnabled { get; set; } = true;
     public DictionaryRevision? Baseline { get; set; }
@@ -50,17 +47,16 @@ internal sealed class DictionaryProfile
     }
 
     internal DictionaryRevision Snapshot(long revision) =>
-        new(revision, Hints.ReplaceLineEndings("\n"), Spelling.ReplaceLineEndings("\n"), BuiltinsEnabled);
+        new(revision, Spelling.ReplaceLineEndings("\n"), BuiltinsEnabled);
 }
 
 internal sealed partial class Settings
 {
     // Старые ключи settings.json читаются как словарь до первого входа.
     // После привязки он принадлежит только этому аккаунту. Гостевой режим
-    // и следующие аккаунты больше не наследуют его подсказки или замены.
+    // и следующие аккаунты больше не наследуют его замены.
     private DictionaryProfile guest = new();
     private DictionaryProfile? signedIn;
-    public string DictationHints { get => guest.Hints; set => guest.Hints = value; }
     public string DictationSpelling { get => guest.Spelling; set => guest.Spelling = value; }
     public bool DictationBuiltinsEnabled { get => guest.BuiltinsEnabled; set => guest.BuiltinsEnabled = value; }
     public Dictionary<string, DictionaryProfile> Dictionaries { get; set; } = [];
@@ -127,7 +123,6 @@ internal sealed partial class Library
             return;
         }
         if (profile.Baseline == merged && local == merged) return;
-        profile.Hints = merged.Hints;
         profile.Spelling = merged.Spelling;
         profile.BuiltinsEnabled = merged.BuiltinsEnabled;
         profile.Baseline = merged;

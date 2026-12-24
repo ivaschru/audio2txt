@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'Resources'))
-from dictation_dictionary import Spelling, hint_lines
+from dictation_dictionary import Spelling
 from dictation_stitch import DictationStitcher, join_words, words_text
 
 
@@ -79,15 +79,14 @@ for timed_left in (True, False):
             tail = stitcher.append(second, 50000, 24000, 0)
             assert ' '.join(filter(None, (stable, tail))) == f'{before} {expected} навык.'
 
-        # A supplied name can disambiguate a lowercase homonym. The spelling
-        # pass must still have the final say, including multiword replacements.
-        stitcher = DictationStitcher('Роман Иванов')
+        # Правило узнаёт имя на стыке независимо от регистра исходных слов.
+        stitcher = DictationStitcher()
         first = decode('Пришёл роман', [17.0, 18.4] if timed_left else [])
         second = decode('Роман Иванов.', [0.7, 1.6] if timed_right else [])
         spelling = Spelling('Роман Иванов = Роман И')
         prefix = spelling.append(stitcher.append(first, 307200, 0, 24000), final=False)
         tail = stitcher.append(second, 50000, 24000, 0)
-        assert tail.endswith('Роман Иванов.'), tail
+        assert tail.lower().endswith('роман иванов.'), tail
         assert prefix + spelling.append(tail, final=True) == 'Пришёл Роман И.'
 
 # An overlap may contain the entire opening word. Nothing has been
@@ -119,7 +118,6 @@ result = SimpleNamespace(text='до середины конца.', tokens=['до
                          timestamps=[18.2, 19.6, 20.6])
 assert stitcher.append(result, 344000, 0, 48000) == 'до'
 assert stitcher.append(None, 48000, 48000, 0) == 'середины конца.'
-assert hint_lines('  Трелио\nтрелио\nГигаАМ :  ') == ('трелио', 'гигаам')
 spelling = Spelling('пул = пулл\nпул реквест = pull request\npull request = каскад')
 assert spelling.append('Проверь «пул', final=False) == 'Проверь «'
 assert spelling.append('РЕКВЕСТ».', final=True) == 'pull request».'

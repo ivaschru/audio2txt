@@ -35,36 +35,7 @@ async function once(name, data, report, transfer) {
   finally { worker.terminate(); workers.delete(worker); }
 }
 
-function encodeSpeech(samples) {
-  const bytes = new Uint8Array(samples.buffer, samples.byteOffset, samples.byteLength);
-  if (bytes.toBase64) return bytes.toBase64();
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += 8192) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
-  }
-  return btoa(binary);
-}
-
-// Первичный проход и каждая дорожка после разделения наложений должны
-// обращаться к одному декодеру с теми же подсказками. Сами интервалы
-// и таймкоды отдельных слов по-прежнему вычисляет общий worker.
-async function speech(asr, input, useNativeSpeech, report, transfer = []) {
-  if (!useNativeSpeech) return request(asr, input, report, transfer);
-  const {port1,port2} = new MessageChannel();
-  port1.onmessage = ({data}) => {
-    try {
-      // The private Java bridge sees only the samples of the current
-      // block. Settings and paths never enter the page or the worker.
-      port1.postMessage(JSON.parse(AndroidEngine.recognizeSpeech(encodeSpeech(data.samples))));
-    } catch (error) {
-      port1.postMessage({error:String(error)});
-    }
-  };
-  try { return await request(asr, {...input,inference:port2}, report, [port2,...transfer]); }
-  finally { port1.close(); }
-}
-
-async function recognize(pcm, speakers, useNativeSpeech, dictation) {
+async function recognize(pcm, speakers, dictation) {
   // Avoid overlapping the large WASM initializations on low-memory phones.
   // Nemotron reads the full PCM and releases its heap before GigaAM starts.
   let activity;
@@ -82,7 +53,7 @@ async function recognize(pcm, speakers, useNativeSpeech, dictation) {
   const input = dictation ? {pcm, ...dictation} : {pcm,diarize:speakers};
   workers.add(asr);
   try {
-    const draft = await speech(asr, input, useNativeSpeech, m => {
+    const draft = await request(asr, input, m => {
       const part = m.label === "Распознаю речь" ? .15 + .85 * ratio(m) : .15 * ratio(m);
       progress("Распознавание речи", start + span * part);
     });
@@ -94,8 +65,8 @@ async function recognize(pcm, speakers, useNativeSpeech, dictation) {
     const {port1,port2} = new MessageChannel();
     port1.onmessage = async ({data:samples}) => {
       try {
-        const {words} = await speech(asr, {samples,diarize:true,returnSamples:false},
-          useNativeSpeech, undefined, [samples.buffer]);
+        const {words} = await request(asr, {samples,diarize:true,returnSamples:false},
+          undefined, [samples.buffer]);
         port1.postMessage({words});
       } catch (e) {
         port1.postMessage({error:e.message});
@@ -112,7 +83,7 @@ async function recognize(pcm, speakers, useNativeSpeech, dictation) {
   } finally { asr.terminate(); workers.delete(asr); }
 }
 
-window.runAudio2TXT = async (speakers, dictation, useNativeSpeech = false, caseHints = "") => {
+window.runAudio2TXT = async (speakers, dictation) => {
   let response;
   try {
     progress("Подготовка аудио", 1);
@@ -123,9 +94,9 @@ window.runAudio2TXT = async (speakers, dictation, useNativeSpeech = false, caseH
       progress("Проверка речи", 8);
       const {blocks} = await once("silero.js", {pcm});
       if (!blocks.some(block => block.speech)) throw Error("Речь не обнаружена. Попробуйте продиктовать ещё раз.");
-      plan = {blocks, caseHints};
+      plan = {blocks};
     }
-    const document = await recognize(pcm, speakers && !dictation, useNativeSpeech, plan);
+    const document = await recognize(pcm, speakers && !dictation, plan);
     document.duration_ms = Math.round(pcm.size / 32);
     response = {type:"result", document};
   } catch (e) {

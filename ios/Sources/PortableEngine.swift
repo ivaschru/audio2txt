@@ -14,7 +14,6 @@ final class LocalEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
     private static var jobs = 0
     private let speakers: Bool
     private let dictation: Bool
-    private let caseHints: String
     private let inFlight = DispatchGroup()
     private let history: LocalProgressHistory?
     private let duration: TimeInterval?
@@ -39,13 +38,13 @@ final class LocalEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
         let server = try EngineLocalServer(resources: resources, audio: file) { models.asset($0) }
         defer { server.stop() }
         let page = try await server.start()
-        let engine = LocalEngine(speakers: speakers, dictation: dictation, caseHints: dictation ? dictionary.hints : "",
+        let engine = LocalEngine(speakers: speakers, dictation: dictation,
                                  duration: duration, progress: progress)
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             // Apply exact rules once, after speaker assignment and before
             // the document is saved, exported or synchronized.
-            let text = try await engine.load(page, models: models.root, hotwords: dictionary.hotwords)
+            let text = try await engine.load(page, models: models.root)
             return dictionary.apply(to: text, distinguishSpeakers: speakers)
         } onCancel: {
             Task { @MainActor in engine.complete(.failure(CancellationError())) }
@@ -61,10 +60,9 @@ final class LocalEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
         }
     }
 
-    private init(speakers: Bool, dictation: Bool, caseHints: String, duration: TimeInterval?, progress: @escaping (String, Int) -> Void) {
+    private init(speakers: Bool, dictation: Bool, duration: TimeInterval?, progress: @escaping (String, Int) -> Void) {
         self.speakers = speakers
         self.dictation = dictation
-        self.caseHints = caseHints
         self.progress = progress
         self.duration = duration
         // Профиль пополняют только обычные записи библиотеки. Диктовка
@@ -72,7 +70,7 @@ final class LocalEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
         self.history = dictation || duration == nil ? nil : LocalProgressHistory(speakers: speakers)
     }
 
-    private func load(_ page: URL, models: URL, hotwords: String) async throws -> Transcript {
+    private func load(_ page: URL, models: URL) async throws -> Transcript {
         let configuration = WKWebViewConfiguration()
         // Во время локального задания WebKit обрабатывает сообщения даже
         // если окно уже потеряло фокус или ещё не получило keyWindow.
@@ -84,13 +82,13 @@ final class LocalEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
         #if A2_IOS_NATIVE
         // В Debug и Release используем один путь. Обязательный импорт выше
         // выявляет отсутствие библиотеки уже при сборке приложения.
-        Audio2TXTInstallInferenceForJob(configuration.userContentController, models, page, dictation, hotwords, inFlight)
+        Audio2TXTInstallInferenceForJob(configuration.userContentController, models, page, dictation, inFlight)
         #elseif canImport(Audio2TXTInference)
         // В тестовой сборке с новым графом пользователь получает тот же
         // движок, что и в автоматической проверке. В ранних прототипах
         // оставляем явный выбор, чтобы повторять предыдущие измерения.
         if Audio2TXTUsesSharedEncoder() || ProcessInfo.processInfo.arguments.contains("--audio2txt-native-smoke") {
-            Audio2TXTInstallInferenceForJob(configuration.userContentController, models, page, dictation, hotwords, inFlight)
+            Audio2TXTInstallInferenceForJob(configuration.userContentController, models, page, dictation, inFlight)
         }
         #endif
         let browser = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: configuration)
@@ -132,9 +130,9 @@ final class LocalEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
             #endif
             // Время передаём отдельными аргументами WebKit. Оно не входит
             // в расшифровку и не отправляется вместе с ней при синхронизации.
-            view?.callAsyncJavaScript("window.runAudio2TXT(speakers, dictation, requireNative, history, duration, caseHints);",
+            view?.callAsyncJavaScript("window.runAudio2TXT(speakers, dictation, requireNative, history, duration);",
                 arguments: ["speakers": speakers, "dictation": dictation, "requireNative": requireNative,
-                            "history": history?.samples ?? [:], "duration": duration ?? 0, "caseHints": caseHints],
+                            "history": history?.samples ?? [:], "duration": duration ?? 0],
                 in: nil, in: .page) { [weak self] result in
                 if case .failure(let error) = result { self?.complete(.failure(error)) }
             }

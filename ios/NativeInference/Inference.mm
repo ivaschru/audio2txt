@@ -6,9 +6,9 @@
 #include "NemotronLinear.hpp"
 #endif
 #import "Inference.h"
+#include <sherpa-onnx/c-api/c-api.h>
 #import <JavaScriptCore/JavaScriptCore.h>
 #include "DictationVAD.hpp"
-#include "../../macos/NativeInference/SpeechHints.hpp"
 #include <onnxruntime_cxx_api.h>
 #include <string>
 #include <memory>
@@ -55,7 +55,7 @@ struct Speech {
 #endif
     const SherpaOnnxOfflineRecognizer *model = nullptr;
     ~Speech() { if (model) SherpaOnnxDestroyOfflineRecognizer(model); }
-    NSString *run(NSURL *root, NSData *samples, NSString *hotwords) {
+    NSString *run(NSURL *root, NSData *samples) {
         if (!model) {
             SherpaOnnxOfflineRecognizerConfig c{};
             c.feat_config.sample_rate = 16000;
@@ -102,7 +102,8 @@ struct Speech {
             if (phrase) c.model_config.num_threads = 1;
 #endif
             c.model_config.provider = "cpu";
-            model = audio2txt::createRecognizer(c, hotwords, @"PortableEngine");
+            c.decoding_method = "greedy_search";
+            model = SherpaOnnxCreateOfflineRecognizer(&c);
             if (!model) throw std::runtime_error("Ошибка загрузки GigaAM.");
         }
         auto stream = SherpaOnnxCreateOfflineStream(model);
@@ -218,7 +219,6 @@ struct Models {
     dispatch_group_t _inFlight;
     Speech _speech;
     bool _dictation;
-    NSString *_hotwords;
     std::unique_ptr<audio2txt::DictationVAD> _detector;
     std::unique_ptr<Models> _models;
 }
@@ -262,7 +262,7 @@ struct Models {
                         // поток продолжит со следующего исходного таймкода.
                         value = @"{\"text\":\"\",\"tokens\":[],\"timestamps\":[]}";
                     } else {
-                        value = self->_speech.run(self->_root, pcm, self->_hotwords);
+                        value = self->_speech.run(self->_root, pcm);
                     }
                 } else {
                     if (!self->_models) self->_models = std::make_unique<Models>();
@@ -287,17 +287,16 @@ bool Audio2TXTUsesSharedEncoder(void) {
 }
 
 void Audio2TXTInstallInference(WKUserContentController *controller, NSURL *models, NSURL *page) {
-    Audio2TXTInstallInferenceForJob(controller, models, page, false, @"", dispatch_group_create());
+    Audio2TXTInstallInferenceForJob(controller, models, page, false, dispatch_group_create());
 }
 
 void Audio2TXTInstallInferenceForJob(WKUserContentController *controller, NSURL *models,
-                                    NSURL *page, bool dictation, NSString *hotwords, dispatch_group_t inFlight) {
+                                    NSURL *page, bool dictation, dispatch_group_t inFlight) {
     A2Inference *engine = [A2Inference new];
     engine->_inFlight = inFlight;
     engine->_root = models;
     engine->_page = page;
     engine->_dictation = dictation;
-    engine->_hotwords = hotwords;
     auto attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
     engine->_speechQueue = dispatch_queue_create("ru.audio2txt.gigaam", attr);
     engine->_modelQueue = dispatch_queue_create("ru.audio2txt.speakers", attr);
@@ -310,7 +309,6 @@ void Audio2TXTInstallInferenceForJob(WKUserContentController *controller, NSURL 
 @implementation A2PhraseRecognizer {
     Speech _speech;
     std::unique_ptr<audio2txt::DictationVAD> _vad;
-    NSString *_hints;
     JSValue *_dictation;
 }
 
@@ -326,8 +324,7 @@ void Audio2TXTInstallInferenceForJob(WKUserContentController *controller, NSURL 
 #endif
 }
 
-- (NSString *)recognize:(NSData *)pcm models:(NSURL *)models hints:(NSString *)hints
-              caseHints:(NSString *)caseHints error:(NSError **)error {
+- (NSString *)recognize:(NSData *)pcm models:(NSURL *)models error:(NSError **)error {
     try {
         if (!_vad) {
             NSURL *url = [NSBundle.mainBundle URLForResource:@"silero_vad" withExtension:@"onnx"
@@ -335,17 +332,10 @@ void Audio2TXTInstallInferenceForJob(WKUserContentController *controller, NSURL 
             if (!url) throw std::runtime_error("В сборке нет модели Silero.");
             _vad = std::make_unique<audio2txt::DictationVAD>(url.fileSystemRepresentation);
         }
-        // Hints live in the model, not in the stream. Reuse the expensive
-        // weights between phrases only until the user edits their dictionary.
-        if (![_hints isEqualToString:hints]) {
-            if (_speech.model) SherpaOnnxDestroyOfflineRecognizer(_speech.model);
-            _speech.model = nullptr;
-            _hints = [hints copy];
-        }
         // Use the keyboard's signed planner and stitcher without a WebView.
         // Only 50 energies per second and Sherpa metadata cross into JSCore.
         // Keep model weights and PCM in the native process. The module is
-        // reusable, while pending words and case hints belong to one phrase.
+        // reusable, while pending words belong to one phrase.
         if (!_dictation) {
             NSURL *url = [NSBundle.mainBundle URLForResource:@"dictation" withExtension:@"js"
                                                 subdirectory:@"PortableEngine"];
@@ -367,7 +357,7 @@ void Audio2TXTInstallInferenceForJob(WKUserContentController *controller, NSURL 
             [energy addObject:@(sum / (end - at))];
         }
         NSArray *blocks = [[_dictation invokeMethod:@"plan" withArguments:@[energy, @(total)]] toArray];
-        JSValue *session = [_dictation[@"Session"] constructWithArguments:@[caseHints]];
+        JSValue *session = [_dictation[@"Session"] constructWithArguments:@[]];
         if (!blocks || !session || _dictation.context.exception)
             throw std::runtime_error("Не удалось разделить диктовку на фрагменты.");
         for (NSDictionary *chunk in blocks) {
@@ -384,7 +374,7 @@ void Audio2TXTInstallInferenceForJob(WKUserContentController *controller, NSURL 
                 if (count > [chunk[@"leading"] unsignedIntegerValue] && _vad->containsSpeech(block, count)) {
                     NSMutableData *input = [NSMutableData dataWithBytes:block length:count * sizeof(float)];
                     if (count < 4000) input.length = 4000 * sizeof(float);
-                    NSString *raw = _speech.run(models, input, hints);
+                    NSString *raw = _speech.run(models, input);
                     result = [NSJSONSerialization JSONObjectWithData:[raw dataUsingEncoding:NSUTF8StringEncoding]
                                                              options:0 error:nullptr];
                     if (![result[@"text"] isKindOfClass:NSString.class])

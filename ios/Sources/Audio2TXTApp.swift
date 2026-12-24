@@ -1289,13 +1289,6 @@ private struct DictionarySettings: View {
     var body: some View {
         Form {
             Section {
-                editor("Подсказки", text: $dictionary.hints)
-            } header: {
-                Text("Подсказки")
-            } footer: {
-                Text("Помогают распознать имена и термины, но не гарантируют написание. По одной подсказке на строку.")
-            }
-            Section {
                 editor("Точное написание", text: $dictionary.spelling)
             } header: {
                 Text("Точное написание")

@@ -99,8 +99,7 @@ globalThis.Audio2TXTDictation = (() => {
   }
 
   class Session {
-    constructor(hints = "") {
-      this.hints = new Set(hints.match(/[\p{L}\p{N}_]+/gu) || []);
+    constructor() {
       this.cues = [];
       this.pending = [];
       this.untimed = "";
@@ -114,8 +113,7 @@ globalThis.Audio2TXTDictation = (() => {
       const b = /^([\p{L}\p{N}_]+)([^\p{L}\p{N}_]*)$/u.exec(right);
       if (!a || !b || a[1].toLowerCase() !== b[1].toLowerCase()) return right;
       if (b[1] === b[1].toLowerCase()) return a[1] + b[2];
-      if (continuation && a[1] === a[1].toLowerCase() && /^\p{Lu}\p{Ll}*$/u.test(b[1]) &&
-          !this.hints.has(b[1])) return a[1] + b[2];
+      if (continuation && a[1] === a[1].toLowerCase() && /^\p{Lu}\p{Ll}*$/u.test(b[1])) return a[1] + b[2];
       return right;
     }
 
@@ -219,8 +217,8 @@ globalThis.Audio2TXTDictation = (() => {
     }
   }
 
-  async function transcribe(source, total, hints, decode, progress, blocks) {
-    const session = new Session(hints);
+  async function transcribe(source, total, decode, progress, blocks) {
+    const session = new Session();
     // Native iOS checks speech during inference. Elsewhere Silero has
     // already planned and classified each block, including silent ones.
     for (const block of blocks ?? await windows(source, total)) {

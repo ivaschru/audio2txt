@@ -229,12 +229,12 @@ class CloudTest {
             for (enabled in listOf(true, false)) {
                 server.enqueue(MockResponse().setBody("{}"))
                 api.start(Account("a","test@example.invalid","test-only",Long.MAX_VALUE),
-                    "job", DictationDictionary("", "", enabled))
+                    "job", DictationDictionary("", enabled))
                 val request = server.takeRequest()
                 assertEquals("POST", request.method)
                 assertEquals("/api/v1/macos/jobs/job/start", request.path)
                 val sent = JSONObject(request.body.readUtf8()).getJSONObject("dictionary")
-                assertEquals("",sent.getString("hints"))
+                assertFalse(sent.has("hints"))
                 assertEquals("",sent.getString("spelling"))
                 assertEquals(enabled,sent.getBoolean("builtinsEnabled"))
             }
@@ -249,7 +249,7 @@ class CloudTest {
         val uploads = AtomicInteger()
         val offsets = CopyOnWriteArrayList<String>()
         val price = AtomicInteger(125)
-        val dictionary = DictationDictionary("Фиппо\r\nFippo", "фипо = Fippo\nПроверка = повтор")
+        val dictionary = DictationDictionary("фипо = Fippo\nПроверка = повтор")
         val sent = CopyOnWriteArrayList<Pair<String, JSONObject>>()
         val doc = Transcript(mapOf(),listOf(Cue(0,1000,null,"Проверка")))
         val db = Library(temp.root).apply { load() }
@@ -296,7 +296,7 @@ class CloudTest {
             assertEquals(listOf("3","8"),offsets)
             val (path, payload) = sent.single()
             assertEquals("/api/v1/macos/jobs/job/start", path)
-            assertEquals("Фиппо\nFippo", payload.getString("hints"))
+            assertFalse(payload.has("hints"))
             assertEquals(dictionary.spelling, payload.getString("spelling"))
             assertTrue(payload.getBoolean("builtinsEnabled"))
             assertEquals(1,starts.get())

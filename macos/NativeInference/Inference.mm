@@ -6,7 +6,7 @@
 #include "NemotronLinear.hpp"
 #endif
 #import "Inference.h"
-#include "SpeechHints.hpp"
+#include <sherpa-onnx/c-api/c-api.h>
 #include <onnxruntime_cxx_api.h>
 #include <string>
 #include <memory>
@@ -50,7 +50,7 @@ struct LocalGraph {
 struct Speech {
     const SherpaOnnxOfflineRecognizer *model = nullptr;
     ~Speech() { if (model) SherpaOnnxDestroyOfflineRecognizer(model); }
-    NSString *run(NSURL *root, NSData *samples, NSString *hotwords) {
+    NSString *run(NSURL *root, NSData *samples) {
         if (!model) {
             SherpaOnnxOfflineRecognizerConfig c{};
             c.feat_config.sample_rate = 16000;
@@ -80,7 +80,8 @@ struct Speech {
             c.model_config.model_type = "nemo_transducer";
             c.model_config.num_threads = 3;
             c.model_config.provider = "cpu";
-            model = audio2txt::createRecognizer(c, hotwords, @"Dictation");
+            c.decoding_method = "greedy_search";
+            model = SherpaOnnxCreateOfflineRecognizer(&c);
             if (!model) throw std::runtime_error("Ошибка загрузки GigaAM.");
         }
         auto stream = SherpaOnnxCreateOfflineStream(model);
@@ -175,7 +176,6 @@ struct Models {
     dispatch_queue_t _speechQueue, _modelQueue;
     dispatch_group_t _inFlight;
     Speech _speech;
-    NSString *_hotwords;
     std::unique_ptr<Models> _models;
 }
 @end
@@ -204,7 +204,7 @@ struct Models {
                     NSData *pcm = [[NSData alloc] initWithBase64EncodedString:body[@"samples"] options:0];
                     if (!pcm.length || pcm.length % 4 || pcm.length > 22 * 16000 * sizeof(float))
                         throw std::runtime_error("Повреждён блок речи.");
-                    value = self->_speech.run(self->_root, pcm, self->_hotwords);
+                    value = self->_speech.run(self->_root, pcm);
                 } else {
                     if (!self->_models) self->_models = std::make_unique<Models>();
                     value = self->_models->run(self->_root, [kind isEqual:@"separate"], body[@"inputs"]);
@@ -228,13 +228,12 @@ bool Audio2TXTUsesSharedEncoder(void) {
 #endif
 }
 
-void Audio2TXTInstallInference(WKUserContentController *controller, NSURL *models, NSURL *page, NSString *hotwords,
+void Audio2TXTInstallInference(WKUserContentController *controller, NSURL *models, NSURL *page,
                               dispatch_group_t inFlight) {
     A2Inference *engine = [A2Inference new];
     engine->_inFlight = inFlight;
     engine->_root = models;
     engine->_page = page;
-    engine->_hotwords = hotwords;
     auto attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
     engine->_speechQueue = dispatch_queue_create("ru.audio2txt.gigaam", attr);
     engine->_modelQueue = dispatch_queue_create("ru.audio2txt.speakers", attr);

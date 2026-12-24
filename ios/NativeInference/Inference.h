@@ -12,7 +12,7 @@ void Audio2TXTInstallInference(WKUserContentController * _Nonnull controller,
 // говорящих в обычной записи само по себе не включает фильтрацию Silero.
 void Audio2TXTInstallInferenceForJob(WKUserContentController * _Nonnull controller,
                                     NSURL * _Nonnull models, NSURL * _Nonnull page, bool dictation,
-                                    NSString * _Nonnull hotwords, dispatch_group_t _Nonnull inFlight);
+                                     dispatch_group_t _Nonnull inFlight);
 #ifdef __cplusplus
 }
 #endif
@@ -23,6 +23,5 @@ void Audio2TXTInstallInferenceForJob(WKUserContentController * _Nonnull controll
 // энкодер. Остальные этапы диктовки общие с обычным распознавателем.
 - (instancetype _Nonnull)initWithEncoderStages:(NSArray * _Nonnull)stages;
 - (NSString * _Nullable)recognize:(NSData * _Nonnull)pcm models:(NSURL * _Nonnull)models
-                             hints:(NSString * _Nonnull)hints caseHints:(NSString * _Nonnull)caseHints
                              error:(NSError * _Nullable * _Nullable)error;
 @end

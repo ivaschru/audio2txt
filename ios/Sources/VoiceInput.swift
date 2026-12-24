@@ -96,8 +96,7 @@ actor PhraseDecoder {
     }
     #endif
 
-    private func recognize(_ pcm: Data, dictionary: TranscriptionDictionary) throws -> String {
-        let hints = dictionary.hotwords
+    private func recognize(_ pcm: Data) throws -> String {
         let models = ModelStore().root
         #if AUDIO2TXT_KEYBOARD_BENCH
         usedCoreML = false
@@ -107,7 +106,7 @@ actor PhraseDecoder {
         // фразы используем обычный движок с перекрытием соседних блоков.
         // Если подготовка ещё идёт, не задерживаем пользователя ради неё.
         if pcm.count <= 40_000 * MemoryLayout<Float>.size, let accelerated,
-           let text = try? accelerated.recognize(pcm, models: models, hints: hints, caseHints: dictionary.hints),
+           let text = try? accelerated.recognize(pcm, models: models),
            !text.isEmpty {
             #if AUDIO2TXT_KEYBOARD_BENCH
             usedCoreML = true
@@ -116,12 +115,12 @@ actor PhraseDecoder {
         }
         try Task.checkCancellation()
         #endif
-        return try recognizer.recognize(pcm, models: models, hints: hints, caseHints: dictionary.hints)
+        return try recognizer.recognize(pcm, models: models)
     }
 
     func decode(_ pcm: Data, dictionary: TranscriptionDictionary) throws -> String {
         try Task.checkCancellation()
-        let text = try recognize(pcm, dictionary: dictionary)
+        let text = try recognize(pcm)
         try Task.checkCancellation()
         let cue = Transcript.Cue(start: 0, end: pcm.count / 64, speaker: nil, text: text)
         let document = dictionary.apply(to: Transcript(speakers: [:], cues: [cue]), distinguishSpeakers: false)
@@ -358,19 +357,18 @@ final class VoiceInput {
 import WebKit
 
 /// Drive the actual bundled panel, local origin, audio decoder, worker and
-/// hotwords with a synthetic WAV. No permission is requested by this test.
+/// repeated requests with a synthetic WAV. No permission is requested by this test.
 @MainActor
 private final class PanelSmoke: NSObject, WKScriptMessageHandlerWithReply {
     var loaded = false
     var answer: String?
-    var hints = ""
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
                                replyHandler: @escaping (Any?, String?) -> Void) {
         let body = message.body as? [String: String]
         switch body?["type"] {
         case "ready": loaded = true
         case "starting", "decoding", "idle": break
-        case "listening": replyHandler(["hotwords": hints, "hints": hints], nil); return
+        case "listening": replyHandler(true, nil); return
         case "result": answer = body?["text"]
         default: answer = "Ошибка панели " + (body?["text"] ?? "")
         }
@@ -434,7 +432,6 @@ private final class PanelSmoke: NSObject, WKScriptMessageHandlerWithReply {
                 }
                 try {
                     const ready = next(true);
-                    test.postMessage({hints:"проверка"});
                     await ready;
                     for (const count of [1, 3, 14, 1]) {
                         const stride = samples.length + 5000;
@@ -457,11 +454,11 @@ private final class PanelSmoke: NSObject, WKScriptMessageHandlerWithReply {
         }
         #else
         #if AUDIO2TXT_KEYBOARD_BENCH
-        let cases = Array(repeating: "проверка", count: 4)
+        let count = 4
         #else
-        let cases = ["проверка", ""]
+        let count = 2
         #endif
-        for (index, hints) in cases.enumerated() {
+        for index in 0..<count {
             #if AUDIO2TXT_KEYBOARD_BENCH
             // Повторяем одну запись в двух условиях. В обоих случаях
             // 1451 мс – время самой фразы. В новом варианте веса начинают
@@ -474,25 +471,24 @@ private final class PanelSmoke: NSObject, WKScriptMessageHandlerWithReply {
                         await new Promise(resolve => setTimeout(resolve, 1000));
                     }
                 }
-                prepare(current = {}, hints);
+                prepare(current = {});
                 await new Promise(resolve => setTimeout(resolve, 1451));
-                """, arguments: ["index": index, "hints": hints], in: nil, contentWorld: .page)
+                """, arguments: ["index": index], in: nil, contentWorld: .page)
             let start = ProcessInfo.processInfo.systemUptime
             #endif
             answer = nil
             #if AUDIO2TXT_KEYBOARD_BENCH
             _ = try await view.callAsyncJavaScript("""
                 const job = current = {};
-                prepare(job, hints);
+                prepare(job);
                 window.stage = "init";
                 worker.addEventListener("message", event => { window.stage = event.data.label || event.data.type; });
                 await decode(job, new Blob([Uint8Array.from(atob(wav), c => c.charCodeAt(0))], {type:"audio/wav"}));
-                """, arguments: ["wav": bytes, "hints": hints], in: nil, contentWorld: .page)
+                """, arguments: ["wav": bytes], in: nil, contentWorld: .page)
             #else
             // В симуляторе подменяем только источник звука этой тестовой страницы.
             // Оба жеста проходят через обработчики панели, словарь и настоящий
             // worker. Тест не запрашивает доступ к системному микрофону.
-            self.hints = hints
             _ = try await view.callAsyncJavaScript("""
                 const bytes = Uint8Array.from(atob(wav), c => c.charCodeAt(0));
                 let stopped = 0;
@@ -549,7 +545,7 @@ private final class PanelSmoke: NSObject, WKScriptMessageHandlerWithReply {
             #endif
             guard answer?.contains(expected) == true else {
                 let stage = try await view.evaluateJavaScript("window.stage") as? String
-                throw AppError.message("GigaAM в панели " + hints + " – " + (answer ?? stage ?? "нет ответа"))
+                throw AppError.message( "GigaAM в панели – " + (answer ?? stage ?? "нет ответа"))
             }
         }
         #endif
@@ -725,7 +721,7 @@ extension VoiceInput {
                 let text = try await decoder.decode(source, dictionary: .empty)
                 guard text.contains(expected) else { throw AppError.message("Склейка диктовки – " + text) }
             }
-            let fixed = try await decoder.decode(bytes, dictionary: .init(hints: "", spelling: "проверка = ТЕСТ"))
+            let fixed = try await decoder.decode(bytes, dictionary: .init(spelling: "проверка = ТЕСТ"))
             guard fixed.contains("ТЕСТ") else { throw AppError.message("Ошибка словаря – " + fixed) }
             do {
                 _ = try await decoder.decode(Data(count: 64000), dictionary: .empty)
@@ -851,7 +847,7 @@ enum KeyboardBenchmark {
         let decoder = PhraseDecoder()
         if accelerated { try await decoder.prepare() }
         log("\(mode) init \(ms(start)) ms, \(initial) -> \(memory()) MiB")
-        let dictionary = TranscriptionDictionary(hints: "проверка", spelling: "проверка = ТЕСТ")
+        let dictionary = TranscriptionDictionary(spelling: "проверка = ТЕСТ")
         for i in 0...3 {
             let t = ProcessInfo.processInfo.systemUptime
             let result = try await decoder.decode(pcm, dictionary: dictionary)

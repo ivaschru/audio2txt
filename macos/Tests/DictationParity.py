@@ -18,39 +18,39 @@ def result(text, *timestamps):
 cases = []
 
 
-def check(expected, first, second, hints='', overlap=24000):
+def check(expected, first, second, overlap=24000):
     # The first window ends at 19.2 s (pause) or 21.5 s (continuous).
     # Check every committed prefix too: a correct total may hide a duplicate
     # or a premature insertion that the desktop can no longer retract.
     end = 307200 if overlap == 24000 else 344000
     blocks = [dict(start=0, end=end, leading=0, trailing=overlap),
               dict(start=end - overlap, end=end + (16000 if second else 0), leading=overlap, trailing=0)]
-    stitch = DictationStitcher(hints)
+    stitch = DictationStitcher()
     outputs = [stitch.append(SimpleNamespace(**raw) if raw else None,
                              b['end'] - b['start'], b['leading'], b['trailing'])
                for b, raw in zip(blocks, (first, second))]
     assert ' '.join(filter(None, outputs)) == expected, (expected, outputs)
-    cases.append(dict(blocks=blocks, results=[first, second], hints=hints, outputs=outputs))
+    cases.append(dict(blocks=blocks, results=[first, second], outputs=outputs))
 
 
 check('Это не поддерживает наш навык —',
       result('Это не поддерживает наш навык.', 17.2, 17.44, 17.64, 18.44, 18.72),
       result('Наш навык —', .8, 1.08, 1.84))
-for before, left, right, expected, hints in [
-    ('Проверим', 'наш.', 'Наш,', 'наш,', ''),
-    ('Готово.', 'наш', 'Наш', 'Наш', ''),
-    ('Верно?»', 'он', 'Он', 'Он', ''),
-    ('Стоп!', 'мы', 'Мы', 'Мы', ''),
-    ('Позже…', 'она', 'Она', 'Она', ''),
-    ('Звони', 'Анне', 'анне.', 'Анне.', ''),
-    ('Пришёл', 'роман', 'Роман', 'Роман', 'Роман Иванов'),
-    ('Открой', 'Telegram', 'Telegram', 'Telegram', ''),
-    ('Открой', 'youtube', 'YouTube', 'YouTube', ''),
-    ('Выбери', 'мгу', 'МГУ', 'МГУ', ''),
+for before, left, right, expected in [
+    ('Проверим', 'наш.', 'Наш,', 'наш,'),
+    ('Готово.', 'наш', 'Наш', 'Наш'),
+    ('Верно?»', 'он', 'Он', 'Он'),
+    ('Стоп!', 'мы', 'Мы', 'Мы'),
+    ('Позже…', 'она', 'Она', 'Она'),
+    ('Звони', 'Анне', 'анне.', 'Анне.'),
+    ('Пришёл', 'роман', 'Роман', 'роман'),
+    ('Открой', 'Telegram', 'Telegram', 'Telegram'),
+    ('Открой', 'youtube', 'YouTube', 'YouTube'),
+    ('Выбери', 'мгу', 'МГУ', 'МГУ'),
 ]:
     for a in ((17, 18.4), ()):
         for b in ((.7,), ()):
-            check(before + ' ' + expected, result(before + ' ' + left, *a), result(right, *b), hints)
+            check(before + ' ' + expected, result(before + ' ' + left, *a), result(right, *b))
 
 check('Иван. Мы', result('Иван. Мы', 19.1, 19.8), result('Иван, мы', .6, 1.3), overlap=48000)
 check('Да, да. Дальше.', result('Да, да.', 19.76, 19.96),

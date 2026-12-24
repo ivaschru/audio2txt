@@ -131,8 +131,8 @@ def prepare(destination):
                     "win_amd64", worker, PROJECT / "obj/sherpa"], check=True)
     for name in ['dictation.py', 'dictation_dictionary.py', 'dictation_stitch.py', 'recognition_rules.py', 'silero-LICENSE']:
         shutil.copyfile(repo / MAC / name, worker / name)
-    for name in ['bpe.vocab', 'GigaAM.LICENSE']:
-        shutil.copyfile(repo / 'shared/transcription/dictation' / name, worker / name)
+    (worker / 'bpe.vocab').unlink(missing_ok=True)
+    shutil.copyfile(repo / 'shared/transcription/dictation/GigaAM.LICENSE', worker / 'GigaAM.LICENSE')
     local = os.environ.get('AUDIO2TXT_VAD')
     detector = Path(local).read_bytes() if local else fetch(SILERO)
     (worker / 'silero_vad.onnx').write_bytes(verified('Silero', detector, LOCK['silero']))

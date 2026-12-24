@@ -3,12 +3,10 @@ import Foundation
 // One immutable snapshot follows each job through decoding and final spelling.
 // The two platforms retain their existing settings keys, including upgrades.
 struct TranscriptionDictionary: Codable, Sendable, Equatable {
-    let hints: String
     let spelling: String
     let builtinsEnabled: Bool
 
-    init(hints: String, spelling: String, builtinsEnabled: Bool = true) {
-        self.hints = hints
+    init(spelling: String, builtinsEnabled: Bool = true) {
         self.spelling = spelling
         self.builtinsEnabled = builtinsEnabled
     }
@@ -17,29 +15,47 @@ struct TranscriptionDictionary: Codable, Sendable, Equatable {
     // switch. A missing flag must preserve all existing personal entries.
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(hints: try fields.decode(String.self, forKey: .hints),
-                  spelling: try fields.decode(String.self, forKey: .spelling),
+        self.init(spelling: try fields.decode(String.self, forKey: .spelling),
                   builtinsEnabled: try fields.decodeIfPresent(Bool.self, forKey: .builtinsEnabled) ?? true)
     }
 
+    // Старые заявки могут ждать сети месяцами. При чтении неизвестное
+    // поле уже игнорирует Codable, но его нужно удалить и из индекса на
+    // диске. Меняем только словарь запуска, сохраняя поля других версий.
+    // Обычную библиотеку без старых снимков повторно не разбираем.
+    static func removingLegacyHints(from data: Data) throws -> Data? {
+        guard data.range(of: Data(#""hints""#.utf8)) != nil,
+              var rows = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
+        var changed = false
+        for index in rows.indices {
+            guard var jobs = rows[index]["cloudStarts"] as? [String: [String: Any]] else { continue }
+            for (owner, job) in jobs {
+                guard var terms = job["dictionary"] as? [String: Any],
+                      terms.removeValue(forKey: "hints") != nil else { continue }
+                jobs[owner]?["dictionary"] = terms
+                changed = true
+            }
+            rows[index]["cloudStarts"] = jobs
+        }
+        return changed ? try JSONSerialization.data(withJSONObject: rows) : nil
+    }
+
     #if os(iOS)
-    static let hintsKey = "dictationHints"
     static let spellingKey = "dictationSpelling"
 
     static var legacy: Self {
-        Self(hints: UserDefaults.standard.string(forKey: hintsKey) ?? "",
-             spelling: UserDefaults.standard.string(forKey: spellingKey) ?? "")
+        Self(spelling: UserDefaults.standard.string(forKey: spellingKey) ?? "")
     }
     #endif
 
-    static let empty = Self(hints: "", spelling: "")
+    static let empty = Self(spelling: "")
 
     // The old switch still travels on the wire, including in snapshots of
     // already authorized jobs. Convert only the editable dictionary.
     // Once converted, deleting the last line must leave an empty dictionary
     // both locally and on the server, which also understands the old switch.
     var forEditing: Self {
-        Self(hints: hints, spelling: effectiveSpelling, builtinsEnabled: false)
+        Self(spelling: effectiveSpelling, builtinsEnabled: false)
     }
 
     // Use the matcher's own syntax when upgrading. Preserve a personal rule
@@ -66,18 +82,6 @@ struct TranscriptionDictionary: Codable, Sendable, Equatable {
         // may differ when sync is off. Send even empty personal fields and
         // the explicit switch so that deletion also works in the cloud.
         try JSONEncoder().encode(["dictionary": self])
-    }
-
-    var hotwords: String {
-        // A colon is Sherpa's score separator. Each saved line is plain
-        // text instead, with one shared recognition weight in the engine.
-        let plain = hints.lowercased().replacingOccurrences(of: ":", with: " ")
-            .replacingOccurrences(of: "\0", with: " ")
-        var seen = Set<String>()
-        return plain.split(whereSeparator: \.isNewline).compactMap { line in
-            let phrase = line.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-            return !phrase.isEmpty && seen.insert(phrase).inserted ? phrase : nil
-        }.joined(separator: "\n")
     }
 
     func apply(to transcript: Transcript, distinguishSpeakers: Bool) -> Transcript {

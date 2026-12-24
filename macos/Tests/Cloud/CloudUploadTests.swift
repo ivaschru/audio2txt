@@ -146,7 +146,7 @@ final class CloudUploadTests: XCTestCase {
             return .lost(.timedOut)
         }
         do {
-            try await cloud.start("one", account: account, dictionary: .init(hints: "", spelling: ""))
+            try await cloud.start("one", account: account, dictionary: .init(spelling: ""))
             XCTFail("Ожидался тайм-аут")
         } catch { XCTAssertEqual((error as? URLError)?.code, .timedOut) }
         XCTAssertEqual(paths, ["/api/v1/macos/jobs/one/start"])

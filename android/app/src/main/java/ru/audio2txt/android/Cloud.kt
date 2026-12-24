@@ -635,7 +635,7 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
     // Возвращаем ID, только если для старого задания нужна новая команда
     // «В облаке». Проверка состояния не создаёт разрешение сама по себе.
     internal suspend fun transcribe(user: Account, row: Recording, speakers: Boolean,
-                                    dictionary: DictationDictionary = DictationDictionary("", ""),
+                                    dictionary: DictationDictionary = DictationDictionary(""),
                                     resume: String? = null, activeAccount: () -> Boolean = { true },
                                     report: Progress): String? {
         val existing = row.jobs[user.id]
@@ -644,7 +644,7 @@ class Sync(private val db: Library, private val api: Api, private val audio: Upl
         }
         if (existing == null || resume == id) {
             val card = row.cloud(user.id)
-            val request = CloudStart(id,dictionary.hints,dictionary.spelling,dictionary.builtinsEnabled,
+            val request = CloudStart(id,dictionary.spelling,dictionary.builtinsEnabled,
                 card?.id,card?.text != null)
             db.change(row.id) {
                 it.copy(jobs=it.jobs + (user.id to id),cloudStarts=it.cloudStarts + (user.id to request),

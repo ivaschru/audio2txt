@@ -2,7 +2,6 @@
 import base64
 import json
 import sys
-import tempfile
 from pathlib import Path
 
 # В режиме -I каталог скрипта отсутствует в sys.path. До первого импорта
@@ -11,7 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np
 import sherpa_onnx
-from dictation_dictionary import Spelling, hint_lines
+from dictation_dictionary import Spelling
 from dictation_stitch import RATE, DictationStitcher
 
 MINIMUM = RATE // 4
@@ -19,28 +18,14 @@ VAD_WINDOW = 512
 VAD_TARGET_RMS = 0.032  # About -30 dBFS, for detection only.
 
 
-def recognizer(root, hotwords=""):
+def recognizer(root):
     # Keep the same GigaAM-v4 weights and Sherpa settings as local file ASR.
     # No diarization model, subprocess or network access is needed here.
     return sherpa_onnx.OfflineRecognizer.from_transducer(
         encoder=str(root / "encoder.int8.onnx"), decoder=str(root / "decoder.onnx"),
         joiner=str(root / "joiner.onnx"), tokens=str(root / "tokens.txt"),
         sample_rate=RATE, feature_dim=64, num_threads=1, model_type="nemo_transducer",
-        **({"decoding_method": "modified_beam_search", "modeling_unit": "bpe",
-            "bpe_vocab": str(Path(__file__).with_name("bpe.vocab")),
-            "hotwords_file": hotwords, "hotwords_score": 1.5} if hotwords else {}),
     )
-
-
-def configured_recognizer(root, hints):
-    if not hints:
-        return recognizer(root)
-    # Sherpa reads the context graph at construction time. On Windows the
-    # writer must close its handle before native code opens the same file.
-    with tempfile.TemporaryDirectory() as directory:
-        path = Path(directory) / "hints.txt"
-        path.write_text("\n".join(hints) + "\n", encoding="utf-8")
-        return recognizer(root, str(path))
 
 
 def speech_detector(path):
@@ -100,7 +85,6 @@ def run(root):
     fragments = []
     sys.path.insert(0, str(Path(__file__).with_name("Editor")))
     model = None
-    hints = ()
     spelling = Spelling("")
     detector = speech_detector(Path(__file__).with_name("silero_vad.onnx"))
     stitcher = DictationStitcher()
@@ -113,16 +97,11 @@ def run(root):
             settings = request["start"]
             fragments.clear()
             smart = settings.get("smart", False)
-            hints_text = settings.get("hints", "")
-            requested = hint_lines(hints_text)
-            if model is None or requested != hints:
-                # Release the old ONNX sessions before opening new ones.
-                model = None
-                model = configured_recognizer(root, requested)
-                hints = requested
-            # Sherpa's hints are lowercased. Keep the original spelling for
-            # the join even if only capitalization changed between sessions.
-            stitcher = DictationStitcher(hints_text)
+            # Замены относятся к сеансу. Смена словаря больше не требует
+            # пересоздания распознавателя и повторной загрузки модели.
+            if model is None:
+                model = recognizer(root)
+            stitcher = DictationStitcher()
             spelling = Spelling(settings.get("spelling", ""))
             reply(ready=True)
             continue

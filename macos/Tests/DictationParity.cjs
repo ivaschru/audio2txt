@@ -24,8 +24,8 @@ assert.deepEqual(plan(voice(1075), 344000), [
 assert.deepEqual(plan(voice(3100), 992000).map(b => [b.start, b.end]),
   [[0, 344000], [296000, 640000], [592000, 936000], [888000, 992000]]);
 
-for (const {blocks, hints, results, outputs} of JSON.parse(fs.readFileSync(0, "utf8"))) {
-  const session = new Session(hints);
+for (const {blocks, results, outputs} of JSON.parse(fs.readFileSync(0, "utf8"))) {
+  const session = new Session();
   for (const [i, block] of blocks.entries()) {
     const before = session.cues.length;
     session.append(block, results[i]);

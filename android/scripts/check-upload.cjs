@@ -19,10 +19,9 @@ function video(tones) {
         "-movflags","frag_keyframe+empty_moov","-f","mp4","pipe:1"]);
 }
 
-// Переиспользуем тот же ролик и настоящий worker распознавания. Вместо
-// весов моделей подставляем ответы Kotlin и запрос на повторный проход
-// от Nemotron. Это проверяет и перенос MessagePort при разборе наложений.
-async function checkDictionaryBridge(page) {
+// Оставляем настоящие воркеры и MessagePort для наложений. Подменяем
+// только модель в тестовом HTTP-ответе, её веса не нужны в браузере.
+async function checkRecognition(page) {
     await page.route("**/diarizer/worker-pcm-v3.js", route=>route.fulfill({
         contentType:"text/javascript",
         body:`self.onmessage = ({data})=>{
@@ -36,23 +35,15 @@ async function checkDictionaryBridge(page) {
         };`
     }));
     const result = await page.evaluate(async ()=>{
-        let calls = 0;
-        AndroidEngine.recognizeSpeech = ()=>{
-            calls++;
-            return JSON.stringify({result:{text:"Проверка словаря",tokens:["Проверка"," словаря"],timestamps:[0,.12]}});
-        };
-        // Обычная запись не должна запрашивать Silero. Для этой проверки
-        // тестовый сервер вообще не раздаёт модель и код диктовки.
-        await runAudio2TXT(false,false,true);
+        await runAudio2TXT(false,false);
         const plain = messages.at(-1);
-        await runAudio2TXT(true,false,true);
-        return {plain,split:messages.at(-1),calls};
+        await runAudio2TXT(true,false);
+        return {plain,split:messages.at(-1)};
     });
     assert.equal(result.plain.type,"result",result.plain.message);
     assert.equal(result.plain.document.cues[0].text,"Проверка словаря");
     assert.equal(result.split.type,"result",result.split.message);
     assert.deepEqual(result.split.document.cues.map(word=>word.text),["Проверка","словаря","Проверка","словаря"]);
-    assert.equal(result.calls,3);
 }
 
 // A sustained signal forces a 3 second overlap at 21.5 seconds. Keep the
@@ -69,28 +60,12 @@ async function checkDictation(page) {
                 postMessage({type:"result",blocks});
             };`
     }));
-    const results = await page.evaluate(async ()=>{
-        const outputs = [];
-        for (const hints of ["", "Роман Иванов"]) {
-            const lengths = [];
-            const name = hints ? "роман" : "наш";
-            AndroidEngine.recognizeSpeech = raw=>{
-                lengths.push(atob(raw).length/4);
-                const result = lengths.length === 1
-                    ? {text:"Это "+name, tokens:["Это"," "+name], timestamps:[18,20]}
-                    : {text:hints?"Роман Иванов.":"Наш навык.", tokens:hints?["Роман"," Иванов."]:["Наш"," навык."], timestamps:[1.5,3.5]};
-                return JSON.stringify({result});
-            };
-            await runAudio2TXT(false,true,true,hints);
-            outputs.push({lengths,reply:messages.at(-1)});
-        }
-        return outputs;
+    const reply = await page.evaluate(async ()=>{
+        await runAudio2TXT(false,true);
+        return messages.at(-1);
     });
-    for (const [i,{lengths,reply}] of results.entries()) {
-        assert.equal(reply.type,"result",reply.message);
-        assert.deepEqual(lengths,[344000,72000]);
-        assert.equal(reply.document.cues.map(c=>c.text).join(" "),i?"Это Роман Иванов.":"Это наш навык.");
-    }
+    assert.equal(reply.type,"result",reply.message);
+    assert.equal(reply.document.cues.map(c=>c.text).join(" "),"Это наш навык.");
 }
 
 async function main() {
@@ -106,6 +81,21 @@ async function main() {
         if (!Object.hasOwn(types,key)) return response.writeHead(404).end();
         response.writeHead(200,{"Content-Type":types[key]});
         const folder = fs.existsSync(path.join(engine,key)) ? engine : decoder;
+        if (key === "worker-pcm-v3.js") {
+            // Реальный план разрезает непрерывную фразу на 21,5 с и 4,5 с.
+            // Проверяем размеры на самой границе декодера, без моста Kotlin.
+            const worker = fs.readFileSync(path.join(folder,key),"utf8");
+            return response.end(worker + `
+                recognizer = {};
+                let part = 0;
+                decodePortable = block => {
+                    if (typeof Audio2TXTDictation === "undefined")
+                        return {text:"Проверка словаря",tokens:["Проверка"," словаря"],timestamps:[0,.12]};
+                    if (block.length !== [344000,72000][part++]) throw Error("Неверная длина фрагмента");
+                    return part === 1 ? {text:"Это наш",tokens:["Это"," наш"],timestamps:[18,20]}
+                        : {text:"Наш навык.",tokens:["Наш"," навык."],timestamps:[1.5,3.5]};
+                };`);
+        }
         fs.createReadStream(path.join(folder,key)).pipe(response);
     });
     let browser;
@@ -132,7 +122,7 @@ async function main() {
         for (let i=32000;i<64000;i+=2)
             if (pcm.readInt16LE(i-2)<=0 && pcm.readInt16LE(i)>0) positive++;
         assert(Math.abs(positive-440)<3,"Не выбрана первая дорожка: "+positive);
-        await checkDictionaryBridge(page);
+        await checkRecognition(page);
         source = execFileSync("ffmpeg",["-loglevel","error","-f","lavfi","-i","sine=frequency=440:duration=23",
             "-ar","16000","-f","wav","pipe:1"]);
         await checkDictation(page);
@@ -140,7 +130,7 @@ async function main() {
         const silent = await run();
         assert.equal(silent.at(-1).type,"error");
         assert(!silent.some(m=>m.type==="pcm"));
-        console.log("Проверены первая аудиодорожка ("+positive+" Гц), подсказки, склейка диктовки и видео без звука");
+        console.log("Проверены первая аудиодорожка ("+positive+" Гц), разбор наложений, склейка диктовки и видео без звука");
     } finally {
         await browser?.close();
         server.close();

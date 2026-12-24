@@ -371,12 +371,13 @@ enum SelfTest {
         let old = Data(#"{"enabled":true,"start":"toggle","retention":300,"insertion":"streaming","dictionaryHints":"Маша"}"#.utf8)
         var migrated = try JSONDecoder().decode(DictationSettings.self, from: old)
         guard migrated.enabled, migrated.start == .toggle, migrated.retention == .fiveMinutes,
-              migrated.dictionaryHints == "Маша", migrated.formatDictation else {
+              migrated.formatDictation else {
             throw AppError.message("Потеряны настройки диктовки при обновлении.")
         }
         migrated.formatDictation = false
         let saved = try JSONEncoder().encode(migrated)
-        guard try !JSONDecoder().decode(DictationSettings.self, from: saved).formatDictation,
+        guard !String(decoding: saved, as: UTF8.self).contains("dictionaryHints"),
+              try !JSONDecoder().decode(DictationSettings.self, from: saved).formatDictation,
               defaults.formatDictation, defaults.retention == .minute,
               defaults.start == .hold, !defaults.enabled,
               defaults.retention.delay(since: 100, now: 130) == 30,
@@ -681,7 +682,7 @@ enum SelfTest {
         let a = UUID()
         let b = UUID()
         let owner = "owner"
-        let dictionary = TranscriptionDictionary(hints: "A", spelling: "")
+        let dictionary = TranscriptionDictionary(spelling: "A = B")
         let start = CloudStartIntent(job: "first", dictionary: dictionary)
         let priced = CloudTranscriptions.Status(job: "first", phase: .ready)
         guard requests.begin(a), !requests.begin(a), requests.begin(b) else {

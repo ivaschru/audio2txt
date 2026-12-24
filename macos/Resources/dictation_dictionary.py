@@ -2,13 +2,6 @@
 import re
 
 
-def hint_lines(source):
-    # A colon is Sherpa's score syntax. Keep each user line as plain terms
-    # and use the same fixed decoding weight for all of them.
-    plain = source.lower().replace(":", " ").replace("\0", " ")
-    return tuple(dict.fromkeys(" ".join(line.split()) for line in plain.splitlines() if line.strip()))
-
-
 class Spelling:
     def __init__(self, source):
         pairs = []

@@ -64,10 +64,8 @@ tasks.configureEach { task ->
 def prepareEngine = tasks.register('prepareEngine', Exec) {
     workingDir rootDir
     commandLine 'python3', 'scripts/prepare_engine.py'
-    inputs.file rootProject.file('../shared/transcription/sherpa.version')
     inputs.files rootProject.file('scripts/prepare_engine.py'), rootProject.file('scripts/engine.sha256')
-    inputs.files rootProject.file('../shared/transcription/dictation/bpe.vocab'),
-        rootProject.file('../shared/transcription/dictation/dictation.js'),
+    inputs.files rootProject.file('../shared/transcription/dictation/dictation.js'),
         rootProject.file('../shared/transcription/dictation/dictation-worker.js'),
         rootProject.file('../shared/transcription/dictation/silero.js'),
         rootProject.file('../shared/transcription/dictation/GigaAM.LICENSE'),
@@ -75,12 +73,10 @@ def prepareEngine = tasks.register('prepareEngine', Exec) {
         rootProject.file('../shared/transcription/portable-engine/runtime/onnxruntime.LICENSE'),
         rootProject.file('../shared/transcription/portable-engine/runtime/onnxruntime.ThirdPartyNotices.txt')
     outputs.dir layout.buildDirectory.dir('generated/portable')
-    outputs.file layout.buildDirectory.file('generated/sherpa/sherpa-onnx.aar')
 }
 tasks.named('preBuild').configure { dependsOn prepareEngine }
 
 dependencies {
-    implementation(files(layout.buildDirectory.file('generated/sherpa/sherpa-onnx.aar')).builtBy(prepareEngine))
     // В Android-архиве Sherpa рантайм слинкован статически и не экспортирует
     // OrtGetApiBase. Редактор использует отдельную библиотеку с публичным API.
     implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.24.3'

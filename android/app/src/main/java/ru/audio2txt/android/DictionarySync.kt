@@ -2,10 +2,8 @@ package ru.audio2txt.android
 
 import org.json.JSONObject
 
-/** Подсказки и правила передаём в исходном регистре. Нормализация для
- * Sherpa нужна только во время распознавания на конкретном устройстве. */
 internal fun DictationDictionary.json() = obj(
-    "hints" to hints.lines().joinToString("\n"), "spelling" to spelling.lines().joinToString("\n"),
+    "spelling" to spelling.lines().joinToString("\n"),
     "builtinsEnabled" to builtinsEnabled
 )
 
@@ -14,7 +12,7 @@ internal data class DictionaryRevision(val revision: Long, val value: DictationD
 
     companion object {
         fun read(data: JSONObject) = DictionaryRevision(data.getLong("revision"),
-            DictationDictionary(data.getString("hints"), data.getString("spelling"),
+            DictationDictionary(data.getString("spelling"),
                 data.optBoolean("builtinsEnabled", true)))
     }
 }
@@ -39,9 +37,8 @@ internal fun DictationDictionary.merge(remote: DictationDictionary, base: Dictat
     // Тогда новый телефон не вернёт удалённое на другом устройстве правило.
     val local = forEditing()
     val server = remote.forEditing()
-    val before = (base ?: DictationDictionary("", "")).forEditing()
-    return DictationDictionary(combine(local.hints, server.hints, before.hints),
-        combine(local.spelling, server.spelling, before.spelling), false)
+    val before = (base ?: DictationDictionary("")).forEditing()
+    return DictationDictionary(combine(local.spelling, server.spelling, before.spelling), false)
 }
 
 /** Ключи без суффикса остаются гостевыми. При входе переносим
@@ -52,22 +49,31 @@ internal class DictionaryStore(
     private val write: (Map<String, String?>) -> Unit
 ) {
     private fun key(field: String, id: String?) = if (id == null) field else "$field.$id"
+    // Чистим также неактивные аккаунты. В общей базе сохраняем номер
+    // ревизии и остальные поля, иначе синхронизация может вернуть удалённое правило.
+    fun removeLegacyHints(keys: Set<String>) {
+        val changes = mutableMapOf<String,String?>()
+        for (name in keys) {
+            if (name == "dictationHints" || name.startsWith("dictationHints.")) changes[name] = null
+            if (name.startsWith("dictionaryBase.")) {
+                val base = JSONObject(read(name) ?: continue)
+                if (base.remove("hints") != null) changes[name] = base.toString()
+            }
+        }
+        if (changes.isNotEmpty()) write(changes)
+    }
+
     private fun fields(id: String?, value: DictationDictionary) = mapOf(
-        key("dictationHints", id) to value.hints, key("dictationSpelling", id) to value.spelling,
+        key("dictationSpelling", id) to value.spelling,
         key("builtinsEnabled", id) to value.builtinsEnabled.toString()
     )
 
-    fun current(id: String?) = DictationDictionary(read(key("dictationHints", id)).orEmpty(),
-        read(key("dictationSpelling", id)).orEmpty(),
+    fun current(id: String?) = DictationDictionary(read(key("dictationSpelling", id)).orEmpty(),
         read(key("builtinsEnabled", id)) != "false").forEditing()
 
     fun edit(id: String?, name: String, value: String) {
-        val profile = current(id)
-        val edited = when (name) {
-            "dictationHints" -> profile.copy(hints = value)
-            "dictationSpelling" -> profile.copy(spelling = value)
-            else -> return
-        }
+        if (name != "dictationSpelling") return
+        val edited = current(id).copy(spelling = value)
         // Сохраняем флаг вместе с полями, иначе очистка последней строки
         // в старом профиле при следующем чтении вернёт начальное правило.
         write(fields(id, edited))
@@ -75,9 +81,9 @@ internal class DictionaryStore(
 
     fun signIn(id: String) {
         val guest = current(null)
-        if (guest == DictationDictionary("", "").forEditing()) return
+        if (guest == DictationDictionary("").forEditing()) return
         val merged = guest.merge(current(id), null)
-        write(fields(id, merged) + mapOf("dictationHints" to null, "dictationSpelling" to null, "builtinsEnabled" to null))
+        write(fields(id, merged) + mapOf("dictationSpelling" to null, "builtinsEnabled" to null))
     }
 
     fun base(id: String) = read(key("dictionaryBase", id))?.let { DictionaryRevision.read(JSONObject(it)) }

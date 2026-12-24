@@ -46,7 +46,7 @@ if (args is ["serve", string resources, string models, string audio])
     var dictionaryFile = Environment.GetEnvironmentVariable("AUDIO2TXT_TEST_DICTIONARY");
     var dictionary = string.IsNullOrEmpty(dictionaryFile) ? null : new TranscriptionDictionary(
         JsonSerializer.Deserialize<Settings>(File.ReadAllText(dictionaryFile), Library.Json)!);
-    using var jobs = new NativeInference(resources, models, dictionary?.Hotwords ?? "");
+    using var jobs = new NativeInference(resources, models);
     while (await Console.In.ReadLineAsync() is { Length: > 0 } line)
     {
         using var request = JsonDocument.Parse(line);
@@ -117,7 +117,7 @@ var temporary = Directory.CreateTempSubdirectory("Audio2TXT-tests-");
 try
 {
     SelfTest.Run(null);
-    Console.WriteLine("OK dictionary hints, spelling, speaker boundaries and cloud payload");
+    Console.WriteLine("OK dictionary migration, spelling, speaker boundaries and cloud payload");
     Console.WriteLine("OK touch tap, vertical scroll, partial and full left swipe, reversal and right swipe");
     await CardSyncCheck.Run(Path.Combine(temporary.FullName, "cards"));
     await ParityCheck.Run(Path.Combine(temporary.FullName, "parity"));

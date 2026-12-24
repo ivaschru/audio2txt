@@ -28,7 +28,7 @@ class DictionarySmoke {
 
     @Test fun voiceInputAndLocalTranscriptionDoNotRequireAnAccount() = runBlocking {
         // Отдельная синтетическая фраза проходит и через путь IME без
-        // файловой записи, и через обычный движок без подсказок.
+        // файловой записи, и через обычный движок.
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as AudioApp
         val fixture = File(app.cacheDir,"dictionary-smoke")
         val audio = File(fixture,"check.wav")
@@ -36,7 +36,7 @@ class DictionarySmoke {
         assumeTrue(audio.isFile && models.ready(true))
         val before = app.library.items
         val engine = LocalEngine(app,models)
-        val dictionary = DictationDictionary("","диктовки = ДИКТОВКИ")
+        val dictionary = DictationDictionary("диктовки = ДИКТОВКИ")
         val text = engine.dictate(audio.readBytes(),dictionary)
         assertTrue("Диктовка и замены",text.contains("ДИКТОВКИ"))
         assertTrue("Диктовка не создаёт запись",before === app.library.items)
@@ -45,7 +45,7 @@ class DictionarySmoke {
         assertTrue("Нет времени",result.duration > 0)
     }
 
-    @Test fun recognizesHintsThroughThePackagedEngine() = runBlocking {
+    @Test fun appliesSpellingThroughThePackagedEngine() = runBlocking {
         // A separate QA harness supplies a synthetic phrase and the four
         // verified model files. Keep these out of the APK and user library.
         val app = InstrumentationRegistry.getInstrumentation().targetContext
@@ -53,14 +53,18 @@ class DictionarySmoke {
         val audio = File(fixture, "trelio.wav")
         val models = Models(File(fixture, "model"))
         assumeTrue(audio.isFile && models.ready(false))
-        val dictionary = DictationDictionary("Трелио", "трелио = Трелио")
+        val raw = DictationDictionary("", false)
         val engine = LocalEngine(app, models)
         // Одна и та же запись проходит как диктовка и как обычный файл.
         // Если тестовый комплект включает Nemotron, проверяем и разделение.
         suspend fun checkText(speakers: Boolean, dictation: Boolean) {
+            // Сначала берём реальное слово модели для этой записи.
+            // Проверяем применение правила независимо от варианта транскрипции.
+            val original = engine.run(audio, speakers, dictation, raw) { _, _ -> }
+            val word = Regex("[А-Яа-яЁё]+").find(original.document.cues.joinToString(" ") { it.text })!!.value
+            val dictionary = raw.copy(spelling = "$word = TestWord")
             val result = engine.run(audio, speakers, dictation, dictionary) { _, _ -> }
-            val text = result.document.cues.joinToString(" ") { it.text }
-            assertTrue("Подсказка не сработала: $text", Regex("\\bТрелио\\b").containsMatchIn(text))
+            assertTrue(result.document.cues.any { "TestWord" in it.text })
         }
         checkText(false, true)
         checkText(false, false)

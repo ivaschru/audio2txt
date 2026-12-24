@@ -40,7 +40,6 @@ struct DictationSettings: Codable, Equatable {
     }
     var retention = DictationRetention.minute
     // Optional fields keep saved shortcuts readable when upgrading.
-    var dictionaryHints: String?
     var dictionarySpelling: String?
 
     static let key = "dictationSettings"
@@ -48,6 +47,13 @@ struct DictationSettings: Codable, Equatable {
     static func load(from defaults: UserDefaults = .standard) -> Self {
         guard let data = defaults.data(forKey: key),
               let saved = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
+        // До перехода к общему словарю подсказки лежали рядом с быстрыми
+        // клавишами. Сохраняем все остальные поля, включая старые замены.
+        if var fields = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           fields.removeValue(forKey: "dictionaryHints") != nil,
+           let clean = try? JSONSerialization.data(withJSONObject: fields) {
+            defaults.set(clean, forKey: key)
+        }
         return saved
     }
 }
@@ -56,7 +62,7 @@ extension TranscriptionDictionary {
     // Reuse the saved editor values even when the dictation shortcut is off.
     static var legacy: Self {
         let settings = DictationSettings.load()
-        return Self(hints: settings.dictionaryHints ?? "", spelling: settings.dictionarySpelling ?? "")
+        return Self(spelling: settings.dictionarySpelling ?? "")
     }
 }
 
@@ -326,7 +332,7 @@ final class Dictation: ObservableObject {
                 }
                 self.phase = .listening
                 self.paste.prepareActiveEditor()
-                worker.warm(hints: terms.hints, spelling: terms.spelling, smart: session.formatDictation) { [weak self, weak session] result in
+                worker.warm(spelling: terms.spelling, smart: session.formatDictation) { [weak self, weak session] result in
                     guard let self, let session, self.session === session else { return }
                     if case .failure(let error) = result { self.fail(error.localizedDescription) }
                 }

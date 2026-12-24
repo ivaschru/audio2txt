@@ -181,12 +181,12 @@ data class InitialSync(val title: String, val text: Transcript?, val deleted: Lo
 
 // Отдельный снимок для каждого задания. Старый индекс с одним jobs
 // можно открыть как раньше, без разрешения на автоматическое списание.
-data class CloudStart(val job: String, val hints: String, val spelling: String, val builtins: Boolean,
+data class CloudStart(val job: String, val spelling: String, val builtins: Boolean,
                       val card: String? = null, val preview: Boolean = false) {
-    internal fun dictionary() = DictationDictionary(hints,spelling,builtins)
+    internal fun dictionary() = DictationDictionary(spelling,builtins)
     fun json() = dictionary().json().put("job",job).put("card",card).put("preview",preview)
     companion object {
-        fun read(o: JSONObject) = CloudStart(o.getString("job"),o.getString("hints"),
+        fun read(o: JSONObject) = CloudStart(o.getString("job"),
             o.getString("spelling"),o.getBoolean("builtinsEnabled"),
             o.stringOrNull("card"),o.optBoolean("preview"))
     }
@@ -431,6 +431,17 @@ class Library(private val root: File) {
         if (index.isFile) {
             val state = JSONObject(index.readText())
             val rows = state.getJSONArray("items")
+            // Убираем старое поле из сохранённых запросов до возобновления
+            // загрузок. Не пересобираем индекс через Recording, чтобы сохранить
+            // остальные поля и незавершённые операции без изменений.
+            var changed = false
+            for (i in 0 until rows.length()) {
+                val starts = rows.getJSONObject(i).optJSONObject("cloudStarts") ?: continue
+                for (id in starts.keys()) {
+                    if (starts.getJSONObject(id).remove("hints") != null) changed = true
+                }
+            }
+            if (changed) index.atomicBytes(state.toString().toByteArray())
             items = rows.list { Recording.read(rows.getJSONObject(it)) }
             // У библиотек предыдущей версии нет отметок. Первый запрос
             // поэтому получит полный список с актуальными версиями.

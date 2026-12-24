@@ -1355,10 +1355,6 @@ struct SettingsView: View {
     private var dictionarySettings: some View {
         @Bindable var dictionary = model.dictionary
         return VStack(alignment: .leading, spacing: 16) {
-            dictionaryEditor("Подсказки",
-                             "Помогают распознать имена и термины, но не гарантируют написание. По одной подсказке на строку.",
-                             value: $dictionary.hints)
-            Divider()
             dictionaryEditor("Точное написание",
                              "По одной замене на строку. Например, пул реквест = pull request.",
                              value: $dictionary.spelling)

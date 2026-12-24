@@ -214,9 +214,9 @@ enum IntegrationSmoke {
         precondition(AudioRetention.defaultDays == 365)
         let starter = TranscriptionDictionary.empty.forEditing
         precondition(starter.spelling == "фипо = Fippo" && !starter.builtinsEnabled)
-        let deleted = TranscriptionDictionary(hints: "", spelling: "", builtinsEnabled: false)
+        let deleted = TranscriptionDictionary(spelling: "", builtinsEnabled: false)
         precondition(deleted.forEditing == deleted)
-        precondition(TranscriptionDictionary(hints: "", spelling: "ФИПО → Свой").forEditing.spelling == "ФИПО → Свой")
+        precondition(TranscriptionDictionary(spelling: "ФИПО → Свой").forEditing.spelling == "ФИПО → Свой")
         try! "PASS".write(to: URL.documentsDirectory.appending(path: "account-smoke.txt"), atomically: true, encoding: .utf8)
     }
 
@@ -537,7 +537,7 @@ enum DictationSmoke {
                         catch { report.errors["cleanup-\(name)"] = error.localizedDescription }
                     }
                     let dictionary = name == "dictionary"
-                        ? TranscriptionDictionary(hints: "Трелио", spelling: "трелио = Трелио")
+                        ? TranscriptionDictionary(spelling: "трелио = Трелио")
                         : .empty
                     let dictation = try await LocalEngine.transcribe(source, models: models, speakers: false,
                         dictation: true, dictionary: dictionary) { _, _ in }

@@ -136,8 +136,8 @@ class AccountSyncTest {
 
     @Test fun starterIsEditableAndClearingItSurvivesSignInAndSync() {
         val legacy = DictionaryRevision.read(obj("revision" to 4, "hints" to "", "spelling" to "")).value
-        val starter = DictationDictionary("", "фипо = Fippo", false)
-        val deleted = DictationDictionary("", "", false)
+        val starter = DictationDictionary("фипо = Fippo", false)
+        val deleted = DictationDictionary("", false)
         assertEquals(starter, legacy.forEditing())
         assertEquals("ФИПО → Своё", legacy.copy(spelling = "ФИПО → Своё").forEditing().spelling)
         assertEquals(deleted, deleted.merge(legacy, null))
@@ -153,16 +153,16 @@ class AccountSyncTest {
         store.signIn("b")
         assertEquals(deleted, store.current("a"))
         assertEquals(starter, store.current("b"))
-        // Пока сервер сохранял подсказки, пользователь успел удалить строку.
+        // Пока сервер сохранял словарь, пользователь успел удалить строку.
         store.edit("b","dictationSpelling","")
-        val saved = DictionaryRevision(5,legacy.copy(hints = "Вера"))
+        val saved = DictionaryRevision(5,legacy)
         store.accept("b",starter,saved)
         assertEquals(saved,store.base("b"))
-        assertEquals(deleted.copy(hints = "Вера"),store.current("b"))
+        assertEquals(deleted,store.current("b"))
     }
 
     @Test fun concurrentRulesWithSameSourceKeepCabinetOrderAndApplyFirstMatch() {
-        val base = DictationDictionary("", "фипо = Старое")
+        val base = DictationDictionary("фипо = Старое")
         val here = base.copy(spelling = "фипо = Локальное")
         val there = base.copy(spelling = "фипо = Облачное")
         val document = Transcript(emptyMap(), listOf(Cue(0, 1000, null, "ФИПО.")))
@@ -178,31 +178,39 @@ class AccountSyncTest {
         val store = DictionaryStore(data::get) { changes ->
             for ((k,v) in changes) if (v == null) data.remove(k) else data[k] = v
         }
-        store.edit(null,"dictationHints","Анна")
+        data["dictationHints"] = "Анна"
+        data["dictationHints.b"] = "Вера"
+        data["dictionaryBase.b"] = obj("revision" to 4, "hints" to "Анна", "spelling" to "мак = Mac").toString()
+        store.removeLegacyHints(data.keys)
+        assertEquals(setOf("dictionaryBase.b"),data.keys)
+        assertFalse(JSONObject(data.getValue("dictionaryBase.b")).has("hints"))
+        assertEquals(DictionaryRevision(4,DictationDictionary("мак = Mac")),store.base("b"))
+        val starter = "фипо = Fippo"
+        store.edit(null,"dictationSpelling","$starter\nанна = Анна")
         store.signIn("a")
         store.signIn("b")
-        assertTrue(store.current(null).hints.isEmpty())
-        assertTrue(store.current("b").hints.isEmpty())
+        assertEquals(starter,store.current(null).spelling)
+        assertEquals(starter,store.current("b").spelling)
         val sent = store.current("a")
         MockWebServer().use { server ->
-            server.reply(DictionaryRevision(1,DictationDictionary("Боб","")).json())
-            server.reply(DictionaryRevision(2,DictationDictionary("Боб","фипо = Fippo")).json(),409)
-            server.reply(DictionaryRevision(3,DictationDictionary("Боб\nАнна","фипо = Fippo",false)).json())
+            val merged = "$starter\nбоб = Боб\nанна = Анна"
+            server.reply(DictionaryRevision(1,DictationDictionary("")).json().put("hints","Боб"))
+            server.reply(DictionaryRevision(2,DictationDictionary("$starter\nбоб = Боб",false)).json(),409)
+            server.reply(DictionaryRevision(3,DictationDictionary(merged,false)).json())
             val saved = server.api().synchronizeDictionary(user,sent,null)!!
-            store.edit("a","dictationHints","Анна\nВера")
+            store.edit("a","dictationSpelling",sent.spelling + "\nвера = Вера")
             store.accept("a",sent,saved)
-            assertEquals("Боб\nАнна\nВера",store.current("a").hints)
-            assertEquals("фипо = Fippo",store.current("a").spelling)
+            assertEquals("$merged\nвера = Вера",store.current("a").spelling)
             assertEquals(saved,store.base("a"))
-            assertNull(store.base("b"))
+            assertEquals(4L,store.base("b")?.revision)
             assertEquals("/api/v1/macos/dictionary",server.takeRequest().path)
             assertEquals("POST",server.takeRequest().method)
             val last = JSONObject(server.takeRequest().body.readUtf8())
             assertEquals(2,last.getInt("revision"))
-            assertEquals("Боб\nАнна",last.getString("hints"))
-            assertEquals("фипо = Fippo",last.getString("spelling"))
+            assertFalse(last.has("hints"))
+            assertEquals(merged,last.getString("spelling"))
             assertFalse(last.getBoolean("builtinsEnabled"))
-            val removed = DictationDictionary("Боб","",false)
+            val removed = DictationDictionary("",false)
             assertEquals(removed,removed.merge(saved.value,saved.value))
         }
     }

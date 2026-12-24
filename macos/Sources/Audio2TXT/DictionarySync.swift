@@ -5,13 +5,11 @@ import Observation
 // Retain that copy as well as local edits, including across offline launches.
 struct DictionaryRevision: Codable, Equatable {
     let revision: Int
-    let hints: String
     let spelling: String
     let builtinsEnabled: Bool
 
     init(_ dictionary: TranscriptionDictionary, revision: Int) {
         self.revision = revision
-        hints = dictionary.hints
         spelling = dictionary.spelling
         builtinsEnabled = dictionary.builtinsEnabled
     }
@@ -24,7 +22,7 @@ struct DictionaryRevision: Codable, Equatable {
     }
 
     var value: TranscriptionDictionary {
-        .init(hints: hints, spelling: spelling, builtinsEnabled: builtinsEnabled)
+        .init(spelling: spelling, builtinsEnabled: builtinsEnabled)
     }
 }
 
@@ -56,8 +54,7 @@ extension TranscriptionDictionary {
         // Resolve the switch independently of the two text fields. On first
         // sync the base is enabled, so either side's opt-out survives. Later
         // either side can re-enable it relative to the shared revision.
-        return Self(hints: merge(hints, remote.hints, base.hints),
-                    spelling: merge(spelling, remote.spelling, base.spelling),
+        return Self(spelling: merge(spelling, remote.spelling, base.spelling),
                     builtinsEnabled: builtinsEnabled == base.builtinsEnabled ? remote.builtinsEnabled : builtinsEnabled)
     }
 }
@@ -84,16 +81,34 @@ final class DictionarySync {
     private var automatic = false
     private(set) var status = ""
 
-    init(defaults: UserDefaults = .standard) { self.defaults = defaults }
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        // Удаляем старые подсказки у всех сохранённых аккаунтов, в том
+        // числе у тех, которые сейчас не активны. Ревизии и локальные
+        // правки сохраняем отдельно, чтобы не потерять офлайн-изменения.
+        defaults.removeObject(forKey: "dictationHints")
+        for (key, value) in defaults.dictionaryRepresentation()
+        where key.hasPrefix("transcriptionDictionary.account.") || key == "transcriptionDictionary.guest" {
+            guard let data = value as? Data,
+                  var fields = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+            var changed = false
+            for part in ["local", "base"] {
+                if var dictionary = fields[part] as? [String: Any],
+                   dictionary.removeValue(forKey: "hints") != nil {
+                    fields[part] = dictionary
+                    changed = true
+                }
+            }
+            if changed, let clean = try? JSONSerialization.data(withJSONObject: fields) {
+                defaults.set(clean, forKey: key)
+            }
+        }
+    }
 
     var value: TranscriptionDictionary { snapshot.local }
-    var hints: String {
-        get { value.hints }
-        set { edit(.init(hints: newValue, spelling: value.spelling, builtinsEnabled: value.builtinsEnabled)) }
-    }
     var spelling: String {
         get { value.spelling }
-        set { edit(.init(hints: value.hints, spelling: newValue, builtinsEnabled: value.builtinsEnabled)) }
+        set { edit(.init(spelling: newValue, builtinsEnabled: value.builtinsEnabled)) }
     }
 
     private func key(_ id: String?) -> String {

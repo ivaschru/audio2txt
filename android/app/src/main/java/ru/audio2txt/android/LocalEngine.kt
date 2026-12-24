@@ -97,23 +97,12 @@ class LocalEngine(private val app: Context, private val models: Models) {
 
     private suspend fun recognize(file: File?, phrase: ByteArray?, speakers: Boolean, dictation: Boolean,
                                   dictionary: DictationDictionary, report: Progress): Recognized {
-        // Подсказки выбирают декодер независимо от режима. При наличии только
-        // правил написания оставляем обычный WASM, включая обработку наложений.
-        val hotwords = dictionary.hotwords
-        val native = if (hotwords.isNotEmpty()) NativeDictation(app, models, hotwords) else null
-        try {
-            // Декодер получает нормализованные слова, а склейке нужен исходный
-            // регистр имён. Передаём его строкой JSON только при диктовке.
-            val hints = if (dictation) ",${JSONObject.quote(dictionary.hints)}" else ""
-            val command = "window.runAudio2TXT($speakers,$dictation,${native != null}$hints)"
-            return execute(file, command, report, native = native, phrase = phrase) { msg ->
-                val doc = msg.getJSONObject("document")
-                // Замены выполняются на потоке моста один раз после сборки
-                // всех фрагментов, когда уже известны границы говорящих.
-                Recognized(dictionary.apply(Transcript.read(doc), diarized = speakers && !dictation), doc.getLong("duration_ms"))
-            }
-        } finally {
-            if (native != null) withContext(NonCancellable + Dispatchers.IO) { native.close() }
+        // Во всех режимах используется один распознаватель. Заменяем
+        // слова один раз после склейки и определения границ говорящих.
+        val command = "window.runAudio2TXT($speakers,$dictation)"
+        return execute(file, command, report, phrase = phrase) { msg ->
+            val doc = msg.getJSONObject("document")
+            Recognized(dictionary.apply(Transcript.read(doc), diarized = speakers && !dictation), doc.getLong("duration_ms"))
         }
     }
 
@@ -129,7 +118,7 @@ class LocalEngine(private val app: Context, private val models: Models) {
     }
 
     private suspend fun <T> execute(file: File?, script: String, report: Progress,
-                                    pcm: OutputStream? = null, native: NativeDictation? = null,
+                                    pcm: OutputStream? = null,
                                     phrase: ByteArray? = null,
                                     readResult: (JSONObject) -> T) =
         withContext(Dispatchers.Main.immediate) {
@@ -156,15 +145,6 @@ class LocalEngine(private val app: Context, private val models: Models) {
             })
             web.addJavascriptInterface(object {
                 @JavascriptInterface fun cleaned() { cleaned.complete(Unit) }
-
-                @JavascriptInterface fun recognizeSpeech(samples: String): String {
-                    return try {
-                        check(result.isActive)
-                        obj("result" to checkNotNull(native).recognize(samples)).toString()
-                    } catch (_: Exception) {
-                        obj("error" to "Не удалось распознать речь с подсказками.").toString()
-                    }
-                }
 
                 // Invoked on the private Java bridge thread. Parse large
                 // documents here, touching WebView only on the main looper.

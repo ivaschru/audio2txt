@@ -2,7 +2,7 @@
 const button = document.querySelector("#speak");
 const label = document.querySelector("#label");
 const notify = (type, text = "") => window.webkit.messageHandlers.phrase.postMessage({type, text});
-let current, worker, loadedHints;
+let current, worker;
 
 // Keep one local GigaAM worker while the same panel is visible. Cancelling
 // an active decode terminates the worker, so it cannot answer a later tap.
@@ -38,10 +38,9 @@ function preload() {
   if (worker || document.hidden) return;
   const instance = new Worker("/audio/local-assets/phrase.js");
   worker = instance;
-  loadedHints = undefined;
   function failed(reason) {
     if (worker !== instance) return;
-    if (loadedHints !== undefined && current) {
+    if (current) {
       fail(current, "failed", reason);
     } else {
       instance.terminate();
@@ -63,18 +62,10 @@ function preload() {
     }
   };
 }
-function prepare(job, hints, caseHints = hints) {
-  if (job !== current) return;
-  if (worker && loadedHints === caseHints) return;
-  // После инициализации словарь зашит в распознаватель. Если он
-  // изменился, старый worker больше не подходит для следующей фразы.
-  if (worker && loadedHints !== undefined) {
-    worker.terminate();
-    worker = null;
-  }
-  preload();
-  loadedHints = caseHints;
-  worker.postMessage({hints, caseHints});
+// Модель общая для всех фраз. Снимок замен остаётся в расширении
+// клавиатуры, в worker передаются только границы блоков и звук.
+function prepare(job) {
+  if (job === current) preload();
 }
 async function decode(job, blob) {
   if (job !== current) return;
@@ -149,7 +140,7 @@ async function start(press) {
     button.className = "active";
     // Read the snapshot only after permission. Do not expose the original
     // input field, account or spelling rules to the web content process.
-    job.ready = notify("listening").then(({hotwords, hints}) => prepare(job, hotwords, hints))
+    job.ready = notify("listening").then(() => prepare(job))
       .catch(error => fail(job, "failed", String(error)));
   } catch (error) {
     fail(job, error.name === "NotAllowedError" ? "denied" : "unavailable");

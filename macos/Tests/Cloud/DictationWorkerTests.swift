@@ -38,7 +38,7 @@ final class DictationWorkerTests: XCTestCase {
         let first = expectation(description: "Прервано ожидание ответа")
         let stale = expectation(description: "Отменён отложенный прогрев")
         let next = expectation(description: "Новая сессия получила только свой ответ")
-        worker.warm(hints: "", spelling: "", smart: false) { result in
+        worker.warm(spelling: "", smart: false) { result in
             if case .failure(let error) = result { XCTFail(error.localizedDescription) }
         }
         worker.recognize(chunk) { result in
@@ -50,14 +50,14 @@ final class DictationWorkerTests: XCTestCase {
             if ContinuousClock.now >= deadline { return XCTFail("Декодер не получил блок") }
             try await Task.sleep(for: .milliseconds(10))
         }
-        worker.warm(hints: "", spelling: "", smart: false) { result in
+        worker.warm(spelling: "", smart: false) { result in
             guard case .failure(is CancellationError) = result else {
                 return XCTFail("При отмене был запущен старый прогрев")
             }
             stale.fulfill()
         }
         worker.abort()
-        worker.warm(hints: "", spelling: "", smart: false) { result in
+        worker.warm(spelling: "", smart: false) { result in
             if case .failure(let error) = result { XCTFail(error.localizedDescription) }
         }
         worker.recognize(chunk) { result in

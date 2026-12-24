@@ -266,8 +266,17 @@ internal sealed partial class Library
                 cursors = rows.GetProperty("cursors").Deserialize<Dictionary<string, string>>(Json)!;
                 rows = rows.GetProperty("items");
             }
+            // Удаляем устаревшие поля только в снимках запуска. Сама
+            // расшифровка может содержать слово hints или персональные имена.
+            bool rewriteIndex = false;
             foreach (var row in rows.EnumerateArray())
             {
+                static bool LegacyStart(JsonElement link) =>
+                    link.TryGetProperty("pendingStart", out var start) && start.ValueKind == JsonValueKind.Object &&
+                    start.TryGetProperty("hints", out _);
+                rewriteIndex |= row.TryGetProperty("links", out var links)
+                    ? links.EnumerateObject().Any(link => LegacyStart(link.Value))
+                    : LegacyStart(row);
                 var recording = row.Deserialize<Recording>(Json)!;
                 // 0.1.0 stored a single link on the recording itself. Preserve
                 // its owner, job, cached document and pending-delete flags.
@@ -284,8 +293,24 @@ internal sealed partial class Library
                     recording.LocalOwner = recording.Links.Keys.Single();
                 Items.Add(recording);
             }
+            if (rewriteIndex) Save();
         }
-        Preferences = Read<Settings>(Path.Combine(Root, "settings.json")) ?? new Settings();
+        var settingsPath = Path.Combine(Root, "settings.json");
+        Preferences = new Settings();
+        if (File.Exists(settingsPath))
+        {
+            // System.Text.Json пропускает поля старого формата. Только при
+            // их наличии атомарно заменяем файл, включая неактивные профили.
+            using var settings = JsonDocument.Parse(File.ReadAllBytes(settingsPath));
+            var rootSettings = settings.RootElement;
+            Preferences = rootSettings.Deserialize<Settings>(Json)!;
+            if (rootSettings.TryGetProperty("dictationHints", out _) ||
+                (rootSettings.TryGetProperty("dictionaries", out var profiles) &&
+                 profiles.EnumerateObject().Any(profile => profile.Value.TryGetProperty("hints", out _) ||
+                    (profile.Value.TryGetProperty("baseline", out var baseline) && baseline.ValueKind == JsonValueKind.Object &&
+                     baseline.TryGetProperty("hints", out _)))))
+                Write(settingsPath, Preferences);
+        }
         // Установщик записывает только явный отказ. Применяем его до
         // создания главного окна и первого события открытия. Сначала
         // сохраняем настройку, чтобы сбой не включил статистику при повторе.

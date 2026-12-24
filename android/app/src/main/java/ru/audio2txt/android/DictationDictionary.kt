@@ -1,17 +1,10 @@
 package ru.audio2txt.android
 
-import java.util.Locale
 import java.util.regex.Pattern
 
 internal data class DictationDictionary(
-    val hints: String, val spelling: String, val builtinsEnabled: Boolean = true
+    val spelling: String, val builtinsEnabled: Boolean = true
 ) {
-    val hotwords: String
-        get() = hints.lowercase(Locale.ROOT).replace(':', ' ').replace('\u0000', ' ')
-            .lineSequence()
-            .map { it.trim().split(whitespace).joinToString(" ") }
-            .filter { it.isNotEmpty() }.distinct().joinToString("\n")
-
     // Только редактируемый профиль получает явную строку. Снимки уже
     // начатых заданий сохраняют старый флаг и прежние правила обработки.
     fun forEditing(): DictationDictionary {
@@ -37,7 +30,7 @@ internal data class DictationDictionary(
         val pairs = rules().sortedByDescending { (source, _) -> source.joinToString(" ").length }.toMutableList()
         // Встроенную замену ставим последней в том же шаблоне. Так при
         // совпадении первым сработает личное правило, а его результат
-        // не станет входом следующей замены. Подсказки Sherpa не меняем.
+        // не станет входом следующей замены.
         if (builtinsEnabled) pairs += listOf("фипо") to "Fippo"
         if (pairs.isEmpty() || transcript.cues.isEmpty()) return transcript
         val alternatives = pairs.joinToString("|") { (source, _) ->
