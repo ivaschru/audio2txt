@@ -98,7 +98,7 @@ take_file "${AUDIO2TXT_PYTHON_IOS:-$cache/python-ios.tar.gz}" \
     https://github.com/beeware/Python-Apple-support/releases/download/3.13-b20/Python-3.13-iOS-support.b20.tar.gz \
     python.tar.gz 817b564fc4cc89be39ae1b165c8e1840efcbbfa3dfdd4e66dc2937319ce229a5
 tar -xzf python.tar.gz Python.xcframework
-python3 -B "$project/../shared/transcription/prepare_editor.py" "$work/Editor" --ort
+python3 -B "$project/../shared/transcription/prepare_editor.py" "$work/Editor"
 cp "$bridge/EditorBridge.h" "$native/include/"
 printf '\nmodule Audio2TXTEditor { header "EditorBridge.h" export * }\n' >> "$native/include/module.modulemap"
 build_slice() {

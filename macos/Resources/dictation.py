@@ -85,12 +85,12 @@ def reply(**fields):
     print(json.dumps(fields, ensure_ascii=False), flush=True)
 
 
-def format_phrase(raw):
+def format_phrase(raw, root):
     # Редактор нужен только после остановки. При отказе модели сохраняем
     # результат GigaAM вместе с точным написанием, не выводя диктовку в лог.
     try:
         from format_phrase import format_phrase as format_local
-        return format_local(raw)
+        return format_local(raw, root / "editor-v11.onnx")
     except Exception:
         return raw
 
@@ -156,7 +156,7 @@ def run(root):
             if trailing:
                 reply(text="")
                 continue
-            text = format_phrase("".join(fragments))
+            text = format_phrase("".join(fragments), root)
             fragments.clear()
         reply(text=text)
 

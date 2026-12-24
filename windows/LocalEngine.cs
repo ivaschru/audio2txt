@@ -20,6 +20,7 @@ internal sealed class LocalEngine(string root)
     private string NumpyManifest => Path.Combine(root, "python", "Lib", "site-packages",
         "numpy-2.2.6.dist-info", "RECORD");
     public bool IsReady => models.IsReady;
+    public bool EditorReady => models.EditorReady;
     public bool DictationReady => IsReady && File.Exists(Python) && File.Exists(NumpyManifest);
     public event Action<EngineProgress>? Changed;
 
@@ -33,14 +34,20 @@ internal sealed class LocalEngine(string root)
     public event Action<bool>? ModelDownloadChanged;
     public void CancelModelDownload() => modelCancellation?.Cancel();
 
-    public Task EnsureReadyAsync(bool recheck = false)
+    public async Task EnsureReadyAsync(bool recheck = false, bool includeEditor = false)
     {
-        if (modelDownload is { IsCompleted: false }) return modelDownload;
-        if (!recheck && IsReady) return Task.CompletedTask;
-        return modelDownload = DownloadModelsAsync(recheck);
+        if (modelDownload is { IsCompleted: false } active)
+        {
+            await active;
+            // Запрос диктовки мог присоединиться к загрузке обычной записи.
+            // После её отмены await бросит исключение и новой попытки не будет.
+            if (!includeEditor || EditorReady) return;
+        }
+        if (!recheck && IsReady && (!includeEditor || EditorReady)) return;
+        await (modelDownload = DownloadModelsAsync(recheck, includeEditor));
     }
 
-    private async Task DownloadModelsAsync(bool recheck)
+    private async Task DownloadModelsAsync(bool recheck, bool includeEditor)
     {
         using var attempt = new CancellationTokenSource();
         modelCancellation = attempt;
@@ -53,7 +60,7 @@ internal sealed class LocalEngine(string root)
                 // полосу на экран после отмены или начала другой попытки.
                 if (attempt == modelCancellation && !attempt.IsCancellationRequested) Changed?.Invoke(p);
             });
-            await models.EnsureAsync(progress, recheck, attempt.Token);
+            await models.EnsureAsync(progress, recheck, attempt.Token, includeEditor);
             attempt.Token.ThrowIfCancellationRequested();
         }
         catch (Exception ex) when (attempt.IsCancellationRequested)
@@ -71,9 +78,9 @@ internal sealed class LocalEngine(string root)
     // Only the resident dictation process needs Python. A Windows user
     // transcribing recordings can work without a Python or uv installation.
 
-    public async Task EnsureDictationAsync()
+    public async Task EnsureDictationAsync(bool includeEditor)
     {
-        await EnsureReadyAsync();
+        await EnsureReadyAsync(includeEditor: includeEditor);
         await setup.WaitAsync();
         try
         {

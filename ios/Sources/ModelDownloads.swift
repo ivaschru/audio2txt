@@ -25,6 +25,8 @@ final class ModelDownloads: NSObject, @preconcurrency URLSessionDownloadDelegate
         let includeSpeakers: Bool
         let hashes: Set<String>
         var mirrors: Set<String> = []
+        // Старую фоновую загрузку восстанавливаем без добавления редактора.
+        var includeEditor: Bool?
     }
 
     // Пока приложение приостановлено, сетью и повтором после временных
@@ -77,18 +79,18 @@ final class ModelDownloads: NSObject, @preconcurrency URLSessionDownloadDelegate
 
     // Вызов только при явном нажатии «Скачать». Отказ или задержка ответа
     // на системный запрос не блокируют загрузку и не мешают отмене.
-    func start(includeSpeakers: Bool, completion: @escaping (Bool) -> Void) {
+    func start(includeSpeakers: Bool, includeEditor: Bool = false, completion: @escaping (Bool) -> Void) {
         guard plan == nil else { completion(false); return }
         self.completion = completion
         do {
-            let files = try store.transfers(includeSpeakers: includeSpeakers).filter { !$0.installed }
+            let files = try store.transfers(includeSpeakers: includeSpeakers, includeEditor: includeEditor).filter { !$0.installed }
             guard !files.isEmpty else { finish(success: true); return }
             var root = store.root
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
             try root.setResourceValues(values)
-            let new = Plan(id: UUID(), includeSpeakers: includeSpeakers, hashes: Set(files.map(\.sha256)))
+            let new = Plan(id: UUID(), includeSpeakers: includeSpeakers, hashes: Set(files.map(\.sha256)), includeEditor: includeEditor)
             try save(new)
             try prepare(files, for: new)
             enqueueMissing()
@@ -111,12 +113,12 @@ final class ModelDownloads: NSObject, @preconcurrency URLSessionDownloadDelegate
         guard plan == nil, FileManager.default.fileExists(atPath: manifest.path) else { return }
         do {
             let saved = try JSONDecoder().decode(Plan.self, from: Data(contentsOf: manifest))
-            let files = try store.transfers(includeSpeakers: saved.includeSpeakers)
+            let files = try store.transfers(includeSpeakers: saved.includeSpeakers, includeEditor: saved.includeEditor == true)
             // После обновления устройства могли измениться сами веса. Берём
             // текущий набор вместе с уже готовой частью исходной загрузки.
             let selected = files.filter { saved.hashes.contains($0.sha256) || !$0.installed }
             let current = Plan(id: saved.id, includeSpeakers: saved.includeSpeakers,
-                               hashes: Set(selected.map(\.sha256)), mirrors: saved.mirrors)
+                               hashes: Set(selected.map(\.sha256)), mirrors: saved.mirrors, includeEditor: saved.includeEditor)
             try save(current)
             waitingForSession = true
             try prepare(selected, for: current)
@@ -162,6 +164,13 @@ final class ModelDownloads: NSObject, @preconcurrency URLSessionDownloadDelegate
         let parts = file.parts(mirrored: mirrored)
         let manager = FileManager.default
         try manager.createDirectory(at: file.staging, withIntermediateDirectories: true)
+        if file.sha256 == PhraseEditor.digest {
+            // Отдельный каталог в App Group лежит вне обычного хранилища моделей.
+            var folder = file.destination.deletingLastPathComponent()
+            var flags = URLResourceValues()
+            flags.isExcludedFromBackup = true
+            try folder.setResourceValues(flags)
+        }
         // При завершении процесса посередине склейки остаётся временный
         // выход. Только атомарно перенесённые части считаем скачанными.
         // При сетевом сбое зеркала сохраняем готовые части основного
@@ -304,7 +313,8 @@ final class ModelDownloads: NSObject, @preconcurrency URLSessionDownloadDelegate
 
     private func checkForCompletion() {
         guard let plan, pending.isEmpty, checks.isEmpty, !waitingForSession else { return }
-        guard store.hasRecognition, !plan.includeSpeakers || store.hasSpeakers else {
+        guard store.hasRecognition, !plan.includeSpeakers || store.hasSpeakers,
+              plan.includeEditor != true || store.hasEditor else {
             finish(error: AppError.message("Не все модели установлены. Повторите загрузку."))
             return
         }
@@ -454,6 +464,16 @@ extension ModelDownloads {
         precondition(test.plan?.hashes == Set([configFile.sha256]))
         test.cancel()
         precondition(store.hasRecognition && separator.installed)
+        // Обновление поверх готового GigaAM загружает только редактор.
+        // Незавершённая разметка говорящих не входит в эту попытку.
+        let dictation = try store.transfers(includeSpeakers: false, includeEditor: true)
+        let editor = dictation.first { $0.sha256 == PhraseEditor.digest }!
+        test.start(includeSpeakers: false, includeEditor: true) { results.append($0) }
+        precondition(test.plan?.hashes == Set([editor.sha256]) && activity?.totalBytes == editor.size)
+        test.cancel()
+        precondition(store.hasRecognition && !store.hasEditor)
+        try markInstalled(editor)
+        precondition(store.hasEditor && dictation.allSatisfy(\.installed))
     }
 }
 #endif

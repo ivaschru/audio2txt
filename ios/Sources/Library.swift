@@ -240,6 +240,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
     private var textSync: TextSyncPreferences?
     private(set) var modelActivity: ModelActivity?
     private(set) var modelsReady = false
+    private(set) var editorReady = false
     private(set) var missingSpeakerModels: [String] = []
     var speakerModelReady: Bool { missingSpeakerModels.isEmpty }
     // Активный запрос отмечен в running. Когда он завершился, его цена
@@ -1035,6 +1036,7 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
 
     func refreshModels() {
         modelsReady = models.hasRecognition
+        editorReady = models.hasEditor
         missingSpeakerModels = models.missingSpeakerModels
         if modelsReady, let channel = DictationChannel.shared {
             // Failed sharing still leaves native dictation usable. The panel
@@ -1048,11 +1050,11 @@ final class Library: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
     }
 
     @discardableResult
-    func downloadModels(includeSpeakers: Bool = true) async -> Bool {
+    func downloadModels(includeSpeakers: Bool = true, includeEditor: Bool = false) async -> Bool {
         // Только исходное нажатие в живой карточке ждёт разрешения на
         // расшифровку. Восстановление после перезапуска ставит только модели.
         await withCheckedContinuation { done in
-            ModelDownloads.shared.start(includeSpeakers: includeSpeakers) { installed in
+            ModelDownloads.shared.start(includeSpeakers: includeSpeakers, includeEditor: includeEditor) { installed in
                 done.resume(returning: installed)
             }
         }

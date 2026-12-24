@@ -31,9 +31,14 @@ struct ModelStore: Sendable {
     )
 
     let root: URL
-    init(root: URL = URL.applicationSupportDirectory.appending(path: "Audio2TXT/Models-v1", directoryHint: .isDirectory)) {
-        self.root = root
+    private let editorURL: URL
+    init(root: URL? = nil) {
+        self.root = root ?? URL.applicationSupportDirectory.appending(path: "Audio2TXT/Models-v1", directoryHint: .isDirectory)
+        // Изолированный тестовый каталог не должен обращаться к App Group.
+        editorURL = root?.appending(path: "editor-v11.ort") ?? PhraseEditor.modelURL
     }
+
+    var hasEditor: Bool { ModelTransfer.installed(at: editorURL, sha256: PhraseEditor.digest) }
 
     var hasRecognition: Bool { Self.recognition.allSatisfy { present($0) } }
     // Публикуем только уже проверенный комплект GigaAM одним переименованием.
@@ -98,10 +103,10 @@ struct ModelStore: Sendable {
 
     // Возвращаем также уже установленные файлы. Для новой загрузки они
     // исключаются, для восстановления входят в исходный объём работы.
-    func transfers(includeSpeakers: Bool) throws -> [ModelTransfer] {
+    func transfers(includeSpeakers: Bool, includeEditor: Bool = false) throws -> [ModelTransfer] {
         let sizes = try Self.modelSizes()
         let weights = Self.recognition + (includeSpeakers ? Self.diarization + [Self.separator] : [])
-        return try weights.map { weight in
+        var transfers: [ModelTransfer] = try weights.map { weight in
             guard let size = sizes[weight.sha256] else {
                 throw AppError.message("Неизвестен размер файла \(weight.file).")
             }
@@ -125,5 +130,14 @@ struct ModelStore: Sendable {
             return ModelTransfer(destination: location(weight), sha256: weight.sha256, size: size,
                                  primary: URL(string: urls[0])!, mirror: URL(string: urls[1])!)
         }
+        if includeEditor {
+            guard let size = sizes[PhraseEditor.digest] else { throw AppError.message("Неизвестен размер модели оформления.") }
+            // Публичный файл релиза поддерживает Range. При отказе отдачи
+            // диапазонов тот же источник можно запросить целиком.
+            let url = URL(string: "https://github.com/ivaschru/audio2txt/releases/download/dictation-editor-v11/editor-v11.ort")!
+            transfers.append(ModelTransfer(destination: editorURL, sha256: PhraseEditor.digest,
+                                           size: size, primary: url, mirror: url))
+        }
+        return transfers
     }
 }

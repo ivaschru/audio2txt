@@ -15,6 +15,9 @@ DIAR = "https://huggingface.co/nvidia/Nemotron-3-Diarization/resolve/52a43267273
 # Version this route with the pinned files. The browser has its own lifecycle:
 # its Nemotron ONNX cannot replace the GGUF required by the native engine.
 MODEL_MIRROR = "https://audio2txt.ru/audio/macos-models/v1"
+EDITOR_FILE = "editor-v11.onnx"
+EDITOR_SHA = "36659b9ffb19c156d6cbde4eca712cca0cef170d5c01526efd1ad849b1a80160"
+EDITOR_URL = "https://github.com/ivaschru/audio2txt/releases/download/dictation-editor-v11/editor-v11.onnx"
 ARCHIVES = {
     "arm64": ("aarch64", "2c3a7a719b778daeb14f147e011891f16e4b2ac62388d8b8d8b365cc2eebdf15"),
     "x86_64": ("x86_64", "97e98aa5eb82dffa4f513f26336b5301d792c9fb43f720ac8f9520a0e92ffe3f"),
@@ -131,7 +134,13 @@ def download(url, destination, expected, *, fallback, on_bytes):
         temporary.replace(destination)
 
 
-def setup(root, bundled_uv=None):
+def editor_file(root):
+    # Отдельная операция для уже настроенного Mac. Проверка речи и разметки
+    # здесь не нужна. Файл появится под рабочим именем только после SHA-256.
+    return (EDITOR_URL, root / EDITOR_FILE, EDITOR_SHA, None)
+
+
+def setup(root, bundled_uv=None, selection="speech"):
     root.mkdir(parents=True, exist_ok=True)
     uv = next((p for p in (bundled_uv, shutil.which("uv"), "/opt/homebrew/bin/uv", "/usr/local/bin/uv",
                            str(Path.home() / ".local/bin/uv")) if p and os.access(p, os.X_OK)), None)
@@ -163,6 +172,10 @@ def setup(root, bundled_uv=None):
         separation.mkdir(exist_ok=True)
         files.append((PORTABLE_OVERLAP_URL, separation / "convtasnet_16k.onnx", PORTABLE_OVERLAP_SHA,
                       f"https://audio2txt.ru/audio/local-assets/model/{PORTABLE_OVERLAP_MODEL}/convtasnet_16k.onnx"))
+        # Общий прогресс учитывает все недостающие файлы ровно один раз.
+        # Наличие редактора не участвует в готовности обычной расшифровки.
+        if selection == "dictation":
+            files.append(editor_file(root))
         download_models(files)
         (root / "ready").touch()
         (root / "ready-portable-overlap-v2").touch()
@@ -177,6 +190,8 @@ def setup(root, bundled_uv=None):
         files.append((f"https://github.com/NVIDIA/NeMo-Speech.cpp/releases/download/v0.3.0/{name}",
                       archive, digest, None))
     files.append((f"{DIAR}/{DIAR_FILE}", root / DIAR_FILE, DIAR_SHA, f"{MODEL_MIRROR}/{DIAR_FILE}"))
+    if selection == "dictation":
+        files.append(editor_file(root))
     download_models(files)
     if needs_nemo:
         nemo.mkdir(exist_ok=True)
@@ -243,7 +258,9 @@ def native_transcript(root, audio, *, distinguish_speakers, hotwords=""):
 if __name__ == "__main__":
     try:
         mode, folder, *arguments = sys.argv[1:]
-        if mode == "setup":
+        if mode == "editor":
+            download_models([editor_file(Path(folder))])
+        elif mode == "setup":
             setup(Path(folder), *arguments)
         elif mode == "recognize":
             audio, output, *flags = arguments

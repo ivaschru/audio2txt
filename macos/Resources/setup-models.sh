@@ -12,4 +12,4 @@ export UV_NO_PROGRESS=1
 if [[ ! -x "$root/python/bin/python" ]]; then
     "$uv_bin" --no-config venv --managed-python --python 3.12 "$root/python"
 fi
-exec "$root/python/bin/python" -I "$runner" setup "$root" "$uv_bin"
+exec "$root/python/bin/python" -I "$runner" setup "$root" "$uv_bin" "${4:-speech}"

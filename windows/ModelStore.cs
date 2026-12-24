@@ -36,6 +36,10 @@ internal sealed class ModelStore(string resources, string root)
             Library.Json) ?? throw new InvalidDataException("Нет списка моделей Audio2TXT.");
 
     private readonly ModelFile[] models = Manifest(resources);
+    private ModelFile Editor => JsonSerializer.Deserialize<ModelFile>(
+        File.ReadAllText(Path.Combine(resources, "editor-model.json")), Library.Json)
+        ?? throw new InvalidDataException("Нет описания модели оформления.");
+    public bool EditorReady => File.Exists(Path.Combine(root, Editor.File));
     private string Marker => Path.Combine(root, "ready-portable-overlap-v2.windows");
     private readonly SemaphoreSlim setup = new(1, 1);
     private static readonly HttpClient http = new(new SocketsHttpHandler
@@ -68,23 +72,28 @@ internal sealed class ModelStore(string resources, string root)
     }
 
     public async Task EnsureAsync(IProgress<EngineProgress>? progress, bool recheck = false,
-                                  CancellationToken cancellation = default)
+                                  CancellationToken cancellation = default, bool includeEditor = false)
     {
         await setup.WaitAsync(cancellation).ConfigureAwait(false);
         try
         {
-            if (!recheck && IsReady) return;
+            // Установка редактора поверх готовых моделей не перечитывает
+            // несколько сотен мегабайт GigaAM и разметки говорящих.
+            bool speechReady = IsReady && !recheck;
+            if (speechReady && (!includeEditor || EditorReady)) return;
             Directory.CreateDirectory(root);
             // Исключаем проверенные файлы до первой отрисовки процентов.
             // HTTP-ответ может не сообщить размер, он известен из models.json.
             progress?.Report(new("Проверка моделей", 0));
             var missing = new List<ModelFile>();
-            foreach (var file in models)
+            IEnumerable<ModelFile> requested = speechReady ? Array.Empty<ModelFile>() : models;
+            if (includeEditor) requested = requested.Append(Editor);
+            foreach (var file in requested)
                 if (!await MatchesAsync(Path.Combine(root, file.File), file.Digest, cancellation).ConfigureAwait(false))
                 {
                     // Если отменить повторную проверку до первого запроса,
                     // старый маркер не должен скрыть уже найденную порчу.
-                    File.Delete(Marker);
+                    if (file.Asset != "") File.Delete(Marker);
                     missing.Add(file);
                 }
 
@@ -105,7 +114,7 @@ internal sealed class ModelStore(string resources, string root)
                 {
                     try { await Fetch(model.Primary, partial, model.Digest, Report, cancellation).ConfigureAwait(false); }
                     // Таймаут соединения допускает зеркало, отмена всей загрузки — нет.
-                    catch (Exception ex) when (!cancellation.IsCancellationRequested &&
+                    catch (Exception ex) when (model.Mirror.Length > 0 && !cancellation.IsCancellationRequested &&
                         ex is HttpRequestException or OperationCanceledException or InvalidDataException or HttpIOException)
                     {
                         await Fetch(model.Mirror, partial, model.Digest, Report, cancellation).ConfigureAwait(false);
@@ -117,7 +126,7 @@ internal sealed class ModelStore(string resources, string root)
                 finally { File.Delete(partial); }
             }
             cancellation.ThrowIfCancellationRequested();
-            File.WriteAllText(Marker, "");
+            if (!speechReady) File.WriteAllText(Marker, "");
             progress?.Report(new("Модели загружены", 100));
         }
         finally { setup.Release(); }

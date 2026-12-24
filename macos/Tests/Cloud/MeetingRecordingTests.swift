@@ -199,6 +199,24 @@ final class MeetingRecordingTests: XCTestCase {
         XCTAssertEqual(power.events, [true, false])
     }
 
+    @MainActor
+    func testProbeTracksRightChannelAndClearsSilenceOnDismiss() async throws {
+        let input = Input()
+        var peaks = [Float]()
+        let task = Task {
+            try await MeetingSystemAudio.probe(input: input) { peak in
+                peaks.append(peak)
+                if peaks.count == 1 { try? input.send(at: 0, level: 0, stereo: true, right: 0.5) }
+                if peaks.count == 3 { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+        }
+        do { try await task.value } catch is CancellationError {}
+        XCTAssertEqual(peaks, [0, 0.5, 0])
+        XCTAssertEqual(input.starts, 1)
+        XCTAssertEqual(input.stops, 1)
+        XCTAssertNil(input.receive)
+    }
+
     func testSystemAudioConfigurationAndPermissionErrors() throws {
         let tap = MeetingSystemAudio.description()
         XCTAssertTrue(tap.isPrivate)

@@ -4,6 +4,61 @@ using NAudio.Wave;
 
 namespace Audio2TXT;
 
+// В настройках проверяем тот же WASAPI loopback, что и при записи. Опрос
+// громкости устройства не подтвердил бы, что звук пришёл именно в захват.
+// В файл ничего не пишем. Поток WPF забирает только пик за последний такт.
+internal sealed class SystemAudioProbe : IDisposable
+{
+    private readonly MMDevice endpoint;
+    private readonly WasapiLoopbackCapture capture;
+    private readonly object gate = new();
+    private float peak;
+    private volatile string? failure;
+
+    public SystemAudioProbe()
+    {
+        using var devices = new MMDeviceEnumerator();
+        endpoint = devices.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+        try { capture = new WasapiLoopbackCapture(endpoint); }
+        catch { endpoint.Dispose(); throw; }
+        try
+        {
+            var source = new BufferedWaveProvider(capture.WaveFormat) { ReadFully = false };
+            var samples = source.ToSampleProvider();
+            var buffer = new float[4096];
+            capture.DataAvailable += (_, packet) =>
+            {
+                source.AddSamples(packet.Buffer, 0, packet.BytesRecorded);
+                int count;
+                float high = 0;
+                while ((count = samples.Read(buffer, 0, buffer.Length)) > 0)
+                    for (int i = 0; i < count; i++) high = Math.Max(high, Math.Abs(buffer[i]));
+                lock (gate) peak = Math.Max(peak, high);
+            };
+            capture.RecordingStopped += (_, e) => failure = e.Exception?.Message ?? "Устройство отключено.";
+            capture.StartRecording();
+        }
+        catch { Dispose(); throw; }
+    }
+
+    public string? Failure => failure;
+    public float TakePeak()
+    {
+        lock (gate)
+        {
+            var value = peak;
+            peak = 0;
+            return value;
+        }
+    }
+
+    public void Dispose()
+    {
+        capture.Dispose();
+        endpoint.Dispose();
+    }
+}
+
 internal sealed class AudioCapture
 {
     private readonly MMDeviceEnumerator devices = new();

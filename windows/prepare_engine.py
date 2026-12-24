@@ -69,6 +69,19 @@ def model_manifest(source):
     return rows
 
 
+def editor_manifest():
+    # Граф диктовки и его имя должны совпадать с текущим Python-воркером.
+    # В список ресурсов WebView2 попадают только модели обычных записей.
+    source = (PROJECT.parent / MAC / "offline.py").read_text()
+    editor = {node.targets[0].id: ast.literal_eval(node.value) for node in ast.parse(source).body
+              if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+              and node.targets[0].id in {"EDITOR_FILE", "EDITOR_URL", "EDITOR_SHA"}}
+    digest = editor["EDITOR_SHA"]
+    sizes = json.loads((PROJECT.parent / MAC / "model-sizes.json").read_text())
+    return dict(file=editor["EDITOR_FILE"], asset="", digest=digest, size=sizes[digest],
+                primary=editor["EDITOR_URL"], mirror="")
+
+
 def prepare(destination):
     from windows_graphs import build_graphs
     inputs = source_files()
@@ -76,6 +89,7 @@ def prepare(destination):
     destination.mkdir(parents=True, exist_ok=True)
     (destination / 'models.json').write_text(json.dumps(
         model_manifest(inputs[MAC + 'offline.py']), indent=2) + '\n', encoding='utf-8')
+    (destination / "editor-model.json").write_text(json.dumps(editor_manifest()), encoding="utf-8")
     engine = destination / 'portable-engine'
     worker = destination / 'Dictation'
     worker.mkdir(parents=True, exist_ok=True)

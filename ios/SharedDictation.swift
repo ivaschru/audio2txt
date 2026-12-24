@@ -9,14 +9,28 @@ enum PhraseEditor {
     static var enabled: Bool { preferences?.object(forKey: "smartFormatting") as? Bool ?? true }
     private static let queue = DispatchQueue(label: "ru.audio2txt.phrase", qos: .userInitiated)
 
+    // Приложение загружает граф один раз в App Group. Расширение только
+    // читает проверенный файл, не скачивает и не копирует его при открытии.
+    static let digest = "39ed4bff380acdfd969e484544067296016cfd79fa3c749072bc75ef59039e2f"
+    static var modelURL: URL {
+        let root = DictationChannel.shared?.folder.deletingLastPathComponent() ?? URL.applicationSupportDirectory
+        return root.appending(path: "DictationModels/editor-v11.ort")
+    }
+
     static func apply(_ raw: String, enabled: Bool) async -> String {
         guard enabled, !raw.isEmpty else { return raw }
         return await withCheckedContinuation { continuation in
             queue.async {
-                let output = FormatVoice(raw) ?? raw
-                // У клавиатуры нет гарантированного времени работы между
-                // фразами. Освобождаем сессию и отображение весов сразу.
-                if Bundle.main.bundleURL.pathExtension == "appex" { ReleaseFormatter() }
+                let file = modelURL
+                guard (try? String(contentsOf: file.appendingPathExtension("sha256"), encoding: .utf8)) == digest,
+                      FileManager.default.fileExists(atPath: file.path) else {
+                    continuation.resume(returning: raw)
+                    return
+                }
+                let output = FormatVoice(raw, file.path) ?? raw
+                // В обоих процессах освобождаем отображение весов сразу
+                // после готовой фразы, без фонового таймера.
+                ReleaseFormatter()
                 continuation.resume(returning: output)
             }
         }

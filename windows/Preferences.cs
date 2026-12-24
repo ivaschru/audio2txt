@@ -272,14 +272,27 @@ public partial class MainWindow
             });
             Line("Нажмите кнопку и введите сочетание. Esc отменяет назначение.", true);
             Options("Способ запуска", ["Удерживать", "По нажатию"], prefs.HoldToDictate ? 0 : 1, i => prefs.HoldToDictate = i == 0);
-            Toggle("Умное оформление", prefs.SmartFormatting, enabled => prefs.SmartFormatting = enabled);
+            Toggle("Умное оформление", prefs.SmartFormatting, enabled =>
+            {
+                prefs.SmartFormatting = enabled;
+                ShowSettings(1);
+            });
             Line("После остановки диктовки оформляет списки и абзацы, убирает повторы и исправляет оговорки.", true);
             int[] minutes = [0, 1, 5, 30, -1];
-            Options("Выгружать модель из памяти", ["Сразу", "Через минуту", "Через 5 минут", "Через 30 минут", "Всегда держать"],
+            Options("Выгружать модели диктовки", ["Сразу", "Через минуту", "Через 5 минут", "Через 30 минут", "Всегда держать"],
                 Array.IndexOf(minutes, prefs.DictationUnloadMinutes), i => { prefs.DictationUnloadMinutes = minutes[i]; dictation.Apply(); });
             Line("Диктовка вставляет текст в активное поле. Последний результат можно скопировать из меню Audio2TXT.", true);
             ActionButton("Скопировать последнюю диктовку", (_, _) => dictation.Copy()).IsEnabled = dictation.CanCopy;
-            if (!engine.DictationReady) ActionButton("Подготовить диктовку", async (_, _) => await Prepare(true));
+            bool needsEditor = prefs.SmartFormatting && !engine.EditorReady;
+            if (needsEditor && engine.DictationReady)
+                Line("Пока модель не скачана, диктовка работает без оформления.", true);
+            if (!engine.DictationReady || needsEditor)
+                ActionButton(engine.DictationReady ? "Скачать модель оформления · 118 МБ" : "Подготовить диктовку",
+                    async (_, _) =>
+                    {
+                        await Prepare(true);
+                        if (SettingsView.Content == outer) ShowSettings(1);
+                    });
             ActionButton("Разрешения для записи…", (_, _) => SetupRecording());
         }
         else if (section == 2)
@@ -325,7 +338,7 @@ public partial class MainWindow
         preparing = true;
         try
         {
-            if (voice) await engine.EnsureDictationAsync();
+            if (voice) await engine.EnsureDictationAsync(library.Preferences.SmartFormatting);
             else await engine.EnsureReadyAsync(true);
             Status(voice ? "Диктовка готова." : "Модели проверены.");
         }
@@ -338,14 +351,58 @@ public partial class MainWindow
         var dialog = Dialog("Настроить запись", out var panel);
         var state = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 14) };
         panel.Children.Add(state);
+        var check = new Button { Content = "Проверить звук ПК" };
+        var signal = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 6) };
+        var meter = new ProgressBar { Height = 6, Maximum = 1, Margin = new Thickness(0, 0, 0, 12) };
+        AutomationProperties.SetName(meter, "Уровень звука ПК");
+        panel.Children.Add(check);
+        panel.Children.Add(signal);
+        panel.Children.Add(meter);
+        SystemAudioProbe? probe = null;
+        var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
+        void StopCheck()
+        {
+            timer.Stop();
+            probe?.Dispose();
+            probe = null;
+            meter.Value = 0;
+        }
+        dialog.Closed += (_, _) => StopCheck();
         dialog.Activated += (_, _) =>
         {
             using var devices = new NAudio.CoreAudioApi.MMDeviceEnumerator();
             bool mic = devices.HasDefaultAudioEndpoint(NAudio.CoreAudioApi.DataFlow.Capture, NAudio.CoreAudioApi.Role.Multimedia);
             bool audio = devices.HasDefaultAudioEndpoint(NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.Role.Multimedia);
             state.Text = (mic ? "Микрофон подключён." : "Подключите микрофон.") + " " +
-                (audio ? "Устройство вывода подключено." : "Подключите наушники или динамики.") +
-                "\n\nРазрешите классическим приложениям доступ к микрофону. Запись включает все приложения на выбранном выходе Windows.";
+                (audio ? "Проверка звука ПК не сохраняет аудио." : "Подключите наушники или динамики.");
+            check.IsEnabled = audio;
+            if (!audio) { StopCheck(); signal.Text = ""; }
+        };
+        check.Click += (_, _) =>
+        {
+            // Повторная проверка выбирает текущий выход после смены гарнитуры.
+            StopCheck();
+            try
+            {
+                probe = new SystemAudioProbe();
+                signal.Text = "Включите звук в другом приложении.";
+                timer.Start();
+            }
+            catch (Exception ex) { signal.Text = "Не удалось подключить звук ПК. " + ex.Message; }
+            check.Content = "Проверить снова";
+        };
+        timer.Tick += (_, _) =>
+        {
+            if (probe == null) return;
+            if (probe.Failure is string error)
+            {
+                StopCheck();
+                signal.Text = "Проверка прервана. " + error;
+                return;
+            }
+            float peak = probe.TakePeak();
+            meter.Value = Math.Clamp((20 * Math.Log10(Math.Max(0.001, peak)) + 60) / 60, 0, 1);
+            if (peak > 0.001) signal.Text = "Звук ПК есть";
         };
         var privacy = new Button { Content = "Доступ к микрофону" };
         privacy.Click += (_, _) => Cloud.Open(new Uri("ms-settings:privacy-microphone"));

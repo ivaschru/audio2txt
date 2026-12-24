@@ -379,6 +379,7 @@ class MainActivity : ComponentActivity() {
             "keyboardMic" -> if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
                 requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO),KEYBOARD_MIC)
             "models" -> app.getModels()
+            "dictationModels" -> app.getModels(speakers = false, editor = true)
             "transcribe" -> app.transcribe(id,speakers,request.optBoolean("install"))
             "cancelWork" -> app.cancelWork(request.getString("ticket"))
             "setting" -> app.setting(request.getString("name"),request)

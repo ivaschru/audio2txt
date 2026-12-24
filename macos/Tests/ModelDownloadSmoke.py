@@ -23,7 +23,7 @@ def events(files):
 # Проверяем комплект поставки и для переносимого движка, и для старого NeMo.
 sizes = json.loads(Path(offline.__file__).with_name("model-sizes.json").read_text())
 for digest in [*offline.MODEL_FILES.values(), *offline.PORTABLE_DIAR_FILES.values(),
-               offline.PORTABLE_OVERLAP_SHA, offline.DIAR_SHA,
+               offline.PORTABLE_OVERLAP_SHA, offline.DIAR_SHA, offline.EDITOR_SHA,
                *(digest for _, digest in offline.ARCHIVES.values())]:
     assert sizes[digest] > 0
 
@@ -89,4 +89,7 @@ with tempfile.TemporaryDirectory() as directory:
         install.reset_mock()
         offline.setup(root, sys.executable)
         install.assert_not_called()
+        assert offline.editor_file(root) not in offline.download_models.call_args.args[0]
+        offline.setup(root, sys.executable, "dictation")
+        assert offline.download_models.call_args.args[0].count(offline.editor_file(root)) == 1
 print("One bundled decoder, local model cache reused")

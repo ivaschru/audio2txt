@@ -197,7 +197,7 @@ class AudioApp : Application() {
         // После завершения процесса можно продолжить только установку.
         // Для распознавания нужно новое нажатие в карточке пользователя.
         if (!processing.busy && prefs.contains("installModels"))
-            getModels(prefs.getBoolean("installModels",true))
+            getModels(prefs.getBoolean("installModels",true), prefs.getBoolean("installEditor",false))
         polling?.cancel()
         account?.let { user ->
             refreshBalance()
@@ -366,9 +366,13 @@ class AudioApp : Application() {
     // У приложения и IME общий процесс. Сериализуем первый запуск CPython
     // и последующие обращения к редактору с общей сессией ONNX.
     @Synchronized internal fun formatPhrase(raw: String): String = try {
-        if (!Python.isStarted()) Python.start(AndroidPlatform(this))
-        Python.getInstance().getModule("audio2txt_editor")
-            .callAttr("format_phrase", raw).toString().ifBlank { raw }
+        // Клавиатура и приложение используют один проверенный граф из
+        // noBackupFilesDir. Ввод текста не инициирует сетевую загрузку.
+        models.editorFile?.let { file ->
+            if (!Python.isStarted()) Python.start(AndroidPlatform(this))
+            Python.getInstance().getModule("audio2txt_editor")
+                .callAttr("format_phrase", raw, file.absolutePath).toString().ifBlank { raw }
+        } ?: raw
     } catch (_: Exception) {
         // Сбой редактора не отменяет успешную диктовку. Текст не логируем.
         raw
@@ -578,18 +582,18 @@ class AudioApp : Application() {
         update()
     }
 
-    private suspend fun installModels(speakers: Boolean, report: Progress) {
-        prefs.edit().putBoolean("installModels",speakers).apply()
+    private suspend fun installModels(speakers: Boolean, report: Progress, editor: Boolean = false) {
+        prefs.edit().putBoolean("installModels",speakers).putBoolean("installEditor",editor).apply()
         try {
-            withContext(Dispatchers.IO) { models.download(speakers,report) }
+            withContext(Dispatchers.IO) { models.download(speakers,editor,report) }
         } finally {
             // Отмена и обычная ошибка обработаны. Если Android уничтожил
             // весь процесс, ключ останется до следующего открытия.
-            prefs.edit().remove("installModels").apply()
+            prefs.edit().remove("installModels").remove("installEditor").apply()
         }
     }
-    fun getModels(speakers: Boolean = true) = work(Work("Загрузка моделей",modelDownload=true)) { report ->
-        installModels(speakers,report)
+    fun getModels(speakers: Boolean = true, editor: Boolean = false) = work(Work("Загрузка моделей",modelDownload=true)) { report ->
+        installModels(speakers,report,editor)
     }
 
     fun transcribe(id: String, speakers: Boolean, install: Boolean = false) {
@@ -819,6 +823,7 @@ class AudioApp : Application() {
             "sendUsage" to sendUsage, "account" to me?.email,"auto" to autoEnabled(),"retention" to retention,
             "micAllowed" to (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
                 android.content.pm.PackageManager.PERMISSION_GRANTED),
+            "editorReady" to (models.editorFile != null),
             "missingModels" to JSONArray(models.missing()), "giga" to models.ready(false),"models" to models.ready(true),
             "theme" to options.theme,"dark" to isDark,"textSize" to options.textSize,"diarize" to options.diarize,
             "speakerExport" to options.exportSpeakers,"timeExport" to options.exportTimes)

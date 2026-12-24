@@ -128,6 +128,10 @@ final class Dictation: ObservableObject {
     // История принадлежит конкретному нажатию. Завершение старой сессии
     // не может дорисовать волну поверх следующей диктовки.
     var signal: DictationSignal { session?.capture?.signal ?? session?.finalSignal ?? DictationSignal() }
+    var editorAvailable: Bool {
+        FileManager.default.fileExists(atPath: models.appendingPathComponent("editor-v11.onnx").path)
+    }
+
     var modelsAvailable: Bool {
         FileManager.default.fileExists(atPath: models.appendingPathComponent("ready").path)
     }
@@ -269,7 +273,7 @@ final class Dictation: ObservableObject {
             return
         }
         undelivered = nil
-        let session = Session(formatDictation: preferences.formatDictation)
+        let session = Session(formatDictation: preferences.formatDictation && editorAvailable)
         // Freeze both fields before asking for microphone access. In this
         // path the worker performs the only spelling pass on stable text.
         let terms = dictionary.value

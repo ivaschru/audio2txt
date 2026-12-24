@@ -17,6 +17,7 @@ NSString *appRoot() {
     return root.path;
 }
 NSData *weights = nil;
+NSString *modelFile = nil;
 PyObject *editor = nullptr;
 
 Ort::Session &session() {
@@ -24,8 +25,7 @@ Ort::Session &session() {
     if (!model) {
         Ort::SessionOptions options;
         options.SetIntraOpNumThreads(2);
-        // Не держим максимальную арену после длинной диктовки. Веса остаются
-        // доступны для следующих фраз, пока приложение на первом плане.
+        // Не держим максимальную арену между фрагментами длинной фразы.
         options.DisableCpuMemArena();
         options.AddConfigEntry("session.intra_op.allow_spinning", "0");
         // В расширении особенно важен расход памяти. ORT читает неизменяемые
@@ -34,8 +34,7 @@ Ort::Session &session() {
         options.AddConfigEntry("session.use_ort_model_bytes_directly", "1");
         options.AddConfigEntry("session.use_ort_model_bytes_for_initializers", "1");
         options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
-        NSString *file = [appRoot() stringByAppendingPathComponent:@"Editor/editor.ort"];
-        weights = [NSData dataWithContentsOfFile:file options:NSDataReadingMappedAlways error:nil];
+        weights = [NSData dataWithContentsOfFile:modelFile options:NSDataReadingMappedAlways error:nil];
         if (!weights) throw std::runtime_error("Editor unavailable");
         model = std::make_unique<Ort::Session>(env, weights.bytes, weights.length, options);
     }
@@ -125,7 +124,10 @@ bool initialize() {
 }
 }
 
-NSString *FormatVoice(NSString *raw) {
+NSString *FormatVoice(NSString *raw, NSString *file) {
+    // Только данные берём из общего контейнера. Пути импорта Python
+    // остаются внутри подписанного приложения и не зависят от загрузки.
+    modelFile = file;
     static bool initialized = initialize();
     if (!initialized) return nil;
     auto gil = PyGILState_Ensure();
@@ -157,4 +159,5 @@ NSString *FormatVoice(NSString *raw) {
 void ReleaseFormatter() {
     model.reset();
     weights = nil;
+    modelFile = nil;
 }

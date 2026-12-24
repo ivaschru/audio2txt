@@ -1175,7 +1175,7 @@ final class Library: ObservableObject {
     }
 
     @discardableResult
-    func setupModels() async -> Bool {
+    func setupModels(includeEditor: Bool = false) async -> Bool {
         guard !installingModels else { return false }
         installingModels = true
         defer {
@@ -1183,8 +1183,11 @@ final class Library: ObservableObject {
             modelSetupProgress = nil
             installingModels = false
         }
+        // При обновлении распознавание уже доступно. По кнопке в настройках
+        // диктовки докачиваем только редактор, не переустанавливая окружение.
+        let needsSpeech = !FileManager.default.fileExists(atPath: models.appendingPathComponent("ready").path)
         let download = Task { [weak self, models] in
-            try await Offline.setup(models: models) { progress in
+            try await Offline.setup(models: models, includeEditor: includeEditor, needsSpeech: needsSpeech) { progress in
                 self?.modelSetupProgress = progress
             }
         }
@@ -1929,13 +1932,20 @@ enum Offline {
         }
     }
 
-    static func setup(models: URL, onProgress: @escaping @MainActor @Sendable (ModelActivity) -> Void) async throws {
+    static func setup(models: URL, includeEditor: Bool, needsSpeech: Bool,
+                      onProgress: @escaping @MainActor @Sendable (ModelActivity) -> Void) async throws {
         guard let setup = Bundle.main.url(forResource: "setup-models", withExtension: "sh"),
               let uv = Bundle.main.url(forAuxiliaryExecutable: "uv"),
               let script = Bundle.main.url(forResource: "offline", withExtension: "py") else {
             throw AppError.message("В сборке отсутствует установщик локальных моделей.")
         }
-        try await launch("/bin/bash", [setup.path, uv.path, script.path, models.path], onProgress: onProgress)
+        if includeEditor && !needsSpeech {
+            try await launch(models.appendingPathComponent("python/bin/python").path,
+                             ["-I", script.path, "editor", models.path], onProgress: onProgress)
+        } else {
+            try await launch("/bin/bash", [setup.path, uv.path, script.path, models.path,
+                                          includeEditor ? "dictation" : "speech"], onProgress: onProgress)
+        }
     }
 
     static func run(interpreter: String, mode: String, models: URL, arguments: [String],

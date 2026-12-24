@@ -13,6 +13,11 @@ import org.junit.runner.RunWith
 class DictionarySmoke {
     @Test fun smartFormatting() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as AudioApp
+        val models = Models(File(app.noBackupFilesDir,"models"))
+        if (models.editorFile == null) {
+            org.junit.Assert.assertEquals("исходный текст",app.formatPhrase("исходный текст"))
+        }
+        assumeTrue("Для проверки оформления скачайте модель в настройках диктовки", models.editorFile != null)
         // Обычная фраза требует нейросети. Без неё один тест списков мог
         // бы пройти на одних правилах даже при сломанном ABI библиотеки.
         org.junit.Assert.assertEquals("Напиши мне завтра, если будет время.",

@@ -1185,6 +1185,14 @@ private struct Settings: View {
                 }
                 Section {
                     Toggle("Умное оформление", isOn: $smartFormatting)
+                    if smartFormatting && !library.editorReady && library.modelActivity == nil {
+                        Button(library.modelsReady ? "Скачать модель оформления · 118 МБ" : "Скачать модели диктовки") {
+                            Task { await library.downloadModels(includeSpeakers: false, includeEditor: true) }
+                        }
+                        if library.modelsReady {
+                            Text("Пока модель не скачана, диктовка работает без оформления.").font(.footnote)
+                        }
+                    }
                 } header: {
                     Text("Диктовка")
                 } footer: {

@@ -60,6 +60,18 @@ internal static class ModelDownloadCheck
         await next.GetStream().WriteAsync(data.AsMemory(1), timeout.Token);
         await retry;
         if (!store.IsReady) throw new InvalidDataException("Повторная загрузка не завершилась.");
-        Console.WriteLine("OK model download cancellation, cache and retry");
+        // Обновление с готовым распознаванием. У редактора отдельный
+        // файл и он не должен участвовать в повторной загрузке записей.
+        var editor = new ModelFile("editor-v11.onnx", "", digest, url + "/missing", "", data.Length);
+        File.WriteAllText(Path.Combine(root, "editor-model.json"), JsonSerializer.Serialize(editor, Library.Json));
+        if (store.EditorReady) throw new InvalidDataException("Редактор не установлен.");
+        var additional = store.EnsureAsync(null, cancellation: timeout.Token, includeEditor: true);
+        using var request = await ReceiveRequest();
+        if (!store.IsReady) throw new InvalidDataException("Загрузка редактора отключила распознавание.");
+        await request.GetStream().WriteAsync(data.AsMemory(1), timeout.Token);
+        await additional;
+        await store.EnsureAsync(null, cancellation: timeout.Token, includeEditor: true);
+        if (!store.EditorReady || server.Pending()) throw new InvalidDataException("Повторная загрузка редактора.");
+        Console.WriteLine("OK model download cancellation, cache, editor and retry");
     }
 }

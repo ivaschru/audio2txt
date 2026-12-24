@@ -1,4 +1,5 @@
 import AVFoundation
+import Accelerate
 import CoreAudio
 
 // У обоих устройств время первого отсчёта выражено в тиках одних и тех же
@@ -83,12 +84,52 @@ final class MeetingSystemAudio: MeetingInput {
                                    mScope: kAudioDevicePropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
     }
 
-    // В настройках проверяем настоящий путь до AudioDeviceStart. Не открываем
-    // микрофон, не копируем отсчёты, не создаём файлы и не блокируем сон.
-    static func probe() async throws {
-        let input = MeetingSystemAudio()
-        defer { input.stop() }
-        try input.open(receive: nil, changed: nil)
+    // Проба живёт ровно до закрытия окна. Аудиоблоки не сохраняем и не
+    // передаём в UI. Устройство может перестать присылать блоки в тишине,
+    // поэтому читаем и обнуляем накопленный пик по таймеру.
+    private final class ProbeMeter {
+        private let lock = NSLock()
+        private var peak: Float = 0
+        private var changed = false
+
+        func record(_ buffer: AVAudioPCMBuffer, _: UInt64) {
+            guard let channels = buffer.floatChannelData, buffer.frameLength > 0 else { return }
+            var value: Float = 0
+            // Учитываем и правый канал. При чередовании каналов шаг равен
+            // их количеству, у отдельных буферов каждого канала он равен 1.
+            for index in 0..<Int(buffer.format.channelCount) {
+                var maximum: Float = 0
+                vDSP_maxmgv(channels[index], vDSP_Stride(buffer.stride), &maximum, vDSP_Length(buffer.frameLength))
+                value = max(value, maximum)
+            }
+            lock.withLock { peak = max(peak, value) }
+        }
+
+        func reconfigure() { lock.withLock { changed = true } }
+
+        func read() -> (peak: Float, changed: Bool) {
+            lock.withLock {
+                defer { peak = 0 }
+                return (peak, changed)
+            }
+        }
+    }
+
+    static func probe(input: MeetingInput = MeetingSystemAudio(),
+                      update: @MainActor (Float) -> Void) async throws {
+        while !Task.isCancelled {
+            let meter = ProbeMeter()
+            defer { input.stop() }
+            try input.start(receive: meter.record, changed: meter.reconfigure)
+            try Task.checkCancellation()
+            await update(0)
+            while true {
+                try await Task.sleep(for: .milliseconds(100))
+                let reading = meter.read()
+                if reading.changed { break }
+                await update(reading.peak)
+            }
+        }
     }
 
     func start(receive: @escaping Receive, changed: @escaping () -> Void) throws {

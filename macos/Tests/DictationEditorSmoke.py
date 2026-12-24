@@ -1,12 +1,33 @@
 """Проверка готового текста на том же редакторе и весах, что в приложении."""
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 bundle = Path(__file__).resolve().parents[1] / "dist/Audio2TXT.app/Contents/Resources/Dictation"
 # Редактор загружает ONNX Runtime из соседнего модуля Sherpa.
 # Воспроизводим оба пути воркера без пакетов из старой установки.
 sys.path[:0] = [str(bundle / "Editor"), str(bundle)]
-from format_phrase import format_phrase
+from format_phrase import format_phrase as apply
+sys.path.insert(0, str(bundle.parent))
+import offline
+
+# Тест получает веса в отдельный каталог, как реальная установка. Приложение
+# не должно зависеть от наличия сети, если эти байты уже проверены.
+assert not any((bundle / "Editor").glob("*.onnx"))
+cache = tempfile.TemporaryDirectory()
+root = Path(cache.name)
+path = root / offline.EDITOR_FILE
+assert apply("исходный текст", path) == "исходный текст"
+if os.environ.get("AUDIO2TXT_EDITOR_MODEL"):
+    path.symlink_to(os.environ["AUDIO2TXT_EDITOR_MODEL"])
+offline.download_models([offline.editor_file(root)])
+assert offline.check(path, offline.EDITOR_SHA)
+
+
+def format_phrase(raw):
+    return apply(raw, path)
+
 
 # Микрофон и распознаватель не нужны. На входе уже законченная диктовка,
 # в том числе случай, когда у склейки нет второго варианта того же слова.
@@ -44,4 +65,5 @@ for raw in [
 ]:
     actual = format_phrase(raw)
     assert actual == raw, (raw, actual)
-print("Bundled dictation editor casing passed.")
+cache.cleanup()
+print("Downloaded dictation editor casing passed.")

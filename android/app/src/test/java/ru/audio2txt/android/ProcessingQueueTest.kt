@@ -64,6 +64,33 @@ class ProcessingQueueTest {
         }
     }
 
+    @Test fun speechAloneNeverRequestsEditor() = runBlocking {
+        // Разреженные файлы имитируют готовый комплект прежней установки.
+        // Подставляем только сетевой ответ и проверяем отбор файлов и отмену.
+        val root = temp.newFolder()
+        val giga = root.resolve("gigaam-weight-only-27").apply { mkdirs() }
+        for ((file, size) in mapOf("encoder.int8.onnx" to 240022933L, "decoder.onnx" to 4600192L,
+                                   "joiner.onnx" to 2712926L, "tokens.txt" to 9982L)) {
+            java.io.RandomAccessFile(giga.resolve(file), "rw").use { it.setLength(size) }
+        }
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+            server.start()
+            val client = OkHttpClient()
+            val models = Models(root, Call.Factory { request ->
+                client.newCall(request.newBuilder().url(server.url(request.url.encodedPath)).build())
+            })
+            models.download(false) { _, _ -> }
+            assertEquals(0,server.requestCount)
+            val job = async(Dispatchers.IO) { models.download(false,true) { _, _ -> } }
+            val request = server.takeRequest(5,TimeUnit.SECONDS)
+            withTimeout(5_000) { job.cancelAndJoin() }
+            assertEquals("/ivaschru/audio2txt/releases/download/dictation-editor-v11/editor-v11.onnx",request?.path)
+            assertTrue(models.ready(false))
+            assertNull(models.editorFile)
+        }
+    }
+
     @Test fun separateProgressCancellationAndRetry() {
         val queue = ProcessingQueue()
         val first = ticket("one")

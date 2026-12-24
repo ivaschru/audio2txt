@@ -101,6 +101,12 @@ async function main() {
         // Тема «Оформление» и флажок диктовки должны меняться независимо.
         const smart = page.getByRole("checkbox",{name:"Умное оформление",exact:true});
         assert(await smart.isChecked());
+        await render({...empty,giga:true,editorReady:false});
+        const editorDownload = button("Скачать модель оформления · 118 МБ");
+        await editorDownload.click();
+        await last("dictationModels");
+        await render({...empty,giga:true,editorReady:true});
+        assert.equal(await editorDownload.count(),0);
         await smart.uncheck();
         assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"setting",name:"smartFormatting",value:false});
         await render({...empty,smartFormatting:false});

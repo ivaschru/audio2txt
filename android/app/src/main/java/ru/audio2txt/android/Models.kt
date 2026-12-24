@@ -66,6 +66,11 @@ class Models(private val root: File,
         Weight(nemo+"model_quantized.onnx_data",120479872,"002d7483e1c865c35c82220fdb378f185ff213c6d35922b38ae421c8ec72c338"),
         Weight("convtasnet-da50e0f/convtasnet_16k.onnx",20154131,"22185d8e13bf5251c0eeab09e52099ac76c063cd9a5e5df1f5c242f535f6f151")
     )
+    // Оформление относится только к диктовке. Ни обычная запись, ни
+    // локальный HTTP-сервер движка не должны запрашивать этот файл.
+    private val editor = Weight("editor-v11.onnx",117536823,
+        "36659b9ffb19c156d6cbde4eca712cca0cef170d5c01526efd1ad849b1a80160")
+    val editorFile: File? get() = if (present(editor)) File(root,editor.path) else null
     private val all = recognition + voices
     private fun present(w: Weight) = File(root,w.path).length() == w.size
     fun ready(speakers: Boolean) = (if (speakers) all else recognition).all(::present)
@@ -107,8 +112,9 @@ class Models(private val root: File,
     /** Resume incomplete downloads after cancellation, including when a CDN
      * ignores Range and returns the full object. Never append a 200 response.
      * Hashing the complete candidate also validates the prefix from disk. */
-    suspend fun download(speakers: Boolean, report: Progress) {
-        val missing = (if (speakers) all else recognition).filterNot(::present)
+    suspend fun download(speakers: Boolean, includeEditor: Boolean = false, report: Progress) {
+        val selected = if (speakers) all else recognition
+        val missing = (if (includeEditor) selected + editor else selected).filterNot(::present)
         val total = missing.sumOf { it.size }
         var done = 0L
         var last: Work? = null
@@ -129,7 +135,10 @@ class Models(private val root: File,
             // При докачке сохранённая часть входит в тот же объём один раз.
             update(done + offset)
             if (offset < weight.size) {
-                val request = Request.Builder().url("https://audio2txt.ru/audio/local-assets/model/" + weight.path)
+                val url = if (weight == editor)
+                    "https://github.com/ivaschru/audio2txt/releases/download/dictation-editor-v11/" + editor.path
+                else "https://audio2txt.ru/audio/local-assets/model/" + weight.path
+                val request = Request.Builder().url(url)
                     .header("Accept-Encoding","identity").apply {
                         if (offset > 0) header("Range","bytes=$offset-")
                     }.build()

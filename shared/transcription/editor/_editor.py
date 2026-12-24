@@ -18,6 +18,7 @@ PathArg = c.c_wchar_p if sys.platform == "win32" else Name
 Function = getattr(c, "WINFUNCTYPE", c.CFUNCTYPE)
 lock = threading.Lock()
 network = None
+model_path = None
 
 
 def library():
@@ -60,7 +61,9 @@ class Session:
             self.check(bind(24, P, Int)(options, 2))
             self.check(bind(19, P)(options))
             self.check(bind(130, P, Name, Name)(options, b"session.intra_op.allow_spinning", b"0"))
-            path = str(Path(__file__).with_name("editor.onnx"))
+            # Путь задаёт клиент. Каталог с данными не попадает в sys.path,
+            # код редактора по-прежнему берём только из приложения.
+            path = model_path
             self.check(bind(7, P, PathArg, P, P)(self.env, path if sys.platform == "win32"
                        else os.fsencode(path), options, c.byref(self.model)))
             self.check(bind(69, Int, Int, P)(1, 0, c.byref(self.memory)))

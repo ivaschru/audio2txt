@@ -962,13 +962,15 @@ private struct RecordingSetupView: View {
     @State private var returningFromSoundSettings = false
     @State private var probeID = 0
     @State private var checkingSystemAudio = false
+    @State private var systemPeak: Float = 0
+    @State private var heardSystemAudio = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 7) {
                 Text("Настроить запись").audioFont(.section, weight: .semibold)
                     .accessibilityAddTraits(.isHeader)
-                Text("Дайте Audio2TXT доступ к микрофону и звуку Mac, чтобы записывать обе дорожки.")
+                Text("Проверьте микрофон и звук других приложений.")
                     .audioFont(.callout).foregroundStyle(secondary)
             }
             VStack(spacing: 0) {
@@ -994,14 +996,26 @@ private struct RecordingSetupView: View {
                     if checkingSystemAudio {
                         ProgressView().controlSize(.small).accessibilityLabel("Проверяем доступ к звуку Mac")
                     } else if access.systemAudio {
-                        Label("Подключено", systemImage: "checkmark.circle")
-                            .audioFont(.callout, weight: .semibold).foregroundStyle(positive)
+                        if heardSystemAudio {
+                            Label("Звук есть", systemImage: "checkmark.circle")
+                                .audioFont(.callout, weight: .semibold).foregroundStyle(positive)
+                        } else {
+                            Text("Ждём звук").audioFont(.callout).foregroundStyle(secondary)
+                        }
                     } else {
                         Button(access.issue == nil && access.probeFailure == nil ? "Проверить" : "Проверить снова",
                                action: requestSystemAudio)
                             .buttonStyle(ActionButtonStyle(.secondary))
                             .accessibilityLabel("Проверить доступ к звуку Mac")
                     }
+                }
+                if access.systemAudio && !checkingSystemAudio {
+                    // После первой услышанной фразы подтверждение остаётся
+                    // видимым и на паузах. Шкала показывает текущий уровень.
+                    let level = max(0, min(1, (20 * log10(Double(max(systemPeak, 0.001))) + 60) / 60))
+                    ProgressView(value: level).progressViewStyle(.linear).tint(positive)
+                        .accessibilityLabel("Уровень звука Mac")
+                        .padding(.horizontal, 14).padding(.bottom, 14)
                 }
             }
             .background(panel, in: RoundedRectangle(cornerRadius: 10))
@@ -1018,11 +1032,15 @@ private struct RecordingSetupView: View {
                 .buttonStyle(ActionButtonStyle(.secondary))
             } else if let failure = access.probeFailure {
                 Text(failure).audioFont(.callout).foregroundStyle(secondary)
-            } else if access.systemAudio {
-                Text("Проверьте шкалу «Звук Mac», когда говорит собеседник. Если шкала не двигается, проверьте разрешение на запись системного звука в настройках macOS.")
-                    .audioFont(.caption).foregroundStyle(secondary)
-            } else {
-                Text("При проверке Audio2TXT кратко подключится к звуку Mac без сохранения. Доступ к изображению экрана не нужен.")
+            } else if access.systemAudio && !heardSystemAudio {
+                Text("Включите звук в другом приложении. Если шкала не двигается, проверьте доступ Audio2TXT к системному звуку.")
+                    .audioFont(.caption).foregroundStyle(secondary).fixedSize(horizontal: false, vertical: true)
+                Button("Открыть настройки macOS") {
+                    returningFromSoundSettings = true
+                    RecordingAccess.openPrivacySettings("Privacy_ScreenCapture")
+                }.buttonStyle(ActionButtonStyle(.secondary))
+            } else if !access.systemAudio {
+                Text("Во время проверки звук не сохраняется. Доступ к изображению экрана не нужен.")
                     .audioFont(.caption).foregroundStyle(secondary)
             }
             HStack(spacing: 8) {
@@ -1033,7 +1051,7 @@ private struct RecordingSetupView: View {
                     Button("Перезапустить Audio2TXT", action: restart)
                         .buttonStyle(ActionButtonStyle(.primary))
                 } else {
-                    Button(access.ready ? "Готово" : "Пропустить") { dismiss() }
+                    Button(access.ready ? (heardSystemAudio ? "Готово" : "Закрыть") : "Пропустить") { dismiss() }
                         .buttonStyle(ActionButtonStyle(access.ready ? .primary : .secondary))
                         .keyboardShortcut(.cancelAction)
                 }
@@ -1060,17 +1078,24 @@ private struct RecordingSetupView: View {
             guard probeID > 0 else { return }
             // Run even if the passive status has not changed. Closing the
             // sheet cancels the task and discards any late response.
-            let result: Result<Void, Error>
             do {
-                try await MeetingSystemAudio.probe()
-                result = .success(())
+                try await MeetingSystemAudio.probe { peak in
+                    guard !Task.isCancelled else { return }
+                    if checkingSystemAudio {
+                        access.applySystemProbe(.success(()))
+                        model.recordingAccessIssue = nil
+                        checkingSystemAudio = false
+                    }
+                    systemPeak = peak
+                    // Порог совпадает с нижней границей видимой шкалы −60 дБ.
+                    if peak > 0.001 { heardSystemAudio = true }
+                }
             } catch {
-                result = .failure(error)
+                guard !Task.isCancelled else { return }
+                access.applySystemProbe(.failure(error))
+                model.recordingAccessIssue = access.issue
+                checkingSystemAudio = false
             }
-            guard !Task.isCancelled else { return }
-            access.applySystemProbe(result)
-            model.recordingAccessIssue = access.issue
-            checkingSystemAudio = false
         }
     }
 
@@ -1103,6 +1128,8 @@ private struct RecordingSetupView: View {
     }
 
     private func requestSystemAudio() {
+        systemPeak = 0
+        heardSystemAudio = false
         checkingSystemAudio = true
         probeID += 1
     }
@@ -1389,10 +1416,10 @@ struct SettingsView: View {
                     .audioFont(.caption).foregroundStyle(secondary)
             }
             HStack {
-                Text("Выгружать модель").audioFont(.section, weight: .semibold)
+                Text("Выгружать модели диктовки").audioFont(.section, weight: .semibold)
                 Spacer(minLength: 10)
                 ActionMenu(.secondary, title: dictation.preferences.retention.title) {
-                    Picker("Выгружать модель", selection: $dictation.preferences.retention) {
+                    Picker("Выгружать модели диктовки", selection: $dictation.preferences.retention) {
                         ForEach(DictationRetention.allCases, id: \.self) { Text($0.title).tag($0) }
                     }.pickerStyle(.inline)
                 } label: { Text(dictation.preferences.retention.title) }
@@ -1404,13 +1431,19 @@ struct SettingsView: View {
                     .audioFont(.caption).foregroundStyle(secondary)
             }
             if dictation.preferences.enabled {
-                if !dictation.modelsAvailable {
+                let needsEditor = dictation.preferences.formatDictation && !dictation.editorAvailable
+                if !dictation.modelsAvailable || needsEditor {
                     if model.installingModels {
                         ModelProgressView(state: model.modelSetupProgress ?? ModelActivity(),
                                           cancel: model.cancelModelDownload)
                     } else {
-                        Button("Скачать локальную модель") { Task { await model.setupModels() } }
-                            .buttonStyle(ActionButtonStyle(.secondary))
+                        if needsEditor && dictation.modelsAvailable {
+                            Text("Пока модель не скачана, диктовка работает без оформления.")
+                                .audioFont(.caption).foregroundStyle(secondary)
+                        }
+                        Button(dictation.modelsAvailable ? "Скачать модель оформления · 118 МБ" : "Скачать модели диктовки") {
+                            Task { await model.setupModels(includeEditor: needsEditor) }
+                        }.buttonStyle(ActionButtonStyle(.secondary))
                     }
                 }
                 if !dictation.canInsert {

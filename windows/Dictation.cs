@@ -157,7 +157,7 @@ internal sealed class Dictation : IDisposable
         try
         {
             badge.Display("Подготовка диктовки…");
-            await engine.EnsureDictationAsync();
+            await engine.EnsureDictationAsync(settings.SmartFormatting);
             Feedback("Диктовка готова. Нажмите горячую клавишу ещё раз.");
         }
         catch (Exception ex) { Feedback(ex.Message); }
@@ -187,7 +187,7 @@ internal sealed class Dictation : IDisposable
             // recording is picked up by the next dictation.
             var configuration = JsonSerializer.Serialize(new
             {
-                start = new { smart = settings.SmartFormatting, hints = settings.ActiveDictionary.Hints, spelling = new TranscriptionDictionary(settings).EffectiveSpelling }
+                start = new { smart = settings.SmartFormatting && engine.EditorReady, hints = settings.ActiveDictionary.Hints, spelling = new TranscriptionDictionary(settings).EffectiveSpelling }
             });
             // Warm up on key-down while speech is still arriving. This
             // single reader is the only owner of the worker's two pipes.
