@@ -225,6 +225,19 @@ try
         }
         return Math.Sqrt(re * re + im * im) / 6000;
     }
+    // Устройство то же, но одну секунду от него нет пакетов. Тестируем
+    // запись настоящего WAV и небольшую задержку второго callback.
+    using (var resumed = new AudioMixer.PcmFile(Path.Combine(dir, "resumed.wav"), 48000))
+    {
+        var packet = Enumerable.Repeat(0.25f, 24000).ToArray();
+        Require(resumed.WritePacket(packet, packet.Length, TimeSpan.FromSeconds(0.5)) == 24000, "packet start");
+        Require(resumed.WritePacket(packet, packet.Length, TimeSpan.FromSeconds(1.02)) == 48000, "packet jitter");
+        Require(resumed.WritePacket(packet, packet.Length, TimeSpan.FromSeconds(2.5)) == 120000, "packet gap");
+        resumed.WritePacket(packet, packet.Length, TimeSpan.FromSeconds(3));
+    }
+    var resumedTrack = ReadTrack("resumed");
+    Require(resumedTrack[47999] == 0.25f && resumedTrack[48000] == 0 &&
+        resumedTrack[95999] == 0 && resumedTrack[96000] == 0.25f, "microphone resumes at 2s");
     var saves = new ProgressLog();
     AudioMixer.Render(dir, TimeSpan.FromSeconds(3), [Tone("voice", 0, 3, 44100, 440)],
         [Tone("two-apps", 0, 1, 48000, 880, 1200), Tone("headphones", 2, 1, 32000, 660)], saves);

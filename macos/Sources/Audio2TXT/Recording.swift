@@ -104,6 +104,7 @@ struct AudioResult {
 final class Recorder: @unchecked Sendable {
     private let queue = DispatchQueue(label: "ru.audio2txt.capture", qos: .userInitiated)
     private let microphone: Track
+    private var microphonePCM: MicrophonePCM?
     private let system: Track
     let directory: URL
     private var writeError: Error?
@@ -161,7 +162,18 @@ final class Recorder: @unchecked Sendable {
                 do {
                     // Сводим уже скопированный буфер на очереди записи, вне
                     // аппаратного callback. Шкала показывает пик записанного звука.
-                    let pcm = isMicrophone ? try AudioMixer.microphonePCM(buffer) : buffer
+                    let pcm: AVAudioPCMBuffer
+                    if isMicrophone {
+                        if let current = self.microphonePCM, current.source == buffer.format {
+                            pcm = try current.mono(buffer)
+                        } else {
+                            let next = try MicrophonePCM(buffer.format)
+                            self.microphonePCM = next
+                            pcm = try next.mono(buffer)
+                        }
+                    } else {
+                        pcm = buffer
+                    }
                     let peak = try track.append(pcm, at: AVAudioTime.seconds(forHostTime: hostTime))
                     let channel: WritableKeyPath<Levels, Float> = isMicrophone ? \.microphone : \.system
                     if let reading = self.meter.record(peak, channel: channel,
@@ -312,33 +324,6 @@ private final class Track {
 enum AudioMixer {
     static let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
     static let block: AVAudioFrameCount = 16_384
-
-    // Во время звонка FaceTime вход AVAudioEngine может переключиться с моно
-    // на три канала без схемы расположения динамиков. Для такого входа
-    // AVAudioConverter с downmix возвращает успешный результат из одних нулей.
-    // Сохраняем исходную частоту и число кадров: пересчёт и синхронизацию
-    // по hostTime по-прежнему выполняет Track.append.
-    static func microphonePCM(_ input: AVAudioPCMBuffer) throws -> AVAudioPCMBuffer {
-        let count = Int(input.format.channelCount)
-        guard count > 2, let channels = input.floatChannelData else { return input }
-        guard let mono = AVAudioFormat(standardFormatWithSampleRate: input.format.sampleRate, channels: 1),
-              let output = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: input.frameLength),
-              let samples = output.floatChannelData?[0] else {
-            throw AppError.message("Не удалось преобразовать звук микрофона.")
-        }
-        output.frameLength = input.frameLength
-        // В отдельных буферах шаг равен 1, в чередующемся – числу каналов.
-        // Среднее учитывает любой активный вход и не усиливает общий сигнал.
-        let step = vDSP_Stride(input.stride)
-        let frames = vDSP_Length(input.frameLength)
-        vDSP_vadd(channels[0], step, channels[1], step, samples, 1, frames)
-        for channel in 2..<count {
-            vDSP_vadd(samples, 1, channels[channel], step, samples, 1, frames)
-        }
-        var gain = 1 / Float(count)
-        vDSP_vsmul(samples, 1, &gain, samples, 1, frames)
-        return output
-    }
 
     static func pad(_ file: AVAudioFile, frames: AVAudioFramePosition) throws {
         let silence = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: block)!

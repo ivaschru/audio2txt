@@ -102,8 +102,30 @@ internal static class AudioMixer
     internal sealed class PcmFile(string path, int rate) : IDisposable
     {
         private readonly WaveFileWriter file = new(path, new WaveFormat(rate, 16, 1));
+        private static readonly byte[] Silence = new byte[32768];
         private short[] samples = [];
         private byte[] bytes = [];
+        // WASAPI может временно перестать присылать пакеты как на выходе,
+        // так и на микрофоне. Если сжать этот разрыв, вернувшийся голос
+        // опередит вторую дорожку. Обычный разброс времени доставки
+        // сглаживаем прежним допуском, первый пакет ставим по часам.
+        internal long WritePacket(float[] values, int count, TimeSpan end)
+        {
+            long frames = file.Length / sizeof(short);
+            long missing = (long)(end.TotalSeconds * rate) - count - frames;
+            if (frames == 0 || missing > rate / 6)
+            {
+                while (missing > 0)
+                {
+                    int n = (int)Math.Min(Silence.Length / sizeof(short), missing);
+                    file.Write(Silence, 0, n * sizeof(short));
+                    missing -= n;
+                }
+            }
+            Write(values, count);
+            return file.Length / sizeof(short);
+        }
+
         internal void Write(float[] values, int count)
         {
             if (samples.Length < count)

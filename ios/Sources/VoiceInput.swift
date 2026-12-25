@@ -13,16 +13,19 @@ import UIKit
 final class PhraseBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private let target = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+    private var microphone: MicrophonePCM?
     private var converter: AVAudioConverter?
     private var samples = Data()
     private var failure: Error?
 
     func begin(_ format: AVAudioFormat) throws {
         try lock.withLock {
-            guard let converter = AVAudioConverter(from: format, to: target) else {
+            let microphone = try MicrophonePCM(format)
+            guard let converter = AVAudioConverter(from: microphone.format, to: target) else {
                 throw AppError.message("Не удалось настроить микрофон для диктовки.")
             }
             self.converter = converter
+            self.microphone = microphone
             samples = Data()
             failure = nil
         }
@@ -30,11 +33,10 @@ final class PhraseBuffer: @unchecked Sendable {
 
     func append(_ buffer: AVAudioPCMBuffer) {
         lock.withLock {
-            guard let converter, failure == nil else { return }
-            guard converter.inputFormat == buffer.format else {
-                failure = AppError.message("Микрофон изменился. Начните диктовку заново.")
-                return
-            }
+            guard let converter, let microphone, failure == nil else { return }
+            let pcm: AVAudioPCMBuffer
+            do { pcm = try microphone.mono(buffer) }
+            catch { failure = error; return }
             // The converter may request several input buffers per call.
             // Deliver this tap exactly once. A Bluetooth route may also need
             // upsampling, hence the capacity depends on both sample rates.
@@ -46,7 +48,7 @@ final class PhraseBuffer: @unchecked Sendable {
                 if sent { available.pointee = .noDataNow; return nil }
                 sent = true
                 available.pointee = .haveData
-                return buffer
+                return pcm
             }
             if status == .error {
                 failure = error ?? AppError.message("Не удалось обработать звук.")
@@ -58,7 +60,7 @@ final class PhraseBuffer: @unchecked Sendable {
 
     func finish() throws -> Data {
         try lock.withLock {
-            defer { converter = nil; samples = Data(); failure = nil }
+            defer { microphone = nil; converter = nil; samples = Data(); failure = nil }
             if let failure { throw failure }
             return samples
         }
@@ -138,6 +140,7 @@ final class VoiceInput {
     private(set) var until = Date()
     @ObservationIgnored private var background: UIBackgroundTaskIdentifier = .invalid
     @ObservationIgnored private var engine: AVAudioEngine?
+    @ObservationIgnored private var configurationObserver: NSObjectProtocol?
     @ObservationIgnored private var buffer = PhraseBuffer()
     @ObservationIgnored private var channel: DictationChannel?
     @ObservationIgnored private var state = DictationChannel.State(session: UUID())
@@ -182,6 +185,17 @@ final class VoiceInput {
             input.installTap(onBus: 0, bufferSize: 1024, format: format) { data, _ in sink.append(data) }
             try device.start()
             active = true
+            // Смена входа может остановить движок без interruptionNotification.
+            // В обычной диктовке нет таймера клавиатуры. Проверяем именно
+            // прежний движок, чтобы позднее событие не отменило новую фразу.
+            configurationObserver = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange, object: device, queue: nil
+            ) { [weak self, weak device] _ in
+                Task { @MainActor in
+                    guard let self, let device, self.engine === device, !device.isRunning else { return }
+                    self.fail(AppError.message("Микрофон изменился. Начните диктовку заново."))
+                }
+            }
             let decoder = PhraseDecoder()
             self.decoder = decoder
             if keyboard {
@@ -255,6 +269,10 @@ final class VoiceInput {
 
     func finish() {
         guard phase == .listening, let library, let id = state.phrase, let decoder else { return }
+        guard engine?.isRunning == true else {
+            fail(AppError.message("Микрофон отключён. Повторите диктовку."))
+            return
+        }
         do {
             let pcm = try buffer.finish()
             #if AUDIO2TXT_KEYBOARD_COREML
@@ -323,6 +341,10 @@ final class VoiceInput {
 
     private func releaseMicrophone() {
         guard let engine else { return }
+        if let configurationObserver {
+            NotificationCenter.default.removeObserver(configurationObserver)
+            self.configurationObserver = nil
+        }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         self.engine = nil

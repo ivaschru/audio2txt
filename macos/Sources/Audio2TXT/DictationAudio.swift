@@ -43,6 +43,7 @@ final class DictationCapture {
 
     private let engine: AVAudioEngine
     private let lock = NSLock()
+    private var configurationObserver: NSObjectProtocol?
     private var active = true
     private var chunker: DictationChunker
     // Во время записи только делим звук по паузам и рисуем уровень.
@@ -65,13 +66,14 @@ final class DictationCapture {
         return chunker.signalHistory
     }
 
-    func start() throws {
+    func start(onInterruption: @escaping (String) -> Void) throws {
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
+        let microphone = try MicrophonePCM(format)
         guard format.channelCount > 0, format.sampleRate > 0,
               let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000,
                                        channels: 1, interleaved: false),
-              let converter = AVAudioConverter(from: format, to: mono) else {
+              let converter = AVAudioConverter(from: microphone.format, to: mono) else {
             throw AppError.message("Микрофон недоступен для диктовки.")
         }
         let capacity = AVAudioFrameCount(ceil(2048 * mono.sampleRate / format.sampleRate)) + 128
@@ -83,6 +85,13 @@ final class DictationCapture {
             self.lock.lock()
             defer { self.lock.unlock() }
             guard self.active else { return }
+            let pcm: AVAudioPCMBuffer
+            do { pcm = try microphone.mono(incoming) }
+            catch {
+                self.active = false
+                DispatchQueue.main.async { onInterruption(error.localizedDescription) }
+                return
+            }
             var consumed = false
             // The input block may be called more than once for the same tap.
             // Supplying each buffer once preserves timing across resampling.
@@ -91,9 +100,13 @@ final class DictationCapture {
                     flag.pointee = consumed ? .noDataNow : .haveData
                     if consumed { return nil }
                     consumed = true
-                    return incoming
+                    return pcm
                 }
-                guard status != .error, let channel = output.floatChannelData?[0] else { return }
+                guard status != .error, let channel = output.floatChannelData?[0] else {
+                    self.active = false
+                    DispatchQueue.main.async { onInterruption("Не удалось обработать звук. Повторите диктовку.") }
+                    return
+                }
                 let samples = UnsafeBufferPointer(start: channel, count: Int(output.frameLength))
                 self.recorded.append(contentsOf: self.chunker.appendPCM(samples))
                 if status != .haveData { break }
@@ -105,16 +118,37 @@ final class DictationCapture {
             input.removeTap(onBus: 0)
             throw error
         }
+
+        // При смене устройства движок может остановиться без последнего
+        // буфера. Не оставляем панель в состоянии записи и не вставляем
+        // оборванную фразу в редактор.
+        configurationObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+        ) { [weak self] _ in
+            // Не останавливаем граф синхронно из уведомления Core Audio.
+            DispatchQueue.main.async {
+                guard let self, self.configurationObserver != nil, !self.engine.isRunning else { return }
+                onInterruption("Микрофон изменился. Начните диктовку заново.")
+            }
+        }
     }
 
     func stop(flush: Bool, finished: @escaping () -> Void = {}) {
+        if let configurationObserver {
+            NotificationCenter.default.removeObserver(configurationObserver)
+            self.configurationObserver = nil
+        }
         // Remove the tap before draining, and enqueue its last chunk after
         // earlier chunks on the same queue so text stays in spoken order.
+        let running = engine.isRunning
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         lock.lock()
+        // Нажатие «Стоп» может обогнать сообщение об ошибке из tap.
+        // Выдавать текст можно только для непрерывной фразы.
+        let complete = active && running
         active = false
-        if flush {
+        if flush && complete {
             recorded.append(contentsOf: chunker.finishPCM())
             for chunk in recorded { emit(chunk) }
         }

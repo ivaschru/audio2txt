@@ -179,10 +179,9 @@ internal sealed class AudioCapture
         private readonly BufferedWaveProvider source;
         private readonly ISampleProvider samples;
         private readonly int rate, channels;
-        private readonly float[] silence = new float[16384];
         private float[] interleaved = [], mono = [];
         private readonly TaskCompletionSource stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private long frames, flushed, lastPacket;
+        private long flushed, lastPacket;
         private float peak;
         public Exception? Failure { get; private set; }
         public string DeviceId { get; }
@@ -238,20 +237,9 @@ internal sealed class AudioCapture
                 }
                 Volatile.Write(ref peak, Math.Min(highest, 1));
                 Volatile.Write(ref lastPacket, Environment.TickCount64);
-                // WASAPI loopback may emit no packets during silence. Align a
-                // resumed signal with the microphone on the monotonic timeline.
-                var expected = (long)((clock.Elapsed - part.Offset).TotalSeconds * rate) - count;
-                if (frames == 0 || (!IsMic && expected - frames > rate / 6))
-                {
-                    while (frames < expected)
-                    {
-                        var n = (int)Math.Min(silence.Length, expected - frames);
-                        file.Write(silence, n);
-                        frames += n;
-                    }
-                }
-                file.Write(mono, count);
-                frames += count;
+                // Один таймер для обеих дорожек. При смене устройства
+                // смещение уже входит в TrackPart, второй раз его не пишем.
+                var frames = file.WritePacket(mono, count, clock.Elapsed - part.Offset);
                 // Refresh the RIFF header periodically. Closed portions can
                 // be opened even if the machine loses power during a meeting.
                 if (frames - flushed >= 5L * rate) { file.Flush(); flushed = frames; }

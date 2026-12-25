@@ -75,7 +75,16 @@ async function decode(job, blob) {
     const context = new OfflineAudioContext(1, 1, 16000);
     const pcm = await context.decodeAudioData(await blob.arrayBuffer());
     if (job !== current) return;
+    // decodeAudioData меняет частоту, но оставляет каналы исходного
+    // файла. На гарнитуре голос может приходить только справа.
     const samples = pcm.getChannelData(0).slice();
+    for (let channel = 1; channel < pcm.numberOfChannels; channel++) {
+      const source = pcm.getChannelData(channel);
+      for (let i = 0; i < samples.length; i++) samples[i] += source[i];
+    }
+    if (pcm.numberOfChannels > 1) {
+      for (let i = 0; i < samples.length; i++) samples[i] /= pcm.numberOfChannels;
+    }
     // The panel has no native speech detector. Transfer ownership of the
     // samples to the same Silero worker as Android, then to the warm ASR.
     // Cancelling the job releases both workers without a late insertion.
@@ -134,7 +143,13 @@ async function start(press) {
       if (current === job) decode(job, new Blob(chunks, {type: recorder.mimeType}));
     };
     recorder.onerror = () => fail(job, "interrupted");
-    stream.getAudioTracks()[0].onended = () => fail(job, "interrupted");
+    const track = stream.getAudioTracks()[0];
+    // При системном отключении MediaRecorder может продолжать выдавать
+    // блоки тишины. Прерванную фразу не отправляем на вставку.
+    track.onmute = track.onended = () => {
+      if (job.stream === stream) fail(job, "interrupted");
+    };
+    if (track.muted || track.readyState === "ended") return fail(job, "interrupted");
     recorder.start();
     label.textContent = "Вставить текст";
     button.className = "active";

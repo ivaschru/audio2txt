@@ -11,7 +11,6 @@ import android.content.pm.ServiceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioManager
-import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.IBinder
@@ -214,25 +213,18 @@ class RecorderService : Service() {
 
     @android.annotation.TargetApi(29)
     private fun observeMicrophone(recorder: AudioRecord): AudioManager.AudioRecordingCallback {
-        val callback = object : AudioManager.AudioRecordingCallback() {
-            override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>) {
-                // Android can silence a still-running recorder if a call
-                // takes audio input. Pause the take at the last written
-                // position. The user can resume when the input is free.
-                if (recording !== recorder || paused || closing) return
-                if (configs.any { it.clientAudioSessionId == recorder.audioSessionId && it.isClientSilenced }) {
-                    paused = true
-                    runCatching { recorder.stop() }
-                    app.capture?.copy(paused=true,level=0.0)?.let {
-                        app.setTake(it)
-                        display(it)
-                    }
-                    app.message("Микрофон занят. Продолжите запись, когда он освободится.")
-                }
+        // Обычную запись можно продолжить с последней записанной позиции.
+        // Обновление уведомления и экрана остаётся на главном потоке.
+        return recorder.observeSilence(mainExecutor) {
+            if (recording !== recorder || paused || closing) return@observeSilence
+            paused = true
+            runCatching { recorder.stop() }
+            app.capture?.copy(paused=true,level=0.0)?.let {
+                app.setTake(it)
+                display(it)
             }
+            app.message("Микрофон занят. Продолжите запись, когда он освободится.")
         }
-        recorder.registerAudioRecordingCallback(mainExecutor,callback)
-        return callback
     }
 
     private fun done() {

@@ -6,6 +6,7 @@ on:
       - ios/**
       - macos/Resources/model-sizes.json
       - macos/Sources/Audio2TXT/ModelProgress.swift
+      - macos/Sources/Audio2TXT/MicrophonePCM.swift
       - macos/Sources/Audio2TXT/Transcript.swift
       - macos/Sources/Audio2TXT/LibrarySync.swift
       - macos/Sources/Audio2TXT/TranscriptionDictionary.swift
@@ -21,6 +22,7 @@ on:
       - ios/**
       - macos/Resources/model-sizes.json
       - macos/Sources/Audio2TXT/ModelProgress.swift
+      - macos/Sources/Audio2TXT/MicrophonePCM.swift
       - macos/Sources/Audio2TXT/Transcript.swift
       - macos/Sources/Audio2TXT/LibrarySync.swift
       - macos/Sources/Audio2TXT/TranscriptionDictionary.swift

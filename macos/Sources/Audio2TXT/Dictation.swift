@@ -318,16 +318,20 @@ final class Dictation: ObservableObject {
                 guard let self, let session, self.session === session else { return }
                 self.decode(chunk, session: session)
             }
+            let interrupted: (String) -> Void = { [weak self, weak session] message in
+                guard let self, let session, self.session === session, session.capture != nil else { return }
+                self.fail(message)
+            }
             do {
                 if let engine = prepared?.engineForCurrentDevice() {
                     let capture = DictationCapture(engine: engine, onChunk: onChunk)
                     // Core Audio can reconfigure the input even without a
                     // device change. Rebuild the graph if the cached one fails.
-                    if (try? capture.start()) != nil { session.capture = capture }
+                    if (try? capture.start(onInterruption: interrupted)) != nil { session.capture = capture }
                 }
                 if session.capture == nil {
                     let capture = DictationCapture(onChunk: onChunk)
-                    try capture.start()
+                    try capture.start(onInterruption: interrupted)
                     session.capture = capture
                 }
                 self.phase = .listening

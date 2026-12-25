@@ -182,6 +182,31 @@ final class MeetingRecordingTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(values.dropFirst(12_000).first), 0.2, accuracy: 0.002)
     }
 
+    // Проверяем каждый вход отдельно. Если конвертер просто взял первый
+    // канал, одинаковый сигнал на всех входах скрыл бы потерю голоса.
+    func testDictationPreservesEachInputBeforeResampling() throws {
+        for tag in [kAudioChannelLayoutTag_Stereo, kAudioChannelLayoutTag_DiscreteInOrder | 3,
+                    kAudioChannelLayoutTag_Unknown | 3] {
+            let layout = try XCTUnwrap(AVAudioChannelLayout(layoutTag: tag))
+            let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channelLayout: layout)
+            let microphone = try MicrophonePCM(format)
+            let input = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 960))
+            input.frameLength = 960
+            let channels = try XCTUnwrap(input.floatChannelData)
+            let count = Int(format.channelCount)
+            for speaker in 0..<count {
+                for c in 0..<count {
+                    for frame in 0..<960 { channels[c][frame] = c == speaker ? 0.3 : 0 }
+                }
+                let mono = try microphone.mono(input)
+                XCTAssertEqual(mono.format.channelCount, 1)
+                XCTAssertEqual(mono.frameLength, input.frameLength)
+                XCTAssertEqual(try XCTUnwrap(mono.floatChannelData)[0][959], 0.3 / Float(count), accuracy: 0.0001)
+                XCTAssertThrowsError(try microphone.mono(mono))
+            }
+        }
+    }
+
     func testCallWithDiscreteMicrophoneChannels() async throws {
         try await checkCall(layout: kAudioChannelLayoutTag_DiscreteInOrder | 3, rate: 48_000, interleaved: false)
     }
