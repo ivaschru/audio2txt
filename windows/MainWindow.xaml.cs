@@ -203,6 +203,7 @@ public partial class MainWindow : Window
     private void DetachDesktop()
     {
         exiting = true;
+        DropUpdate();
         timer.Stop();
         online.Stop();
         meetings.Dispose();
@@ -315,6 +316,7 @@ public partial class MainWindow : Window
 
     private void Maintenance()
     {
+        if (!checking) UpdatePackage.RemoveUnused(UpdateDirectory, stagedUpdate?.PathOnDisk);
         try { library.ExpireAudio(row => busy.Contains(row.Id) || playing == row); }
         catch (Exception ex) { Status("Не удалось очистить папку записи. " + ex.Message); }
     }

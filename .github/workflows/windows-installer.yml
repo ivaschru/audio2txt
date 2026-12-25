@@ -99,3 +99,47 @@ jobs:
           # .NET скомплектован с приложением. Установленный SDK раннера
           # не должен скрыть ошибку выбора облегчённого пакета.
           Get-Item (Join-Path (Split-Path $app) 'coreclr.dll'), (Join-Path (Split-Path $app) 'Resources\uv.exe') -ErrorAction Stop
+
+  upgrade:
+    needs: package
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: windows-x64-unsigned
+      - name: Upgrade from 1.7.4 and verify tray restart
+        shell: pwsh
+        run: |
+          # Последний выпуск до внедрения отдельной подписи ставим вручную.
+          # В тестовой программе только одноразовый ключ, в EXE – ключ выпуска.
+          $old = Join-Path $env:RUNNER_TEMP 'Audio2TXT-1.7.4-Windows-x64-Offline-Setup.exe'
+          Invoke-WebRequest "https://github.com/ivaschru/audio2txt/releases/download/windows-v1.7.4-beta.1/$(Split-Path $old -Leaf)" -OutFile $old
+          if ((Get-FileHash $old).Hash -ne 'c5556a52c1134e93682682597c7a903aa221202ca4f78d5a594f476c9840f188') {
+            throw 'Unexpected previous installer'
+          }
+          $reg = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Audio2TXT'
+          $install = Start-Process $old -ArgumentList '/S' -Wait -PassThru
+          if ($install.ExitCode -ne 0 -or (Get-ItemProperty $reg).DisplayVersion -ne '1.7.4') {
+            throw 'Previous installer failed'
+          }
+          $data = New-Item -ItemType Directory -Force -Path "$env:LOCALAPPDATA\Audio2TXT"
+          $settings = Join-Path $data.FullName 'settings.json'
+          '{"sendUsage":false,"checkUpdates":false,"seenStart":true}' | Set-Content $settings -Encoding utf8
+          $setup = (Get-Item './Audio2TXT-*-Windows-x64-Offline-Setup.exe').FullName
+          $version = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($setup).FileVersion
+          dotnet run --project windows/Tests/Portable.csproj -c Release -- upgrade-test windows/Audio2TXT.csproj $setup
+          if ($LASTEXITCODE -ne 0) { throw 'Upgrade harness failed' }
+          if ((Get-ItemProperty $reg).DisplayVersion -ne $version) { throw 'Wrong version after upgrade' }
+          $expected = "$env:LOCALAPPDATA\Programs\Audio2TXT\Versions\$version\Audio2TXT.exe"
+          Start-Sleep -Seconds 8
+          $app = Get-CimInstance Win32_Process -Filter "Name='Audio2TXT.exe'" | Where-Object ExecutablePath -eq $expected
+          if (!$app -or $app.CommandLine -notmatch '--tray') { throw 'Missing new tray process' }
+          if ((Get-Content $settings -Raw | ConvertFrom-Json).sendUsage -ne $false) { throw 'Opt-out lost' }
+          Write-Host "OK 1.7.4 -> $version, --tray and opt-out"
+          Stop-Process -Id $app.ProcessId

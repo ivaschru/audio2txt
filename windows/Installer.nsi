@@ -23,6 +23,7 @@ VIAddVersionKey "LegalCopyright" "Audio2TXT"
     !uninstfinalize '"${SIGN_TOOL}" "%1"' = 0
 !endif
 !include "nsDialogs.nsh"
+Var UpdateMode
 Var DisableUsageBox
 Var DisableUsage
 
@@ -33,7 +34,7 @@ Page custom ShowPrivacy LeavePrivacy
 
 !insertmacro MUI_PAGE_INSTFILES
 ; После обычной установки программу можно запустить сразу. При /S
-; эта страница пропускается, повторного запуска после /UPDATE нет.
+; страницу пропускаем. /UPDATE отдельно запускает клиент в трее.
 !define MUI_FINISHPAGE_RUN "$INSTDIR\Versions\${VERSION}\Audio2TXT.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "Запустить Audio2TXT"
 !insertmacro MUI_PAGE_FINISH
@@ -68,6 +69,21 @@ FunctionEnd
 
 Section "Audio2TXT" SecMain
     SetShellVarContext current
+    ; Беты с одинаковым номером X.Y.Z используют один каталог. При
+    ; автообновлении ждём выхода приложения до первой записи в него.
+    ; У обычной установки нет /UPDATE и нет автоматического перезапуска.
+    ${GetParameters} $0
+    ClearErrors
+    ${GetOptions} $0 "/UPDATE" $1
+    IfErrors CopyFilesNow
+    StrCpy $UpdateMode "1"
+    System::Call 'kernel32::OpenMutexW(i 0x100000, i 0, w "Local\Audio2TXT.Library") p.r2'
+    StrCmp $2 0 CopyFilesNow
+    System::Call 'kernel32::WaitForSingleObject(p r2, i 60000) i.r3'
+    System::Call 'kernel32::CloseHandle(p r2)'
+    StrCmp $3 0 CopyFilesNow
+    StrCmp $3 128 CopyFilesNow CopyFailed
+CopyFilesNow:
     SetOutPath "$INSTDIR\Versions\${VERSION}"
     ClearErrors
     ; A new version gets its own directory. A failed copy does not
@@ -98,19 +114,7 @@ Section "Audio2TXT" SecMain
 !ifdef NEEDS_RUNTIME
     DetailPrint "Для запуска нужен Microsoft Windows Desktop Runtime 10 x64."
 !endif
-    ; Только проверенное фоновое обновление просит перезапуск. Старое
-    ; окно освобождает тот же mutex при выходе. Не запускаем два клиента.
-    ${GetParameters} $0
-    ClearErrors
-    ${GetOptions} $0 "/UPDATE" $1
-    IfErrors Done
-    System::Call 'kernel32::OpenMutexW(i 0x100000, i 0, w "Local\Audio2TXT.Library") p.r2'
-    StrCmp $2 0 Launch
-    System::Call 'kernel32::WaitForSingleObject(p r2, i 60000) i.r3'
-    System::Call 'kernel32::CloseHandle(p r2)'
-    StrCmp $3 0 Launch
-    StrCmp $3 128 Launch Done
-Launch:
+    StrCmp $UpdateMode "1" 0 Done
     Exec '"$INSTDIR\Versions\${VERSION}\Audio2TXT.exe" --tray'
     Goto Done
 PrivacyFailed:

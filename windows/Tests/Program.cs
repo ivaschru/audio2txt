@@ -4,6 +4,12 @@ using System.Net.Http.Headers;
 using System.Text.Json;
 using Audio2TXT;
 
+if (args is ["verify-update" or "upgrade-test", string project, string setup])
+{
+    await UpdateCheck.CheckArtifact(project, setup, args[0] == "upgrade-test");
+    return;
+}
+
 static void Require(bool condition, string message)
 {
     if (!condition) throw new InvalidDataException(message);
@@ -120,6 +126,7 @@ try
     Console.WriteLine("OK dictionary migration, spelling, speaker boundaries and cloud payload");
     Console.WriteLine("OK touch tap, vertical scroll, partial and full left swipe, reversal and right swipe");
     await CardSyncCheck.Run(Path.Combine(temporary.FullName, "cards"));
+    await UpdateCheck.Run(Path.Combine(temporary.FullName, "updates"));
     await ParityCheck.Run(Path.Combine(temporary.FullName, "parity"));
     await ModelDownloadCheck.Run(Path.Combine(temporary.FullName, "model-check"));
     await CloudJobsCheck.Run(Path.Combine(temporary.FullName, "jobs"));

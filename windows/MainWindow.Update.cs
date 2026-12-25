@@ -1,84 +1,115 @@
-using System.Diagnostics;
 using System.Net.Http;
-using System.Security.Cryptography;
+using System.Reflection;
+using System.Windows;
+using System.Windows.Controls;
 
 namespace Audio2TXT;
 
 public partial class MainWindow
 {
-    // Держим проверанный файл открытым без разрешения на запись/замену
-    // вплоть до CreateProcess. После скачивания окно может долго оставаться
-    // активным, а запись или диктовка могут начаться в любой момент.
-    private FileStream? stagedUpdate;
-    private async Task StageUpdate(HttpClient client, WindowsRelease release)
+    // Номер канала и ключ зашиты в сам клиент. Ни лента, ни сервер
+    // загрузок не могут выбрать другой ключ проверки.
+    private static readonly byte[] UpdatePublicKey = Convert.FromBase64String(typeof(App).Assembly
+        .GetCustomAttributes<AssemblyMetadataAttribute>().Single(a => a.Key == "WindowsUpdatePublicKey").Value!);
+    private string UpdateDirectory => Path.Combine(library.Root, "Updates");
+    private UpdatePackage? stagedUpdate;
+    private CancellationTokenSource? updateRequest;
+    private bool requestedUpdate;
+    private string updateMessage = "";
+    private TextBlock? updateLabel, lastCheckLabel;
+    private Button? checkButton, cancelUpdateButton;
+
+    private void DisplayUpdate(string message)
     {
-        var publisher = await Task.Run(() => Authenticode.Publisher(Environment.ProcessPath!));
-        if (publisher == null)
+        updateMessage = message;
+        if (updateLabel != null) updateLabel.Text = message;
+        if (checkButton != null)
         {
-            Status("Доступна версия " + release.Version + ". Текущая сборка без доверенной подписи. Откройте выпуски в настройках.");
-            return;
+            checkButton.IsEnabled = !checking;
+            checkButton.Content = stagedUpdate == null ? "Проверить обновления" : "Установить и перезапустить";
         }
-        var dir = Directory.CreateDirectory(Path.Combine(library.Root, "Updates"));
-        string path = Path.Combine(dir.FullName, $"Audio2TXT-{release.Version}-{Guid.NewGuid():N}.exe");
-        FileStream? stream = null;
-        try
+        if (cancelUpdateButton != null)
+            cancelUpdateButton.Visibility = updateRequest != null || stagedUpdate != null ? Visibility.Visible : Visibility.Collapsed;
+        if (lastCheckLabel != null)
         {
-            await using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                await using var input = await client.GetStreamAsync(release.Installer);
-                await input.CopyToAsync(output);
-            }
-            stream = File.OpenRead(path);
-            var digest = Convert.ToHexStringLower(await SHA256.HashDataAsync(stream));
-            if (!string.Equals(digest, release.Digest, StringComparison.OrdinalIgnoreCase) ||
-                publisher != await Task.Run(() => Authenticode.Publisher(path)) ||
-                FileVersionInfo.GetVersionInfo(path).FileVersion != release.Version.ToString())
-                throw new InvalidDataException("Проверка обновления не пройдена. Текущая версия сохранена.");
-            DropUpdate();
-            stagedUpdate = stream;
-            stream = null;
-            Status("Версия " + release.Version + " установится, когда программа будет свободна в фоне.");
-        }
-        finally
-        {
-            stream?.Dispose();
-            if (stagedUpdate?.Name != path) File.Delete(path);
+            var prefs = library.Preferences;
+            lastCheckLabel.Text = prefs.LastUpdateCheck is { } last
+                ? $"Последняя проверка {last.LocalDateTime:g}" +
+                    (prefs.CheckUpdates ? $"\nСледующая проверка с {last.AddDays(1).LocalDateTime:g}" : "")
+                : "Проверок пока не было";
         }
     }
 
     private void DropUpdate()
     {
-        if (stagedUpdate == null) return;
-        var path = stagedUpdate.Name;
-        stagedUpdate.Dispose();
+        updateRequest?.Cancel();
+        updateRequest = null;
+        stagedUpdate?.Dispose();
         stagedUpdate = null;
-        File.Delete(path);
+        requestedUpdate = false;
+        DisplayUpdate("");
     }
 
-    private bool TryInstallUpdate()
+    private async Task StageUpdate(HttpClient client, WindowsRelease release, bool requested, CancellationToken token)
     {
-        if (stagedUpdate == null) return false;
+        DisplayUpdate($"Загружаем и проверяем {release.Display}…");
+        // Сохраняем дополнительное требование Authenticode для клиента,
+        // поставленного с подписью издателя. Для обычной беты независимо
+        // от наличия сертификата обязательна подпись пакета Ed25519.
+        var package = await UpdatePackage.Download(client, release, VersionNumber, BetaNumber,
+            UpdatePublicKey, UpdateDirectory, token);
         try
         {
-            var prefs = library.Preferences;
-            if (!prefs.CheckUpdates || !prefs.InstallUpdates) { DropUpdate(); return false; }
-            if (IsActive || OwnedWindows.Cast<System.Windows.Window>().Any(x => x.IsVisible) ||
-                capture != null || dictation.Busy || busy.Count > 0 || updatingCloud || preparing ||
-                login != null || isPlaying || editing != null || unsaved || importing || exiting) return false;
-            using var setup = Process.Start(new ProcessStartInfo(stagedUpdate.Name)
+            await Task.Run(() =>
             {
-                UseShellExecute = false, ArgumentList = { "/S", "/UPDATE" }
-            });
-            stagedUpdate.Dispose();
+                package.CheckFileVersion();
+                var publisher = Authenticode.Publisher(Environment.ProcessPath!);
+                if (publisher != null && publisher != Authenticode.Publisher(package.PathOnDisk))
+                    throw new InvalidDataException("Издатель обновления отличается от установленного приложения.");
+            }, token);
+            token.ThrowIfCancellationRequested();
+            var prefs = library.Preferences;
+            if (exiting || !requested && !(prefs.CheckUpdates && prefs.InstallUpdates)) return;
+            stagedUpdate = package;
+            requestedUpdate = requested;
+            DisplayUpdate($"Версия {release.Display} готова. Установим, когда приложение освободится и будет в фоне.");
+        }
+        finally
+        {
+            if (stagedUpdate != package) package.Dispose();
+        }
+    }
+
+    // Вызов из таймера не должен закрыть активное окно. Явное нажатие
+    // «Установить и перезапустить» снимает только ожидание ухода в фон.
+    // Перед запуском не отдаём управление диспетчеру между проверкой
+    // занятости и созданием процесса, чтобы не оборвать новую запись.
+    private bool TryInstallUpdate(bool now = false)
+    {
+        if (stagedUpdate is not { } package) return false;
+        var prefs = library.Preferences;
+        bool automatic = prefs.CheckUpdates && prefs.InstallUpdates;
+        if (!requestedUpdate && !automatic && !now) { DropUpdate(); return false; }
+        if (!UpdatePackage.CanInstall(now, automatic || requestedUpdate, IsActive,
+            capture != null, dictation.Busy, busy.Count > 0 || !localJobs.WhenIdle.IsCompleted ||
+            updatingCloud || preparing || login != null || isPlaying || editing != null || unsaved ||
+            importing || exiting || OwnedWindows.Cast<Window>().Any(x => x.IsVisible)))
+        {
+            if (now) DisplayUpdate("Дождитесь завершения работы. Обновление готово к установке.");
+            return false;
+        }
+        try
+        {
+            using var setup = package.Launch();
             stagedUpdate = null;
+            package.Dispose();
             _ = Exit();
             return true;
         }
         catch (Exception ex)
         {
-            stagedUpdate?.Dispose();
-            stagedUpdate = null;
-            Status("Не удалось установить обновление. " + ex.Message);
+            DropUpdate();
+            DisplayUpdate("Не удалось установить обновление. " + ex.Message);
             return false;
         }
     }

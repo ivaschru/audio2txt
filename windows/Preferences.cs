@@ -318,13 +318,29 @@ public partial class MainWindow
         else
         {
             Line("Audio2TXT для Windows  ·  " + WindowsRelease.Label(VersionNumber, BetaNumber));
-            Toggle("Проверять обновления автоматически", prefs.CheckUpdates, enabled => prefs.CheckUpdates = enabled);
-            Toggle("Устанавливать подписанные обновления в фоне", prefs.InstallUpdates, enabled => prefs.InstallUpdates = enabled);
-            Line("При включённых автопроверке и автоустановке программа обновится после завершения работы в фоне. Для автоустановки нужна подписанная версия Audio2TXT.", true);
-            Line(prefs.LastUpdateCheck is { } last ? $"Последняя проверка {last.LocalDateTime:g}" : "Проверок пока не было", true);
-            if (prefs.CheckUpdates && prefs.LastUpdateCheck is { } date)
-                Line($"Следующая проверка с {date.AddDays(1).LocalDateTime:g}", true);
-            ActionButton("Проверить обновления", async (_, _) => await CheckVersion(true));
+            CheckBox? install = null;
+            Toggle("Проверять обновления автоматически", prefs.CheckUpdates, enabled =>
+            {
+                prefs.CheckUpdates = enabled;
+                install!.IsEnabled = enabled;
+                ChangeAutomaticUpdates(enabled);
+            });
+            install = Toggle("Устанавливать обновления автоматически", prefs.InstallUpdates, enabled =>
+            {
+                prefs.InstallUpdates = enabled;
+                ChangeAutomaticUpdates(enabled);
+            });
+            install.IsEnabled = prefs.CheckUpdates;
+            Line("Audio2TXT проверит подпись обновления и перезапустится в фоне, когда закончатся запись, диктовка и расшифровка.", true);
+            lastCheckLabel = Line("", true);
+            updateLabel = Line("", true);
+            checkButton = ActionButton("Проверить обновления", async (_, _) =>
+            {
+                if (stagedUpdate != null) TryInstallUpdate(true);
+                else await CheckVersion(true);
+            });
+            cancelUpdateButton = ActionButton("Отменить обновление", (_, _) => DropUpdate());
+            DisplayUpdate(updateMessage);
             ActionButton("Открыть выпуски на GitHub", (_, _) => Cloud.Open(new Uri(ReleasePage)));
         }
     }
@@ -418,37 +434,66 @@ public partial class MainWindow
         .GetCustomAttributes(typeof(System.Reflection.AssemblyMetadataAttribute), false)
         .Cast<System.Reflection.AssemblyMetadataAttribute>().Single(a => a.Key == "WindowsBeta").Value!);
     private bool checking;
+    // Если проверка уже прошла сегодня, включение автоустановки всё
+    // равно должно подхватить доступный выпуск на ближайшем тике таймера.
+    private void ChangeAutomaticUpdates(bool enabled)
+    {
+        if (enabled) library.Preferences.LastUpdateCheck = null;
+        else if (!requestedUpdate) DropUpdate();
+        DisplayUpdate(updateMessage);
+    }
+
     private async Task CheckVersion(bool manual)
     {
         var prefs = library.Preferences;
-        if (checking || (!manual && (!prefs.CheckUpdates || prefs.LastUpdateCheck?.AddDays(1) > DateTimeOffset.UtcNow))) return;
+        if (checking || stagedUpdate != null || exiting ||
+            !manual && (!prefs.CheckUpdates || prefs.LastUpdateCheck?.AddDays(1) > DateTimeOffset.UtcNow)) return;
         checking = true;
+        using var request = new CancellationTokenSource(TimeSpan.FromMinutes(15));
+        updateRequest = request;
         try
         {
-            if (manual) Status("Проверяем обновления…");
+            DisplayUpdate("Проверяем обновления…");
             using var client = new HttpClient();
             client.DefaultRequestHeaders.UserAgent.ParseAdd("Audio2TXT-Windows/" + VersionNumber);
-            using var json = JsonDocument.Parse(await client.GetStringAsync("https://api.github.com/repos/ivaschru/audio2txt/releases?per_page=100"));
+            using var json = JsonDocument.Parse(await client.GetStringAsync(
+                "https://api.github.com/repos/ivaschru/audio2txt/releases?per_page=100", request.Token));
+            request.Token.ThrowIfCancellationRequested();
             var latest = WindowsRelease.Latest(json.RootElement, includeBeta: BetaNumber > 0);
             prefs.LastUpdateCheck = DateTimeOffset.UtcNow;
             library.SaveSettings();
             if (latest == null || !latest.NewerThan(VersionNumber, BetaNumber))
             {
-                if (manual) Status(latest == null ? "Нет выпусков для этого канала обновлений." : "Установлена актуальная версия.");
+                DisplayUpdate(latest == null ? "Нет выпусков для этого канала обновлений." : "Установлена актуальная версия.");
                 return;
             }
-            if (!manual && !prefs.CheckUpdates) return;
-            if (manual) { Cloud.Open(latest.Page); return; }
-            if (!prefs.InstallUpdates || latest.Installer == null)
+            if (latest.Signature == null || latest.Installer == null)
             {
-                ShowLibrary();
-                if (MessageBox.Show(this, $"Доступна версия {latest.Display} для Windows. Открыть страницу загрузки?",
-                    "Audio2TXT", MessageBoxButton.YesNo) == MessageBoxResult.Yes) Cloud.Open(latest.Page);
+                DisplayUpdate($"Для версии {latest.Display} нет подписанного пакета. Текущая версия сохранена.");
                 return;
             }
-            await StageUpdate(client, latest);
+            DisplayUpdate($"Доступна версия {latest.Display}.");
+            // Одна только автопроверка не даёт разрешения на установку.
+            // Скрытую библиотеку не открываем поверх звонка или диктовки.
+            if (!manual && !prefs.InstallUpdates)
+            {
+                Status(updateMessage + " Откройте настройки обновлений.");
+                return;
+            }
+            if (manual && MessageBox.Show(this, $"Скачать версию {latest.Display} и установить в фоне, когда приложение освободится?",
+                "Audio2TXT", MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
+            await StageUpdate(client, latest, manual, request.Token);
         }
-        catch (Exception ex) { Status("Не удалось проверить обновления. " + ex.Message); }
-        finally { checking = false; }
+        catch (OperationCanceledException) when (request.IsCancellationRequested)
+        {
+            DisplayUpdate(updateRequest == null ? "" : "Время ожидания обновления истекло. Повторите проверку.");
+        }
+        catch (Exception ex) { DisplayUpdate("Не удалось обновить Audio2TXT. " + ex.Message); }
+        finally
+        {
+            updateRequest = null;
+            checking = false;
+            DisplayUpdate(updateMessage);
+        }
     }
 }
