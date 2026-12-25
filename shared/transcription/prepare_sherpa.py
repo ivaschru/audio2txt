@@ -8,6 +8,14 @@ import zipfile
 
 VERSION = Path(__file__).with_name("sherpa.version").read_text().strip()
 
+# В core для arm64 и universal2 одна версия ORT 1.24.4, но разные
+# сборки. На Apple Silicon отдельная сборка заметно быстрее в GigaAM.
+# Оставляем универсальный Python-модуль и исходную библиотеку Intel.
+ARM_CORE = (
+    "f1/23/ed1bf845ff79c9c80ed5f06b637a2381679ce3eae8bae06fefb42067779e",
+    "81fb128979500c9fb8ea9edc8b19ede3bdd0d41df0626ecf4a90bca3368e823b",
+)
+
 # Пакеты собираются для целевой платформы. Windows-установщик собирает Linux,
 # а из универсального macOS-приложения package.sh выделяет оба среза.
 # Для каждого wheel закреплены путь на PyPI и SHA-256 всего архива.
@@ -63,7 +71,16 @@ def prepare(target, destination, cache):
         else:
             # Модуль запрашивает точное имя через @loader_path, редактор –
             # стабильное короткое имя. Оба открывают одну подписанную библиотеку.
-            path = Path(package.extract("sherpa_onnx/lib/libonnxruntime.1.24.4.dylib", destination))
+            member = "sherpa_onnx/lib/libonnxruntime.1.24.4.dylib"
+            path = Path(package.extract(member, destination))
+            # Собираем оба среза на любом Mac до подписи. При упаковке
+            # отдельных DMG package.sh оставит нужный срез. Распаковываем
+            # второй wheel вне приложения, чтобы не затереть срез Intel.
+            filename = f"sherpa_onnx_core-{VERSION}-py3-none-macosx_11_0_arm64.whl"
+            with wheel(cache, filename, ARM_CORE) as arm, tempfile.TemporaryDirectory() as tmp:
+                native = arm.extract(member, tmp)
+                subprocess.run(["lipo", str(path), "-replace", "arm64", native,
+                                "-output", str(path)], check=True)
             path.chmod(0o755)
             path.with_name("libonnxruntime.dylib").symlink_to(path.name)
 
