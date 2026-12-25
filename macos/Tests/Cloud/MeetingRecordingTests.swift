@@ -48,6 +48,23 @@ final class MeetingRecordingTests: XCTestCase {
             try XCTUnwrap(receive)(copy, AVAudioTime.hostTime(forSeconds: seconds))
             data.update(repeating: 0, count: count)
         }
+
+        // При звонке вместо моно Mac может выдать три входа без разметки
+        // динамиков. Подаём тон по очереди на каждый вход и на все вместе.
+        func sendArray(at seconds: Double, format: AVAudioFormat, active: Int?) throws {
+            let frames = AVAudioFrameCount(format.sampleRate / 10)
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames))
+            buffer.frameLength = frames
+            let channels = try XCTUnwrap(buffer.floatChannelData)
+            for channel in 0..<Int(format.channelCount) {
+                for frame in 0..<Int(frames) {
+                    let tone = Float(0.3 * sin(2 * .pi * 1_000 * Double(frame) / format.sampleRate))
+                    channels[channel][frame * buffer.stride] = active == nil || active == channel ? tone : 0
+                }
+            }
+            let copy = try XCTUnwrap(Self.copyPCM(buffer.audioBufferList, format: format))
+            try XCTUnwrap(receive)(copy, AVAudioTime.hostTime(forSeconds: seconds))
+        }
     }
 
     private final class Power {
@@ -163,6 +180,53 @@ final class MeetingRecordingTests: XCTestCase {
         let values = try samples("microphone.caf")
         XCTAssertEqual(try XCTUnwrap(values.dropFirst(7_200).first), 0)
         XCTAssertEqual(try XCTUnwrap(values.dropFirst(12_000).first), 0.2, accuracy: 0.002)
+    }
+
+    func testCallWithDiscreteMicrophoneChannels() async throws {
+        try await checkCall(layout: kAudioChannelLayoutTag_DiscreteInOrder | 3, rate: 48_000, interleaved: false)
+    }
+
+    func testCallWithUnknownInterleavedMicrophoneChannels() async throws {
+        try await checkCall(layout: kAudioChannelLayoutTag_Unknown | 3, rate: 44_100, interleaved: true)
+    }
+
+    private func checkCall(layout: AudioChannelLayoutTag, rate: Double, interleaved: Bool) async throws {
+        let layout = try XCTUnwrap(AVAudioChannelLayout(layoutTag: layout))
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate,
+                                   interleaved: interleaved, channelLayout: layout)
+        let capture = recorder()
+        try await capture.start()
+        try mic.send(at: 10, level: 0.2)
+        func reconnectMicrophone() async {
+            let reopened = expectation(description: "Смена формата микрофона")
+            mic.didStart = { reopened.fulfill() }
+            mic.changed?()
+            await fulfillment(of: [reopened], timeout: 3)
+        }
+        await reconnectMicrophone()
+        for (index, active) in [0, 1, 2, nil].enumerated() {
+            try mic.sendArray(at: 10.1 + Double(index) / 10, format: format, active: active)
+        }
+        await reconnectMicrophone()
+        try mic.send(at: 10.5, level: 0.2)
+        // Тишина собеседника не должна маскировать пропажу микрофона в M4A.
+        for index in 0..<6 { try output.send(at: 10 + Double(index) / 10, level: 0, stereo: true) }
+        let result = try await capture.finish { _ in }
+        XCTAssertEqual(result.duration, 0.6, accuracy: 0.001)
+        XCTAssertEqual(mic.starts, 3)
+        XCTAssertEqual(output.starts, 1)
+        let pcm = try samples("microphone.caf")
+        let mix = try samples("mix.m4a")
+        XCTAssertEqual(pcm.count, 28_800)
+        // Смотрим внутри каждого пакета, вдали от границ ресемплера и AAC.
+        for (index, expected) in [Float(0.2), 0.1, 0.1, 0.1, 0.3, 0.2].enumerated() {
+            let offset = index * 4_800 + 1_800
+            let peak = pcm.dropFirst(offset).prefix(1_200).map(abs).max()
+            XCTAssertEqual(try XCTUnwrap(peak), expected, accuracy: 0.003, "Пакет \(index)")
+            if (1...4).contains(index) {
+                XCTAssertGreaterThan(mix.dropFirst(offset).prefix(1_200).map(abs).max() ?? 0, 0.01)
+            }
+        }
     }
 
     func testStartupFailureClosesTapWithoutPowerAssertion() async throws {
