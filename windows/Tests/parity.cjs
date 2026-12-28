@@ -17,10 +17,16 @@ async function main() {
   let browser;
   try {
     const lines = readline.createInterface({input: host.stdout});
+    // Считываем оба поля старта до загрузки страницы, иначе быстрый
+    // сервер успеет отправить метки устройств при запуске Chromium.
+    let resolveOffsets;
+    const ready = new Promise(resolve => { resolveOffsets = resolve; });
+    lines.once("line", () => { if (!extract) lines.once("line", line => resolveOffsets(JSON.parse(line))); });
     const [pageUrl] = await Promise.race([
       once(lines, "line"),
       once(host, "exit").then(() => { throw Error("Origin stopped before startup"); })
     ]);
+    const offsets = extract ? null : await ready;
     browser = await chromium.launch({executablePath: process.env.CHROME, headless: true,
       // Allow the random 127.0.0.1 port only. Even a worker issuing its own
       // request cannot reach the internet through this temporary browser.
@@ -54,7 +60,8 @@ async function main() {
       if (["infer", "pcm", "extracted"].includes(message.type)) host.stdin.write(JSON.stringify(message) + "\n");
       if (message.type === "ready") {
         if (extract) page.evaluate(() => { void window.extractCloudAudio(); }).catch(reject);
-        else page.evaluate(speakers => { void window.runAudio2TXT(speakers); }, mode !== "off").catch(reject);
+        else page.evaluate(({speakers, offsets}) => { void window.runAudio2TXT(speakers, {}, 0, offsets); },
+          {speakers: mode !== "off", offsets}).catch(reject);
       }
       if (message.type === "error") reject(new Error(message.message));
       if (message.type === "result") {
@@ -65,6 +72,8 @@ async function main() {
       }
     });
     await page.addInitScript(() => {
+      // У headless Chromium, в отличие от WebView2, может отсутствовать и сам объект chrome.
+      window.chrome ??= {};
       window.chrome.webview = {
         postMessage: value => void window.receive(value),
         addEventListener(name, callback) { if (name === "message") window.nativeReply = callback; }

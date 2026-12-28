@@ -72,6 +72,7 @@ async function main() {
     let source = video([440,1320]);
     const server = http.createServer((request,response)=>{
         const types={"index.html":"text/html","host.js":"text/javascript","prepare.js":"text/javascript",
+            "meeting-wav.mjs":"text/javascript",
             "worker-pcm-v3.js":"text/javascript","model-cache-v2.js":"text/javascript","pcm.js":"text/javascript",
             "dictation.js":"text/javascript","dictation-worker.js":"text/javascript",
             "decoder/portable-normalize.mjs":"text/javascript","decoder/ffmpeg-core.js":"text/javascript",

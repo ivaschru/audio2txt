@@ -65,6 +65,10 @@ if __name__ == "__main__":
     # старой версии. Gradle копирует все файлы каталога в APK.
     (OUT / "bpe.vocab").unlink(missing_ok=True)
     shared = ROOT.parent / "shared/transcription"
+    # Общий код встречи берём из текущего коммита, без исполняемых
+    # обновлений с сервера при первом распознавании.
+    for module in (shared / "portable-engine").glob("meeting*.mjs"):
+        shutil.copyfile(module, OUT / module.name)
     for name in ("GigaAM.LICENSE", "dictation.js", "dictation-worker.js", "silero.js"):
         shutil.copyfile(shared / "dictation" / name, OUT / name)
     for name in ("sherpa-onnx.LICENSE.txt", "onnxruntime.LICENSE", "onnxruntime.ThirdPartyNotices.txt"):

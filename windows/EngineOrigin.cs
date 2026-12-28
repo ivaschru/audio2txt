@@ -19,6 +19,7 @@ internal sealed class EngineOrigin : IDisposable
     private readonly Dictionary<string, string> files = new(StringComparer.Ordinal);
     private readonly string cookie, entry;
     public Uri Page { get; }
+    public int[]? TrackOffsets { get; }
 
     public EngineOrigin(string resources, string models, string audio)
     {
@@ -43,6 +44,21 @@ internal sealed class EngineOrigin : IDisposable
         entry = $"/{job}/";
         files[entry] = Path.Combine(engine, "index.html");
         files[entry + "recording"] = audio;
+        // AudioMixer уже проставил паузы при смене устройства и выровнял
+        // обе дорожки по одному секундомеру. Повторно смещать их нельзя.
+        // Импортированные файлы хранятся в собственных каталогах без пары.
+        if (Path.GetFileName(audio) == "Audio.wav")
+        {
+            var folder = Path.GetDirectoryName(audio)!;
+            var microphone = Path.Combine(folder, "Microphone.wav");
+            var system = Path.Combine(folder, "System.wav");
+            if (File.Exists(microphone) && File.Exists(system))
+            {
+                files[entry + "microphone"] = microphone;
+                files[entry + "system"] = system;
+                TrackOffsets = [0, 0];
+            }
+        }
         listener.Start();
         Page = new Uri($"http://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}{entry}");
         _ = AcceptAsync(stop.Token);

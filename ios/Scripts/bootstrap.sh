@@ -17,7 +17,7 @@ engine="$work/PortableEngine"
 native="$work/Native"
 source="$repo"
 if [[ $# -eq 0 ]]; then
-    revision=d108eb30b4c53b55e1241037942fb04d7e16ec3d
+    revision=dc0c04e6434dc02c4e75ebd3e2ccae10d1b39552
     source="$work/source"
     mkdir -p "$source"
     git -C "$repo" archive "$revision" shared/transcription/portable-engine \

@@ -399,13 +399,13 @@ class AudioApp : Application() {
         }
     }
 
-    fun record(dictate: Boolean) {
+    fun record(dictate: Boolean, projection: Intent? = null) {
         check(ready) { "Библиотека ещё открывается." }
         if (capture != null || recognizing) return
         stopPlayer()
         if (!dictate) {
             ContextCompat.startForegroundService(this,Intent(this,RecorderService::class.java)
-                .setAction("start").putExtra("localOwner",account?.id))
+                .setAction("start").putExtra("localOwner",account?.id).putExtra("projection",projection))
             return
         }
         check(canDictate) { "Сначала скачайте GigaAM в настройках Audio2TXT." }

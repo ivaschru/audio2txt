@@ -65,6 +65,7 @@ def prepareEngine = tasks.register('prepareEngine', Exec) {
     workingDir rootDir
     commandLine 'python3', 'scripts/prepare_engine.py'
     inputs.files rootProject.file('scripts/prepare_engine.py'), rootProject.file('scripts/engine.sha256')
+    inputs.files rootProject.fileTree('../shared/transcription/portable-engine') { include 'meeting*.mjs' }
     inputs.files rootProject.file('../shared/transcription/dictation/dictation.js'),
         rootProject.file('../shared/transcription/dictation/dictation-worker.js'),
         rootProject.file('../shared/transcription/dictation/silero.js'),

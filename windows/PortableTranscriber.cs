@@ -94,7 +94,8 @@ internal static class PortableTranscriber
                             await web.ExecuteScriptAsync(wave is null
                                 ? "void window.runAudio2TXT(" + JsonSerializer.Serialize(speakers) + "," +
                                     JsonSerializer.Serialize(settings?.Rates(speakers) ?? []) + "," +
-                                    JsonSerializer.Serialize(durationMs / 1000.0) + ");"
+                                    JsonSerializer.Serialize(durationMs / 1000.0) + "," +
+                                    JsonSerializer.Serialize(origin.TrackOffsets) + ");"
                                 : "void window.extractCloudAudio();");
                             break;
                         case "pcm" when wave != null:

@@ -708,9 +708,19 @@ function drawSheet(force = false) {
                 btn("К настройкам","quiet",()=>show("settings"),"left")];
             break;
         }
+        case "meeting":
+            title="Микрофон и звук приложений";
+            content=[
+                el("p","","Android запросит разрешение на захват. Audio2TXT сохранит только звук. Микрофон и звук приложений будут записаны отдельно."),
+                el("p","muted","Во время звонка микрофон может быть занят, а голоса участников недоступны. Для Zoom и Google Meet надёжнее импортировать запись встречи."),
+                btn("Продолжить","primary fill",close(()=>native("meeting")),"mic"),
+                btn("Импорт из файлов","quiet fill",close(()=>native("import")),"folder")
+            ];
+            break;
         case "add":
             title="Добавить";
             content=[group(link("Импорт из файлов",close(()=>native("import")),"folder"),
+                link("Микрофон и звук приложений",()=>show("meeting"),"mic"),
                 link("Диктовка",close(()=>state.giga?native("record",{dictation:true}):show("settings")),"text"))];
             break;
         case "item": {

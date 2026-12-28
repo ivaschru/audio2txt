@@ -1,3 +1,4 @@
+import {isMeeting, splitMeeting} from "./meeting-wav.mjs";
 import createFFmpegCore from "./decoder/ffmpeg-core.js";
 import {normalize} from "./decoder/portable-normalize.mjs";
 
@@ -56,6 +57,18 @@ self.onmessage = async ({data}) => {
     }
     if (total && total !== size) throw Error("Не удалось прочитать запись целиком.");
     const input = await source.get();
+    if (data.split && await isMeeting(input)) {
+      const outputs = [];
+      try {
+        for (const name of ["microphone", "system"]) outputs.push(await sink(root, name));
+        await splitMeeting(input, ...outputs.map(out => out.write));
+      } finally {
+        for (const out of outputs) out.close();
+      }
+      const tracks = await Promise.all(outputs.map(async out => ({pcm: await out.get(), offset: 0})));
+      self.postMessage({type:"result", tracks});
+      return;
+    }
     const core = await createFFmpegCore();
     const output = await sink(root, "pcm");
     try {

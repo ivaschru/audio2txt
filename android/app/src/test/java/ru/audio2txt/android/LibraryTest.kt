@@ -17,6 +17,19 @@ class LibraryTest {
         Cue(90, 1970, "1", "Привет & <мир>"), Cue(1670, 3720005, null, "=HYPERLINK(\"тест\")")))
     private fun open() = Library(temp.root).apply { load() }
 
+    @Test fun recoverInterleavedMeeting() {
+        val row = Recording("Встреча", file="meeting.wav")
+        val audio = open().beginCapture(row)
+        // Прерывание посреди кадра не должно сдвигать системную дорожку.
+        audio.writeBytes(ByteArray(Wave.MEETING_HEADER + 64000 + 3))
+        val recovered = open().require(row.id)
+        assertEquals(1000L, recovered.duration)
+        assertEquals(64060L, audio.length())
+        val header = audio.readBytes()
+        assertEquals("mic+sys1data", String(header,44,12))
+        assertEquals(2, ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN).getShort(22).toInt())
+    }
+
     @Test fun killedDuringCapture() {
         val row = Recording("Запись", file="audio.wav")
         val audio = open().beginCapture(row)

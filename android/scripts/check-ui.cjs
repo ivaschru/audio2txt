@@ -39,6 +39,11 @@ async function main() {
         await button("Импорт или диктовка").click();
         await button("Импорт из файлов").click();
         await last("import");
+        await button("Импорт или диктовка").click();
+        await button("Микрофон и звук приложений").click();
+        assert.equal(await page.getByText(/Для Zoom и Google Meet/).count(),1);
+        await button("Продолжить").click();
+        await last("meeting");
         await button("Настройки").click();
         // Запрос должен быть доступен и без сеанса. В нативную команду
         // подготовки письма не передаются адрес пользователя и содержимое библиотеки.

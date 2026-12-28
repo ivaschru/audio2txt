@@ -35,28 +35,29 @@ async function once(name, data, report, transfer) {
   finally { worker.terminate(); workers.delete(worker); }
 }
 
-async function recognize(pcm, speakers, dictation) {
+async function recognize(pcm, speakers, dictation, meeting = false, report = progress) {
   // Avoid overlapping the large WASM initializations on low-memory phones.
   // Nemotron reads the full PCM and releases its heap before GigaAM starts.
   let activity;
   if (speakers) {
-    progress("Разметка говорящих", 9);
+    report("Разметка говорящих", 9);
     activity = await once("diarizer/worker-pcm-v3.js", {pcm,turnsOnly:true},
-      m => progress("Разметка говорящих", 9 + (m.label === "Размечаю говорящих" ? 5 + 17 * ratio(m) : 5 * ratio(m))));
+      m => report("Разметка говорящих", 9 + (m.label === "Размечаю говорящих" ? 5 + 17 * ratio(m) : 5 * ratio(m))));
   }
   const start = speakers ? 31 : 9;
   const span = speakers ? 49 : 90;
-  progress("Распознавание речи", start);
+  report("Распознавание речи", start);
   // Only dictation has a Silero plan. Recordings keep the original
   // segmentation even with speakers disabled or a dictionary enabled.
   const asr = new Worker(assets + (dictation ? "dictation-worker.js" : "worker-pcm-v3.js"));
-  const input = dictation ? {pcm, ...dictation} : {pcm,diarize:speakers};
+  const input = dictation ? {pcm, ...dictation} : {pcm,diarize:speakers || meeting};
   workers.add(asr);
   try {
     const draft = await request(asr, input, m => {
       const part = m.label === "Распознаю речь" ? .15 + .85 * ratio(m) : .15 * ratio(m);
-      progress("Распознавание речи", start + span * part);
+      report("Распознавание речи", start + span * part);
     });
+    if (meeting && (!speakers || !draft.document.cues.length)) return draft;
     if (!draft.document.cues.length) throw Error("В записи не обнаружена речь.");
     if (!speakers) return draft.document;
 
@@ -76,9 +77,9 @@ async function recognize(pcm, speakers, dictation) {
       const result = await once("diarizer/worker-pcm-v3.js", {
         type:"separate-overlaps", pcm, words:draft.words, turns:activity.turns, asrPort:port2
       }, m => {
-        if (m.label === "Разделяю наложения голосов") progress(m.label, 80 + 19 * ratio(m));
+        if (m.label === "Разделяю наложения голосов") report(m.label, 80 + 19 * ratio(m));
       }, [port2]);
-      return result.document;
+      return meeting ? {document: result.document, words: draft.words} : result.document;
     } finally { port1.close(); }
   } finally { asr.terminate(); workers.delete(asr); }
 }
@@ -87,7 +88,7 @@ window.runAudio2TXT = async (speakers, dictation) => {
   let response;
   try {
     progress("Подготовка аудио", 1);
-    const {pcm} = await once("prepare.js",{url:new URL("recording",location.href).href,memory:dictation},
+    const {pcm, tracks} = await once("prepare.js",{url:new URL("recording",location.href).href,memory:dictation,split:!dictation},
       m => progress("Подготовка аудио", 1 + 6 * ratio(m)));
     let plan;
     if (dictation) {
@@ -96,8 +97,15 @@ window.runAudio2TXT = async (speakers, dictation) => {
       if (!blocks.some(block => block.speech)) throw Error("Речь не обнаружена. Попробуйте продиктовать ещё раз.");
       plan = {blocks};
     }
-    const document = await recognize(pcm, speakers && !dictation, plan);
-    document.duration_ms = Math.round(pcm.size / 32);
+    let document;
+    if (tracks) {
+      const {recognizeMeeting} = await import(assets + "meeting-host.mjs");
+      document = await recognizeMeeting(tracks, speakers,
+        (input, report) => recognize(input, speakers, null, true, report), once, progress);
+    } else {
+      document = await recognize(pcm, speakers && !dictation, plan);
+      document.duration_ms = Math.round(pcm.size / 32);
+    }
     response = {type:"result", document};
   } catch (e) {
     response = {type:"error",message:e.message || String(e)};
@@ -139,7 +147,7 @@ window.extractAudio = async () => {
 window.clearPCM = async () => {
   const root = await navigator.storage?.getDirectory?.().catch(() => undefined);
   if (!root) return;
-  await Promise.all(["source","pcm"].map(async name => {
+  await Promise.all(["source","pcm","microphone","system"].map(async name => {
     try { await root.removeEntry(name); }
     catch (error) {
       // terminate() может вернуться до снятия блокировки SyncAccessHandle.

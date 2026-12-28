@@ -56,6 +56,9 @@ class RecorderService : Service() {
     @Volatile private var paused = false
     @Volatile private var closing = false
     @Volatile private var recording: AudioRecord? = null
+    @Volatile private var playback: AudioRecord? = null
+    private var projection: android.media.projection.MediaProjection? = null
+    private var meeting = false
     private var task: Job? = null
     private var take: Take? = null
     private var lastUpdate = 0L
@@ -73,7 +76,10 @@ class RecorderService : Service() {
                         lastUpdate = 0L
                     }
                     // Unblock a pending read when switching to pause or stop.
-                    if (closing || paused) runCatching { recording?.stop() }
+                    if (closing || paused) {
+                        runCatching { recording?.stop() }
+                        runCatching { playback?.stop() }
+                    }
                     app.capture?.let {
                         if (!closing) app.setTake(it.copy(paused=paused, level=0.0))
                         display(app.capture ?: it)
@@ -81,17 +87,37 @@ class RecorderService : Service() {
                 }
             }
             "start" -> if (existing == null) {
+                @Suppress("DEPRECATION")
+                val permission = intent.getParcelableExtra<Intent>("projection")
+                meeting = permission != null && Build.VERSION.SDK_INT >= 29
                 val row = Recording("Запись на Android · " + app.dateTitle(),
-                    file="audio.wav",localOwner=intent.getStringExtra("localOwner"))
+                    file=if (meeting) "meeting.wav" else "audio.wav",localOwner=intent.getStringExtra("localOwner"))
                 val first = Take(row.id,false)
                 take = first
                 try {
                     notifications(channel,"Запись Audio2TXT")
-                    startTyped(notification,notice(first),ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                    val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    if (permission != null && Build.VERSION.SDK_INT >= 29) {
+                        // Сначала foreground с нужным типом и только затем
+                        // погашение токена. Видеодисплей не создаётся.
+                        startTyped(notification,notice(first),type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                        projection = getSystemService(android.media.projection.MediaProjectionManager::class.java)
+                            .getMediaProjection(android.app.Activity.RESULT_OK,permission)
+                            ?: throw SecurityException()
+                        projection?.registerCallback(object : android.media.projection.MediaProjection.Callback() {
+                            override fun onStop() {
+                                if (take?.id != first.id || closing) return
+                                closing = true
+                                runCatching { recording?.stop() }
+                                runCatching { playback?.stop() }
+                                app.message("Android остановил захват. Сохраняю записанную часть.")
+                            }
+                        },android.os.Handler(mainLooper))
+                    } else startTyped(notification,notice(first),type)
                     app.setTake(first)
                     record(row,first)
                 } catch (_: SecurityException) {
-                    app.message("Разрешите микрофон и начните запись из открытого приложения.")
+                    app.message(if (meeting) "Не удалось получить разрешение на захват звука." else "Разрешите микрофон и начните запись из открытого приложения.")
                     done()
                 }
             }
@@ -105,7 +131,7 @@ class RecorderService : Service() {
         val pause = if (state.paused) "Продолжить" else "Пауза"
         return Notification.Builder(this,channel).setSmallIcon(R.drawable.status)
             .setContentTitle(if (state.dictated) "Диктовка Audio2TXT" else "Запись Audio2TXT")
-            .setContentText(if (closing) "Сохранение записи" else if (state.paused) "Пауза" else "Микрофон включён")
+            .setContentText(if (closing) "Сохранение записи" else if (state.paused) "Пауза" else if (meeting) "Микрофон и звук приложений" else "Микрофон включён")
             .setContentIntent(appIntent()).setOngoing(true).setOnlyAlertOnce(true)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setUsesChronometer(!state.paused && !closing)
@@ -119,11 +145,28 @@ class RecorderService : Service() {
         getSystemService(NotificationManager::class.java).notify(notification,notice(state))
     }
 
+    @android.annotation.TargetApi(29)
+    @SuppressLint("MissingPermission")
+    private fun openPlayback(source: android.media.projection.MediaProjection, size: Int): AudioRecord {
+        // Только доступные сторонним приложениям типы воспроизведения.
+        // Android не отдаёт таким способом канал голосовой связи.
+        val capture = android.media.AudioPlaybackCaptureConfiguration.Builder(source)
+            .addMatchingUsage(android.media.AudioAttributes.USAGE_MEDIA)
+            .addMatchingUsage(android.media.AudioAttributes.USAGE_GAME)
+            .addMatchingUsage(android.media.AudioAttributes.USAGE_UNKNOWN).build()
+        val format = AudioFormat.Builder().setSampleRate(Wave.RATE)
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build()
+        return AudioRecord.Builder().setAudioFormat(format).setBufferSizeInBytes(size)
+            .setAudioPlaybackCaptureConfig(capture).build()
+    }
+
     @SuppressLint("MissingPermission")
     private fun record(row: Recording, initial: Take) {
         task = app.scope.launch {
             var seconds = 0L
             var failure: String? = null
+            var systemHeard = false
+            var micHeard = false
             try {
                 seconds = withContext(Dispatchers.IO) {
                     val wake = getSystemService(PowerManager::class.java)
@@ -134,7 +177,7 @@ class RecorderService : Service() {
                     val file = app.library.beginCapture(row)
                     try {
                         FileOutputStream(file).use { output ->
-                            output.write(ByteArray(Wave.HEADER))
+                            output.write(Wave.header(0,meeting))
                             val min = AudioRecord.getMinBufferSize(Wave.RATE,AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT)
                             val recorder = AudioRecord(MediaRecorder.AudioSource.MIC,Wave.RATE,
                                 AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT,maxOf(4096,min*2))
@@ -142,28 +185,51 @@ class RecorderService : Service() {
                             val callback = if (Build.VERSION.SDK_INT >= 29) observeMicrophone(recorder) else null
                             try {
                                 if (recorder.state != AudioRecord.STATE_INITIALIZED) throw IOException("Не удалось открыть микрофон.")
+                                val second = if (Build.VERSION.SDK_INT >= 29)
+                                    projection?.let { openPlayback(it,maxOf(8192,min*2)) } else null
+                                playback = second
                                 val samples = ShortArray(1024)
-                                val bytes = ByteArray(samples.size * 2)
+                                val remote = ShortArray(samples.size)
+                                val stride = if (second != null) 4 else 2
+                                val bytes = ByteArray(samples.size * stride)
                                 var written = 0L
                                 var framesSinceSync = 0L
                                 while (!closing && written < Wave.RATE * 21600L) {
                                     if (paused) {
                                         if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) recorder.stop()
+                                        if (second?.recordingState == AudioRecord.RECORDSTATE_RECORDING) second.stop()
                                         kotlinx.coroutines.delay(60)
                                         continue
                                     }
-                                    if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) recorder.startRecording()
+                                    if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                                        second?.startRecording()
+                                        recorder.startRecording()
+                                    }
                                     val n = recorder.read(samples,0,samples.size,AudioRecord.READ_BLOCKING)
                                     if (closing || paused) continue
                                     if (n < 0) throw IOException("Android прервал доступ к микрофону.")
+                                    // Запрашиваем столько же кадров, сколько получено
+                                    // с микрофона. Пауза прерывает оба блокирующих чтения.
+                                    val count = second?.read(remote,0,n,AudioRecord.READ_BLOCKING) ?: 0
+                                    if (paused || closing) continue
+                                    if (count < 0) throw IOException("Прервалась запись звука приложений.")
                                     var rms = 0.0
                                     for (i in 0 until n) {
                                         val sample = samples[i].toInt()
                                         rms += sample.toDouble()*sample
-                                        bytes[2*i] = sample.toByte()
-                                        bytes[2*i+1] = (sample shr 8).toByte()
+                                        val pos = stride*i
+                                        bytes[pos] = sample.toByte()
+                                        bytes[pos+1] = (sample shr 8).toByte()
+                                        if (second != null) {
+                                            val y = if (i < count) remote[i].toInt() else 0
+                                            bytes[pos+2] = y.toByte()
+                                            bytes[pos+3] = (y shr 8).toByte()
+                                            rms += y.toDouble()*y
+                                            systemHeard = systemHeard || y != 0
+                                            micHeard = micHeard || sample != 0
+                                        }
                                     }
-                                    output.write(bytes,0,n*2)
+                                    output.write(bytes,0,n*stride)
                                     written += n
                                     framesSinceSync += n
                                     if (framesSinceSync >= Wave.RATE*5) {
@@ -184,6 +250,9 @@ class RecorderService : Service() {
                                     }
                                 }
                             } finally {
+                                runCatching { playback?.stop() }
+                                playback?.release()
+                                playback = null
                                 recording = null
                                 if (Build.VERSION.SDK_INT >= 29 && callback != null)
                                     recorder.unregisterAudioRecordingCallback(callback)
@@ -203,6 +272,9 @@ class RecorderService : Service() {
                 if (seconds == 0L) app.message(failure ?: "Запись не содержит звука.")
                 else {
                     if (failure != null) app.message("Сохранил записанную часть. " + failure)
+                    else if (meeting && !systemHeard && !micHeard) app.message("Обе дорожки без звука. Импортируйте запись встречи.")
+                    else if (meeting && !systemHeard) app.message("Звук приложений недоступен. Сохранён только микрофон.")
+                    else if (meeting && !micHeard) app.message("Микрофон без звука. Сохранён только звук приложений.")
                     app.update()
                 }
             } catch (e: Exception) {
@@ -217,6 +289,10 @@ class RecorderService : Service() {
         // Обновление уведомления и экрана остаётся на главном потоке.
         return recorder.observeSilence(mainExecutor) {
             if (recording !== recorder || paused || closing) return@observeSilence
+            if (meeting) {
+                app.message("Микрофон занят. Продолжаю запись доступного звука приложений.")
+                return@observeSilence
+            }
             paused = true
             runCatching { recorder.stop() }
             app.capture?.copy(paused=true,level=0.0)?.let {
@@ -229,6 +305,8 @@ class RecorderService : Service() {
 
     private fun done() {
         take = null
+        projection?.stop()
+        projection = null
         app.setTake(null)
         ServiceCompat.stopForeground(this,ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -238,6 +316,7 @@ class RecorderService : Service() {
         closing = true
         // Leave the IO coroutine time to close and finalize a recoverable WAV.
         runCatching { recording?.stop() }
+        runCatching { playback?.stop() }
         super.onDestroy()
     }
 }

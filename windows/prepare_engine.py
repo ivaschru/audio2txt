@@ -33,6 +33,13 @@ def source_files():
     # Для локальной сборки и CI действует один lock. Архив читаем по точным
     # именам, не разворачивая репозиторий или произвольные пути в дистрибутив.
     local = os.environ.get('AUDIO2TXT_MAC_SOURCE')
+    # В монорепозитории исходники этой ревизии обычно уже на диске.
+    # Для автономной сборки до публикации Git-коммита проверяем их по
+    # тому же lock. Старые неполные checkout получают закреплённый архив.
+    if not local and all((PROJECT.parent / name).is_file() and
+                         hashlib.sha256((PROJECT.parent / name).read_bytes()).hexdigest() == digest
+                         for name, digest in LOCK['sources'].items()):
+        local = PROJECT.parent
     if local:
         return {name: verified(name, (Path(local) / name).read_bytes(), digest)
                 for name, digest in LOCK['sources'].items()}

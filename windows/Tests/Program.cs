@@ -47,6 +47,7 @@ if (args is ["serve", string resources, string models, string audio])
     // The test runner keeps stdin open until the worker has sent its result.
     using var origin = new EngineOrigin(resources, models, audio);
     Console.WriteLine(origin.Page.AbsoluteUri);
+    Console.WriteLine(JsonSerializer.Serialize(origin.TrackOffsets));
     // Для проверки на синтетической записи используем отдельный файл
     // настроек. Ни CLI, ни тесты не читают словарь владельца компьютера.
     var dictionaryFile = Environment.GetEnvironmentVariable("AUDIO2TXT_TEST_DICTIONARY");
@@ -263,6 +264,19 @@ try
 
 
     var original = Path.Combine(dir, "Audio.wav");
+    using (var meeting = new EngineOrigin(dir, dir, original))
+    using (var client = new HttpClient(new HttpClientHandler { UseProxy = false }) { BaseAddress = meeting.Page })
+    {
+        Require(meeting.TrackOffsets is [0, 0] && origin.TrackOffsets == null, "recorded pair only");
+        Require((await client.GetAsync("system")).StatusCode == HttpStatusCode.NotFound, "private loopback");
+        await client.GetStringAsync("");
+        foreach (var track in new[] { "microphone", "system" })
+        {
+            var bytes = await client.GetByteArrayAsync(track);
+            Require(bytes.SequenceEqual(File.ReadAllBytes(Path.Combine(dir, track == "system" ?
+                "System.wav" : "Microphone.wav"))), "aligned source " + track);
+        }
+    }
     Require(await CloudAudio.UploadAsync(original, _ => throw new Exception("WAV recoded"),
         path => Task.FromResult(path)) == original && File.Exists(original), "WAV unchanged");
     // У переименованного MP4 проверяем обе ветви отказа: без дорожки
