@@ -9,7 +9,7 @@
     <Nullable>enable</Nullable>
     <AssemblyName>Audio2TXT</AssemblyName>
     <RootNamespace>Audio2TXT</RootNamespace>
-    <Version>1.7.5</Version>
+    <Version>1.7.6</Version>
     <!-- Это открытый ключ обновлений Windows. Выпуск должен сохранять
          его до согласованного перехода всех действующих клиентов. -->
     <WindowsUpdatePublicKey>QFhmZjFMiolVtnwSF0iUPVQ3Ict7pHnrAKUv4HWXIU4=</WindowsUpdatePublicKey>
