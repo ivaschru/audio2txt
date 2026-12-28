@@ -7,6 +7,21 @@ import XCTest
 // Подменяем только аппаратные входы. Часы, пересчёт частоты, запись CAF,
 // сведение и сохранение M4A проходят тем же путём, что и на встрече.
 final class MeetingRecordingTests: XCTestCase {
+    func testMeetingSourcesUseHardwareClockAndNeverGuessFromFileNames() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let audio = folder.appendingPathComponent("mix.m4a")
+        let clocks = [TrackSnapshot(filename: "system.caf", time: 100),
+                      TrackSnapshot(filename: "microphone.caf", time: 100.055)]
+        try JSONEncoder().encode(clocks).write(to: folder.appendingPathComponent("tracks.json"))
+        try Data([0]).write(to: folder.appendingPathComponent("microphone.caf"))
+        XCTAssertNil(EngineLocalServer.meetingOffsets(for: audio))
+        try Data([0]).write(to: folder.appendingPathComponent("system.caf"))
+        XCTAssertEqual(EngineLocalServer.meetingOffsets(for: audio), [55, 0])
+        XCTAssertNil(EngineLocalServer.meetingOffsets(for: folder.appendingPathComponent("import.m4a")))
+    }
+
     private final class Input: MeetingInput {
         var receive: Receive?
         var changed: (() -> Void)?

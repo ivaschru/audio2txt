@@ -12,11 +12,30 @@ final class EngineLocalServer: @unchecked Sendable {
     private let resources: URL
     private let models: URL
     private let audio: URL
+    let trackOffsets: [Double]?
+
+    // Открываем только известную пару рекордера, никогда не используем
+    // полученный из JSON путь. Для импортов и старых записей остаётся mix.
+    static func meetingOffsets(for audio: URL) -> [Double]? {
+        guard audio.lastPathComponent == "mix.m4a" else { return nil }
+        let directory = audio.deletingLastPathComponent()
+        guard let data = try? Data(contentsOf: directory.appendingPathComponent("tracks.json")),
+              let tracks = try? JSONDecoder().decode([TrackSnapshot].self, from: data) else { return nil }
+        let starts = ["microphone.caf", "system.caf"].compactMap { name -> Double? in
+            guard FileManager.default.isReadableFile(atPath: directory.appendingPathComponent(name).path) else { return nil }
+            return tracks.first { $0.filename == name }?.time
+        }
+        guard starts.count == 2, let origin = starts.min() else { return nil }
+        // Совпадает с AudioMixer.mix, включая округление до кадра захвата.
+        let rate = AudioMixer.format.sampleRate
+        return starts.map { (($0 - origin) * rate).rounded() * 1000 / rate }
+    }
 
     init(resources: URL, models: URL, audio: URL) throws {
         self.resources = resources
         self.models = models
         self.audio = audio
+        trackOffsets = Self.meetingOffsets(for: audio)
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         listener = try NWListener(using: parameters)
@@ -129,6 +148,9 @@ final class EngineLocalServer: @unchecked Sendable {
             file = resources.appending(path: "index.html")
         } else if path == origin + "recording" {
             file = audio
+        } else if trackOffsets != nil && (path == origin + "microphone" || path == origin + "system") {
+            let name = path == origin + "microphone" ? "microphone.caf" : "system.caf"
+            file = audio.deletingLastPathComponent().appendingPathComponent(name)
         } else if path.hasPrefix(assetPrefix) {
             let relative = String(path.dropFirst(assetPrefix.count))
             // Serves signed resources in a folder and an allowlist of model

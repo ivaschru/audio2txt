@@ -1,3 +1,4 @@
+import {prepareRecording, recognizeMeeting} from "./meeting-host.mjs";
 import {LocalProgress} from "./progress.mjs";
 
 // The native app grants this page access only to one recording and the
@@ -53,7 +54,11 @@ function send(worker, data, report, transfer) {
     worker.onerror = event => reject(new Error(event.message || "Не удалось запустить локальный модуль."));
     worker.onmessage = ({data}) => {
       if (data.type === "progress") report(data);
-      if (data.type === "error") reject(new Error(data.message));
+      if (data.type === "error") {
+        const error = new Error(data.message);
+        if (data.sourceFailure) error.name = "TrackReadError";
+        reject(error);
+      }
       if (data.type === "result") resolve(data);
     };
     worker.postMessage(data, transfer);
@@ -73,7 +78,7 @@ function progress(label, percent) {
   bridge.postMessage({type: "progress", label, percent});
 }
 
-async function recognize(pcm, speakers, meter) {
+async function recognize(pcm, speakers, meter, meeting = false) {
   const asr = new Worker(assets + "worker-pcm-v3.js");
   const diarizer = speakers ? new Worker(assets + "diarizer/worker-pcm-v3.js", {type: "module"}) : null;
   // Оба обработчика читают один PCM. Учитываем только их счётчики аудио.
@@ -87,10 +92,13 @@ async function recognize(pcm, speakers, meter) {
   }
   try {
     const [draft, activity] = await Promise.all([
-      pass(asr, {pcm, diarize: speakers}, "speech", "Распознаю речь"),
+      pass(asr, {pcm, diarize: speakers || meeting}, "speech", "Распознаю речь"),
       diarizer && pass(diarizer, {pcm, turnsOnly: true}, "voices", "Размечаю говорящих")
         .finally(() => diarizer.terminate()),
     ]);
+    // Для фильтра нужны таймкоды и при выключенных подписях говорящих.
+    // Отдельно возвращаем слова первого прохода и итог после разделения.
+    if (meeting && (!speakers || !draft.document.cues.length)) return draft;
     if (!draft.document.cues.length) throw new Error("В записи не обнаружена речь.");
     if (!speakers) return draft.document;
 
@@ -113,7 +121,7 @@ async function recognize(pcm, speakers, meter) {
         data => {
           if (data.label === "Разделяю наложения голосов") meter.overlaps(data);
         }, [port2]);
-      return result.document;
+      return meeting ? {document: result.document, words: draft.words} : result.document;
     } finally {
       port1.close();
     }
@@ -124,22 +132,33 @@ async function recognize(pcm, speakers, meter) {
   }
 }
 
-window.runAudio2TXT = async (speakers, history = {}, duration = 0) => {
+window.runAudio2TXT = async (speakers, history = {}, duration = 0, offsets = null) => {
   try {
     const meter = new LocalProgress(speakers, history, progress);
     const root = await navigator.storage.getDirectory();
     let document, timing;
     try {
-      const {pcm} = await once("prepare.js", {url: new URL("recording", location.href).href},
-        () => meter.preparing(duration));
-      // Mono s16 at 16 kHz gives 32 bytes per millisecond. Preserve the
-      // decoder's end time even when container metadata rounds it differently.
-      meter.prepared(pcm.size / 32000);
-      document = await recognize(pcm, speakers, meter);
-      document.duration_ms = Math.round(pcm.size / 32);
-      timing = meter.finish();
+      const input = await prepareRecording((name, output, split) => once("prepare.js",
+        {url: new URL(name, location.href).href, output, split: split},
+        () => meter.preparing(duration)), offsets);
+      if (input.tracks) {
+        document = await recognizeMeeting(input.tracks, speakers, async (pcm, report) => {
+          const pass = new LocalProgress(speakers, history, report);
+          pass.prepared(pcm.size / 32000);
+          return recognize(pcm, speakers, pass, true);
+        }, once, progress);
+        // Два прохода и корреляция не должны искажать историю скорости
+        // обычных однофайловых записей.
+        timing = null;
+      } else {
+        const {pcm} = input;
+        meter.prepared(pcm.size / 32000);
+        document = await recognize(pcm, speakers, meter);
+        document.duration_ms = Math.round(pcm.size / 32);
+        timing = meter.finish();
+      }
     } finally {
-      await Promise.allSettled(["source", "pcm"].map(name => root.removeEntry(name)));
+      await Promise.allSettled(["source", "pcm", "microphone", "system"].map(name => root.removeEntry(name)));
     }
     bridge.postMessage({type: "result", document, timing});
   } catch (error) {

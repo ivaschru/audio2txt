@@ -46,6 +46,7 @@ final class MacTranscriber: NSObject, WKScriptMessageHandler, WKNavigationDelega
     private let history: LocalProgressHistory?
     private let progress: (String, Int) -> Void
     private let inFlight = DispatchGroup()
+    private var offsets: [Double]?
     private var view: WKWebView?
     private var pending: CheckedContinuation<Data, Error>?
 
@@ -66,6 +67,7 @@ final class MacTranscriber: NSObject, WKScriptMessageHandler, WKNavigationDelega
         defer { server.stop() }
         let page = try await server.start()
         let engine = MacTranscriber(speakers: speakers, duration: duration, progress: progress)
+        engine.offsets = server.trackOffsets
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await engine.load(page, models: models)
@@ -158,8 +160,9 @@ final class MacTranscriber: NSObject, WKScriptMessageHandler, WKNavigationDelega
               let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
         switch type {
         case "ready":
-            view?.callAsyncJavaScript("window.runAudio2TXT(speakers, history, duration);",
-                arguments: ["speakers": speakers, "history": history?.samples ?? [:], "duration": duration ?? 0],
+            view?.callAsyncJavaScript("window.runAudio2TXT(speakers, history, duration, offsets);",
+                arguments: ["speakers": speakers, "history": history?.samples ?? [:], "duration": duration ?? 0,
+                            "offsets": offsets as Any? ?? NSNull()],
                 in: nil, in: .page) { [weak self] result in
                 if case .failure(let error) = result { self?.complete(.failure(error)) }
             }
