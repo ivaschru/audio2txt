@@ -46,6 +46,39 @@ async function checkRecognition(page) {
     assert.deepEqual(result.split.document.cues.map(word=>word.text),["Проверка","словаря","Проверка","словаря"]);
 }
 
+// Запускаем той же командой, что и обычную запись. Имя URL тоже одно
+// и то же. Отличить два источника от стерео может только декодер файла.
+// Тестовые ответы распознавателя одинаковы на обоих каналах. Сигнал
+// с микрофона тише в четыре раза, поэтому в тексте остаётся одна фраза.
+async function checkAutomaticTracks(page, setSource) {
+    const {meetingHeader} = await import(path.join(decoder,"meeting-wav.mjs"));
+    const frames = 32000;
+    const stereo = new Int16Array(frames * 2);
+    for (let i = 0; i < frames; i++) {
+        const sample = Math.round(3000 * Math.sin(2 * Math.PI * 440 * i / 16000));
+        stereo[2*i] = sample;
+        stereo[2*i+1] = sample * 4;
+    }
+    setSource(Buffer.concat([meetingHeader(frames), Buffer.from(stereo.buffer)]));
+    // Новая WebView на каждую расшифровку, как на устройстве. Прогресс
+    // предыдущего задания не скроет сообщения первого прохода.
+    await page.reload();
+    const result = await page.evaluate(async ()=>{
+        await runAudio2TXT(false,false);
+        const dir = await navigator.storage.getDirectory();
+        const files = [];
+        for await (const key of dir.keys()) files.push(key);
+        return {reply:messages.at(-1), stages:messages.filter(m=>m.type==="progress").map(m=>m.label), files};
+    });
+    assert.equal(result.reply.type,"result",result.reply.message);
+    assert(result.stages.some(s=>s.startsWith("Микрофон")));
+    assert(result.stages.some(s=>s.startsWith("Системный звук")));
+    assert(result.stages.includes("Подавление эха"));
+    assert.equal(result.reply.document.duration_ms,2000);
+    assert.equal(result.reply.document.cues.map(c=>c.text).join(" "),"Проверка словаря");
+    assert.deepEqual(result.files,[]);
+}
+
 // A sustained signal forces a 3 second overlap at 21.5 seconds. Keep the
 // real planner, PCM reader, dictation worker and bridge. Substitute only
 // the model responses so this test needs no microphone or GigaAM weights.
@@ -72,7 +105,8 @@ async function main() {
     let source = video([440,1320]);
     const server = http.createServer((request,response)=>{
         const types={"index.html":"text/html","host.js":"text/javascript","prepare.js":"text/javascript",
-            "meeting-wav.mjs":"text/javascript",
+            "meeting-wav.mjs":"text/javascript","meeting-host.mjs":"text/javascript",
+            "meeting-worker.mjs":"text/javascript","meeting.mjs":"text/javascript",
             "worker-pcm-v3.js":"text/javascript","model-cache-v2.js":"text/javascript","pcm.js":"text/javascript",
             "dictation.js":"text/javascript","dictation-worker.js":"text/javascript",
             "decoder/portable-normalize.mjs":"text/javascript","decoder/ffmpeg-core.js":"text/javascript",
@@ -124,6 +158,7 @@ async function main() {
             if (pcm.readInt16LE(i-2)<=0 && pcm.readInt16LE(i)>0) positive++;
         assert(Math.abs(positive-440)<3,"Не выбрана первая дорожка: "+positive);
         await checkRecognition(page);
+        await checkAutomaticTracks(page, bytes=>{ source = bytes; });
         source = execFileSync("ffmpeg",["-loglevel","error","-f","lavfi","-i","sine=frequency=440:duration=23",
             "-ar","16000","-f","wav","pipe:1"]);
         await checkDictation(page);
@@ -131,7 +166,7 @@ async function main() {
         const silent = await run();
         assert.equal(silent.at(-1).type,"error");
         assert(!silent.some(m=>m.type==="pcm"));
-        console.log("Проверены первая аудиодорожка ("+positive+" Гц), разбор наложений, склейка диктовки и видео без звука");
+        console.log("Проверены первая дорожка ("+positive+" Гц), наложения, автоматическая обработка двух источников, диктовка и видео без звука");
     } finally {
         await browser?.close();
         server.close();

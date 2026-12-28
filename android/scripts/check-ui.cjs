@@ -36,14 +36,18 @@ async function main() {
         const empty={ready:true,rows:[],giga:true,models:true,retention:365,dictationSpelling:"фипо = Fippo",theme:"system",dark:false,speakerExport:true};
         await render(empty);
         assert.equal(await page.getByRole("heading",{name:"Мои записи"}).count(),1);
+        // Обычная запись не открывает выбор источников и не просит
+        // передать захват экрана. Проверяем саму команду на границе с Kotlin.
+        await button("Начать запись на Android").click();
+        assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"record"});
         await button("Импорт или диктовка").click();
+        assert.deepEqual(await page.locator("dialog .list-button").allTextContents(),
+            ["Импорт из файлов","Диктовка"]);
         await button("Импорт из файлов").click();
         await last("import");
         await button("Импорт или диктовка").click();
-        await button("Микрофон и звук приложений").click();
-        assert.equal(await page.getByText(/Для Zoom и Google Meet/).count(),1);
-        await button("Продолжить").click();
-        await last("meeting");
+        await button("Диктовка").click();
+        assert.deepEqual(await page.evaluate(()=>commands.at(-1)),{action:"record",dictation:true});
         await button("Настройки").click();
         // Запрос должен быть доступен и без сеанса. В нативную команду
         // подготовки письма не передаются адрес пользователя и содержимое библиотеки.
@@ -273,8 +277,16 @@ async function main() {
             const send = (type,part)=>touch.send("Input.dispatchTouchEvent",{type,
                 touchPoints:part==null ? [] : [{x:x+dx*part,y:y+dy*part}]});
             await send("touchStart",0);
-            await send("touchMove",0.6);
-            await send("touchMove",1);
+            // При вертикальном жесте Chromium сначала выбирает ось, затем
+            // передаёт прокрутку композитору. Двух событий иногда хватает
+            // только на этот переход. Отправляем промежуточные координаты
+            // по той же траектории, не меняя длину жеста и проверку scrollTop.
+            if (Math.abs(dy) > Math.abs(dx)) {
+                for (let step=1; step<=9; step++) await send("touchMove",step/9);
+            } else {
+                await send("touchMove",0.6);
+                await send("touchMove",1);
+            }
             await send(end);
         };
         const reveal = button("В корзину");

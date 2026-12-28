@@ -174,6 +174,14 @@ class MainActivity : ComponentActivity() {
 
     @Suppress("DEPRECATION")
     private fun receive(incoming: Intent) {
+        // Возврат из списка недавних приложений не является новым нажатием.
+        // При уже идущей записи возвращаемся к её обычным кнопкам управления.
+        if (incoming.component == RecordingTile.entry(packageName)) {
+            if (incoming.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0 && app.capture == null) {
+                mic(false, meeting = true)
+            }
+            return
+        }
         if (incoming.action == Intent.ACTION_VIEW && incoming.data?.scheme == "ru.audio2txt.android") {
             app.loginCallback(checkNotNull(incoming.data))
             return
@@ -355,9 +363,6 @@ class MainActivity : ComponentActivity() {
             "ready" -> { loaded = true; sendState() }
             "select" -> app.open(id.ifBlank { null })
             "import" -> chooseFiles()
-            "meeting" -> if (Build.VERSION.SDK_INT < 29) {
-                app.message("Запись звука приложений доступна с Android 10.")
-            } else mic(false, meeting = true)
             "record" -> mic(request.optBoolean("dictation"))
             "pause","resume","stop","cancelPhrase" -> app.captureAction(request.getString("action"))
             "play" -> app.play(id,request.longOrNull("position")?.toInt())

@@ -1,0 +1,3 @@
+<resources>
+    <bool name="playback_capture_available">true</bool>
+</resources>

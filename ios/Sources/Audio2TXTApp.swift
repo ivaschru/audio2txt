@@ -1,4 +1,3 @@
-import ReplayKit
 import SwiftUI
 import CoreText
 import UniformTypeIdentifiers
@@ -198,8 +197,6 @@ struct Home: View {
     @State private var showTrash = false
     @State private var keyboardSetup = false
     @State private var importing = false
-    @State private var meetingPicker = false
-    @State private var importAfterMeeting = false
     @State private var renameItem: Recording?
     @State private var renameText = ""
     @State private var eraseItem: Recording?
@@ -325,30 +322,6 @@ struct Home: View {
         }
         .sheet(isPresented: $settings) { Settings(library: library) }
         .sheet(isPresented: $showTrash) { trash }
-        .sheet(isPresented: $meetingPicker, onDismiss: {
-            if importAfterMeeting { importAfterMeeting = false; importing = true }
-        }) {
-            // На компактном экране предупреждение о недоступном звуке
-            // должно читаться целиком и при увеличенном системном шрифте.
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    Text("Микрофон и звук приложений").font(.title2.bold())
-                    Text("Нажмите кнопку трансляции и включите микрофон. Audio2TXT сохранит на iPhone только звук, без видео.")
-                    MeetingPicker().frame(width: 64, height: 64).frame(maxWidth: .infinity)
-                    Text("Чтобы закончить, остановите трансляцию в Пункте управления и вернитесь в Audio2TXT.")
-                    Text("Zoom и Google Meet").font(.headline)
-                    Text("Во время звонка микрофон может быть занят, а голоса участников недоступны. Надёжнее импортировать запись встречи.")
-                        .foregroundStyle(.secondary)
-                    Button {
-                        importAfterMeeting = true
-                        meetingPicker = false
-                    } label: {
-                        Label("Импорт из файлов", systemImage: "folder").frame(maxWidth: .infinity, minHeight: 38)
-                    }.buttonStyle(.borderedProminent).tint(Color(uiColor: Palette.action))
-                    Button("Закрыть") { meetingPicker = false }.frame(maxWidth: .infinity)
-                }.padding(24)
-            }.presentationDragIndicator(.visible)
-        }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.audio, .movie], allowsMultipleSelection: true) { result in
             switch result {
             case .success(let files):
@@ -594,7 +567,6 @@ struct Home: View {
                     }.buttonStyle(.borderedProminent).tint(Color(uiColor: Palette.action)).foregroundStyle(.white)
                     Menu {
                         Button("Импорт из файлов", systemImage: "folder") { importing = true }
-                        Button("Микрофон и звук приложений", systemImage: "waveform") { meetingPicker = true }
                         Button("Диктовка", systemImage: "text.bubble") { Task { await library.startVoiceInput(keyboard: false) } }
                     } label: {
                         Image(systemName: "plus").font(.system(size: 20, weight: .semibold))
@@ -1540,16 +1512,4 @@ private struct SyncPull: UIViewRepresentable {
             }
         }
     }
-}
-
-// Системная кнопка запускает видимый диалог ReplayKit. Разрешения,
-// переключатель микрофона и остановка принадлежат iOS.
-private struct MeetingPicker: UIViewRepresentable {
-    func makeUIView(context: Context) -> RPSystemBroadcastPickerView {
-        let picker = RPSystemBroadcastPickerView(frame: CGRect(x: 0, y: 0, width: 64, height: 64))
-        picker.preferredExtension = Bundle.main.bundleIdentifier! + ".MeetingBroadcast"
-        picker.showsMicrophoneButton = true
-        return picker
-    }
-    func updateUIView(_ uiView: RPSystemBroadcastPickerView, context: Context) {}
 }

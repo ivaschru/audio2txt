@@ -1,0 +1,4 @@
+<resources>
+    <!-- На Android 8 и 9 у приложения нет API захвата воспроизведения. -->
+    <bool name="playback_capture_available">false</bool>
+</resources>

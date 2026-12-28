@@ -45,6 +45,18 @@
                 <data android:scheme="ru.audio2txt.android" android:host="oauth" android:path="/callback"/>
             </intent-filter>
         </activity>
+        <!-- Отдельный вход из быстрых настроек. Ссылки, открытие файла
+             и запуск с иконки ведут в прежнюю MainActivity. Только свой
+             PendingIntent может открыть закрытый псевдоним этой Activity. -->
+        <activity-alias android:name=".PlaybackCapture" android:targetActivity=".MainActivity"
+            android:exported="false"/>
+        <service android:name=".RecordingTile" android:label="Audio2TXT"
+            android:icon="@drawable/status" android:enabled="@bool/playback_capture_available"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE" android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE"/>
+            </intent-filter>
+        </service>
         <!-- Подключение только через системный диспетчер клавиатур.
              Разрешение микрофона пользователь даёт в самой Activity. -->
         <service android:name=".VoiceKeyboard" android:label="Audio2TXT"
