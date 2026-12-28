@@ -4,7 +4,6 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING"/>
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
@@ -45,18 +44,6 @@
                 <data android:scheme="ru.audio2txt.android" android:host="oauth" android:path="/callback"/>
             </intent-filter>
         </activity>
-        <!-- Отдельный вход из быстрых настроек. Ссылки, открытие файла
-             и запуск с иконки ведут в прежнюю MainActivity. Только свой
-             PendingIntent может открыть закрытый псевдоним этой Activity. -->
-        <activity-alias android:name=".PlaybackCapture" android:targetActivity=".MainActivity"
-            android:exported="false"/>
-        <service android:name=".RecordingTile" android:label="Audio2TXT"
-            android:icon="@drawable/status" android:enabled="@bool/playback_capture_available"
-            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE" android:exported="true">
-            <intent-filter>
-                <action android:name="android.service.quicksettings.action.QS_TILE"/>
-            </intent-filter>
-        </service>
         <!-- Подключение только через системный диспетчер клавиатур.
              Разрешение микрофона пользователь даёт в самой Activity. -->
         <service android:name=".VoiceKeyboard" android:label="Audio2TXT"
@@ -67,7 +54,7 @@
             <meta-data android:name="android.view.im" android:resource="@xml/keyboard"/>
         </service>
         <service android:name=".RecorderService" android:exported="false"
-            android:foregroundServiceType="microphone|mediaProjection"/>
+            android:foregroundServiceType="microphone"/>
         <service android:name=".ProcessingService" android:exported="false"
             android:foregroundServiceType="mediaProcessing|dataSync"/>
         <provider android:name="androidx.core.content.FileProvider"

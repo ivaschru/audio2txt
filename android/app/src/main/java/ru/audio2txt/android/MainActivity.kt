@@ -33,7 +33,6 @@ class MainActivity : ComponentActivity() {
     private lateinit var screen: WebView
     private var loaded = false
     private var resumeDictation = false
-    private var includePlayback = false
     private val KEYBOARD_MIC = 7019
     private var editing: EditSession? = null
     private var editNumber = 0
@@ -174,14 +173,6 @@ class MainActivity : ComponentActivity() {
 
     @Suppress("DEPRECATION")
     private fun receive(incoming: Intent) {
-        // Возврат из списка недавних приложений не является новым нажатием.
-        // При уже идущей записи возвращаемся к её обычным кнопкам управления.
-        if (incoming.component == RecordingTile.entry(packageName)) {
-            if (incoming.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0 && app.capture == null) {
-                mic(false, meeting = true)
-            }
-            return
-        }
         if (incoming.action == Intent.ACTION_VIEW && incoming.data?.scheme == "ru.audio2txt.android") {
             app.loginCallback(checkNotNull(incoming.data))
             return
@@ -238,12 +229,6 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (resultCode != RESULT_OK || data == null) return
-        if (requestCode == MEETING) {
-            // Одноразовый результат системного диалога передаём только
-            // своей foreground-службе. Не сохраняем его при перезапуске.
-            app.record(false, data)
-            return
-        }
         if (requestCode == FILES) {
             val list = buildList {
                 data.data?.let(::add)
@@ -253,14 +238,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun beginRecording(dictated: Boolean) {
-        if (!includePlayback) { app.record(dictated); return }
-        val manager = getSystemService(android.media.projection.MediaProjectionManager::class.java)
-        startActivityForResult(manager.createScreenCaptureIntent(), MEETING)
-    }
-
-    private fun mic(dictated: Boolean, meeting: Boolean = false) {
-        includePlayback = meeting
+    private fun mic(dictated: Boolean) {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
             notifyThenRecord(dictated)
         else {
@@ -276,7 +254,7 @@ class MainActivity : ComponentActivity() {
             resumeDictation = dictated
             getPreferences(MODE_PRIVATE).edit().putBoolean("askedRecordNotice",true).apply()
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS),NOTICE)
-        } else beginRecording(dictated)
+        } else app.record(dictated)
     }
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<String>, results: IntArray) {
@@ -292,7 +270,7 @@ class MainActivity : ComponentActivity() {
                     else app.message("Разрешите микрофон в настройках Android, чтобы начать запись.")
                 // Android allows foreground recording even when its
                 // notification permission is denied.
-                NOTICE -> beginRecording(resumeDictation)
+                NOTICE -> app.record(resumeDictation)
             }
         } catch (_: RuntimeException) { app.message("Не удалось начать запись. Откройте приложение и повторите.") }
     }
@@ -451,6 +429,5 @@ class MainActivity : ComponentActivity() {
         private const val SAVE = 12
         private const val MIC = 13
         private const val NOTICE = 14
-        private const val MEETING = 15
     }
 }

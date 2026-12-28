@@ -389,31 +389,23 @@ fun File.atomicBytes(bytes: ByteArray) {
 object Wave {
     const val RATE = 16000
     const val HEADER = 44
-    const val MEETING_HEADER = 60
-    // Тот же RIFF-маркер, что у meeting-wav.mjs. Имя используется только
-    // при восстановлении незакрытого файла из capture.json после сбоя.
-    fun header(length: Long, meeting: Boolean = false): ByteArray {
-        val size = if (meeting) MEETING_HEADER else HEADER
-        val stride = if (meeting) 4 else 2
-        return ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN).apply {
-            put("RIFF".toByteArray()); putInt((size - 8 + length).toInt()); put("WAVEfmt ".toByteArray())
-            putInt(16); putShort(1); putShort((stride / 2).toShort()); putInt(RATE); putInt(RATE * stride)
-            putShort(stride.toShort()); putShort(16)
-            if (meeting) { put("a2tx".toByteArray()); putInt(8); put("mic+sys1".toByteArray()) }
-            put("data".toByteArray()); putInt(length.toInt())
-        }.array()
+    fun header(length: Long): ByteArray {
+        val header = ByteBuffer.allocate(HEADER).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray()); putInt((36 + length).toInt()); put("WAVEfmt ".toByteArray())
+            putInt(16); putShort(1); putShort(1); putInt(RATE); putInt(RATE * 2)
+            putShort(2); putShort(16); put("data".toByteArray()); putInt(length.toInt())
+        }
+        return header.array()
     }
-    fun finalize(file: File, meeting: Boolean = false): Long {
-        val size = if (meeting) MEETING_HEADER else HEADER
-        val stride = if (meeting) 4 else 2
-        val length = (file.length() - size) / stride * stride
+    fun finalize(file: File): Long {
+        val length = (file.length() - HEADER) / 2 * 2
         if (length <= 0) return 0
         RandomAccessFile(file, "rw").use { out ->
-            out.setLength(size + length)
-            out.write(header(length,meeting))
+            out.setLength(HEADER + length)
+            out.write(header(length))
             out.fd.sync()
         }
-        return length * 1000 / (RATE * stride)
+        return length * 1000 / (RATE * 2)
     }
 }
 
@@ -508,7 +500,7 @@ class Library(private val root: File) {
 
     @Synchronized fun finishCapture(row: Recording): Long {
         val file = checkNotNull(audio(row))
-        val ms = Wave.finalize(file, row.file == "meeting.wav")
+        val ms = Wave.finalize(file)
         if (ms > 0) add(row.copy(duration=ms))
         File(folder(row.id), "capture.json").delete()
         return ms
