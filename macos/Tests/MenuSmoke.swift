@@ -26,6 +26,7 @@ struct MenuSmoke {
                     ApplicationMenu.setLibraryOpen(open)
                     precondition(app.activationPolicy() == (open ? .regular : .accessory))
                 }
+                try checkStatusMenuSpaces()
                 try await run()
                 try await checkRowMenus()
                 try await checkAppShortcuts()
@@ -40,6 +41,68 @@ struct MenuSmoke {
             }
         }
         app.run()
+    }
+
+    // Имитируем два пространства без управления Mission Control на машине CI.
+    // Рамка меню и принадлежность окон к столу заданы тестом. Поиск окна,
+    // прикрепление к панели и снятие связи выполняет настоящий AppKit.
+    private final class TestMenu: NSMenu {
+        var menuFrame: NSRect = .zero
+        override func accessibilityFrame() -> NSRect { menuFrame }
+    }
+
+    private final class TestPopup: NSPanel {
+        var onCurrentDesktop = true
+        override var isOnActiveSpace: Bool { onCurrentDesktop }
+    }
+
+    @MainActor
+    private static func checkStatusMenuSpaces() throws {
+        func popup(at x: CGFloat) -> TestPopup {
+            let window = TestPopup(contentRect: NSRect(x: x, y: 100, width: 160, height: 80),
+                                   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            window.level = .popUpMenu
+            window.ignoresMouseEvents = true
+            window.backgroundColor = .clear
+            window.isOpaque = false
+            window.orderFrontRegardless()
+            return window
+        }
+        let menu = TestMenu(title: "Меню в строке состояния")
+        let root = popup(at: 40)
+        let contents = popup(at: 50)
+        let other = popup(at: 300)
+        root.addChildWindow(contents, ordered: .above)
+        defer {
+            root.removeChildWindow(contents)
+            for window in [root, contents, other] { window.orderOut(nil) }
+        }
+        menu.menuFrame = root.frame
+        other.onCurrentDesktop = false
+        let policy = NSApp.activationPolicy()
+
+        // Проверяем нормальный показ, затем сбой с отдельным окном отрисовки
+        // и случай, когда на другом столе оказалось само окно меню.
+        for (menuHere, contentsHere) in [(true, true), (true, false), (false, false)] {
+            root.onCurrentDesktop = menuHere
+            contents.onCurrentDesktop = contentsHere
+            let anchor = StatusMenuAnchor(menu: menu)
+            RunLoop.main.run(mode: .eventTracking, before: Date(timeIntervalSinceNow: 0.02))
+            let panel = root.parent as? NSPanel
+            if menuHere && contentsHere {
+                guard panel == nil else { throw Failure("Видимое меню перепривязано к другой панели.") }
+            } else {
+                guard let panel, panel.isVisible, panel.ignoresMouseEvents,
+                      panel.styleMask.contains(.nonactivatingPanel),
+                      panel.collectionBehavior.contains([.canJoinAllSpaces, .fullScreenAuxiliary, .canJoinAllApplications])
+                else { throw Failure("Меню осталось на другом рабочем столе.") }
+            }
+            anchor.close()
+            guard root.parent == nil, contents.parent === root, other.parent == nil,
+                  panel?.isVisible != true, NSApp.activationPolicy() == policy else {
+                throw Failure("После закрытия меню изменились окна или видимость в Dock.")
+            }
+        }
     }
 
     @MainActor

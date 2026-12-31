@@ -40,6 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var canQuit: Bool { model.canQuit && !dictation.inProgress }
     private var canRestartForUpdate: Bool { canQuit && model.canRestartForUpdate }
     private var status: NSStatusItem!
+    private var statusMenuAnchor: StatusMenuAnchor?
     private var main: NSWindow?
     private var capture: FloatingPanel?
     private var recordingClock: Timer?
@@ -210,6 +211,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let window = NSApp.activationPolicy() == .regular ?
             UpdateWindowState(showsSettings: mainNavigation.showsSettings, wasActive: NSApp.isActive) : nil
         UpdateWindowState.save(window, beforeExiting: build, to: .standard)
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        statusMenuAnchor = StatusMenuAnchor(menu: menu)
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        statusMenuAnchor?.close()
+        statusMenuAnchor = nil
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
