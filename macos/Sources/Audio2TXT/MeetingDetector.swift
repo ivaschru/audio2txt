@@ -92,6 +92,11 @@ final class MeetingDetector {
     static func callApplication(bundle: String, path: String, fallback: String? = nil) -> String? {
         let identifier = bundle.lowercased()
         let executable = path.lowercased()
+        // После сна macOS возобновляет AudioTap для визуализации звука плеера.
+        // Core Audio помечает его как активный вход даже без микрофона.
+        // Убираем только эту службу до сопоставления с приложением звонка.
+        guard identifier != "com.apple.mediaremoteuiservice" else { return nil }
+
         // ReplayKit captures audio for screen recordings. CoreAudio sometimes
         // reports its executable instead of its bundle identifier.
         guard identifier != "com.apple.replayd", executable != "/usr/libexec/replayd",

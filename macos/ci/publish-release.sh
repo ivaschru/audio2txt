@@ -8,7 +8,7 @@ done
 if [[ ! "$MACOS_MIRROR_HOST" =~ ^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+$ ]]; then
     printf 'MACOS_MIRROR_HOST must be deploy-user@host.\n' >&2; exit 1
 fi
-repo=ivaschru/audio2txt
+repo=ravelin-ai/audio2txt
 github="https://github.com/$repo/releases/download"
 mirror=https://audio2txt.ru/audio/assets/macos
 mirror_dir=/opt/ravelin-audio/macos-updates

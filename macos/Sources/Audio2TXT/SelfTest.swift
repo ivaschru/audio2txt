@@ -19,7 +19,7 @@ enum SelfTest {
         let badCertificate = NSError(domain: SUSparkleErrorDomain, code: Int(SUError.downloadError.rawValue),
                                      userInfo: [NSUnderlyingErrorKey: URLError(.serverCertificateUntrusted)])
         let badSignature = NSError(domain: SUSparkleErrorDomain, code: Int(SUError.signatureError.rawValue))
-        guard UpdateSources.feed(mirrored: false).hasPrefix("https://github.com/ivaschru/audio2txt/releases/download/macos-updates/"),
+        guard UpdateSources.feed(mirrored: false).hasPrefix("https://github.com/ravelin-ai/audio2txt/releases/download/macos-updates/"),
               UpdateSources.feed(mirrored: true).hasPrefix("https://audio2txt.ru/"),
               UpdateSources.mirrorCanHelp(with: noNetwork),
               !UpdateSources.mirrorCanHelp(with: badCertificate),
@@ -131,6 +131,7 @@ enum SelfTest {
         try checkDictation()
         try checkDictationFocusRecovery()
         try checkDelayedDictationEditor()
+        try checkDictationPasteCompletion()
         try checkFloatingPanels()
     }
 
@@ -265,6 +266,62 @@ enum SelfTest {
         guard prepared == [1, 2, 2, 1], posted.count == 1, results.last == false,
               finished.duration(to: now) == .seconds(1), jobs.isEmpty else {
             throw AppError.message("Смена приложения должна вернуть обычное ожидание активного поля.")
+        }
+    }
+
+    private static func checkDictationPasteCompletion() throws {
+        // Моделируем два этапа Chromium. Клиент уже прочитал данные, но
+        // редактор ещё проверяет версию буфера перед применением вставки.
+        // Поддельные часы позволяют обойтись без пауз, ⌘V и общего буфера.
+        var now = ContinuousClock.now
+        var job: (@MainActor () -> Void)?
+        var progress = DictationPaste.Progress.unchanged
+        var posts = 0
+        var restores = 0
+        var results: [Bool] = []
+        let paste = DictationPaste(attempt: { _ in
+            posts += 1
+            return .posted(restore: { restores += 1 }, progress: { progress })
+        }, now: { now }, schedule: { delay, action in
+            job = {
+                job = nil
+                now = now.advanced(by: delay)
+                action()
+            }
+            return { job = nil }
+        })
+        func start() {
+            paste.finish()
+            paste.insert("Фраза") { results.append($0) }
+        }
+        start()
+        job?()
+        guard posts == 1, restores == 0, results.isEmpty else {
+            throw AppError.message("Буфер восстановился до завершения вставки.")
+        }
+        progress = .ready
+        job?()
+        guard posts == 1, restores == 1, results == [true], job == nil else {
+            throw AppError.message("Отложенная вставка повторилась или не освободила буфер.")
+        }
+
+        // Не отправляем ⌘V повторно даже при зависшем редакторе. Если
+        // положение курсора неизвестно, сохраняем поведение обычной вставки.
+        for state in [DictationPaste.Progress.unchanged, .unknown] {
+            progress = state
+            let started = now
+            start()
+            for _ in 0..<12 where job != nil { job?() }
+            guard started.duration(to: now) == .seconds(2), job == nil,
+                  results.last == (state == .unknown), posts == restores else {
+                throw AppError.message("Диктовка не завершила ожидание ответа редактора.")
+            }
+        }
+        start()
+        job?()
+        paste.cancel()
+        guard job == nil, posts == 4, restores == 4, results == [true, false, true] else {
+            throw AppError.message("Отмена не сняла ожидание вставки или повторно восстановила буфер.")
         }
     }
 
@@ -578,6 +635,7 @@ enum SelfTest {
             ("org.electron.helper", "/Applications/G-Space.app/Contents/MacOS/G-Space",
              "ru.darkseer.gspace.desktop"),
             ("com.apple.DictationIM", "", nil),
+            ("com.apple.MediaRemoteUIService", "", nil),
             ("com.apple.replayd", "", nil),
             ("replayd", "/usr/libexec/replayd", nil),
             ("com.apple.VoiceMemos", "", nil),
@@ -587,6 +645,26 @@ enum SelfTest {
             guard MeetingDetector.callApplication(bundle: bundle, path: path) == expected else {
                 throw AppError.message("Неверно определён источник звонка: \(bundle).")
             }
+        }
+
+        // После сна плеер может возобновить поток раньше звонка и оставить
+        // его открытым после отбоя. Он не должен ни открыть свою карточку,
+        // ни задержать закрытие карточки FaceTime.
+        func candidates(_ bundles: String...) -> [String] {
+            bundles.compactMap { MeetingDetector.callApplication(bundle: $0, path: "") }
+        }
+        let player = "com.apple.MediaRemoteUIService"
+        let playback = candidates(player)
+        let duringCall = candidates(player, "com.apple.avconferenced")
+        var wake = MeetingDetector.Suggestions()
+        guard wake.observe(playback, recording: false, now: 0) == nil,
+              wake.observe(playback, recording: false, now: 4) == nil,
+              wake.observe([], recording: false, now: 6) == nil,
+              wake.observe(playback, recording: false, now: 8) == nil,
+              wake.observe(duringCall, recording: false, now: 12) == nil,
+              wake.observe(duringCall, recording: false, now: 16) == .show("com.apple.FaceTime"),
+              wake.observe(playback, recording: false, now: 18) == .dismiss else {
+            throw AppError.message("Системный плеер повлиял на подсказку звонка после сна.")
         }
 
         // Test the clock explicitly: a short capture, a skipped prompt, and a

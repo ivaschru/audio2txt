@@ -6,11 +6,23 @@ import Carbon.HIToolbox
 /// accessibility traits only. Reading the contents of the field isn't needed.
 @MainActor
 private enum DictationFocus {
-    static func editableProcess() -> pid_t? {
+    static func activeEditor() -> (pid: pid_t, field: AXUIElement)? {
         guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
               let field = focusedElement(pid), acceptsText(field) else { return nil }
         // The user can switch apps while the accessibility requests run.
-        return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid ? pid : nil
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid ? (pid, field) : nil
+    }
+
+    /// У Electron чтение буфера и применение текста к документу происходят
+    /// в разных процессах. Следим только за позицией курсора и длиной
+    /// выделения в исходном поле. Сам текст редактора не запрашиваем.
+    static func selection(in field: AXUIElement) -> NSRange? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+        var range = CFRange()
+        guard AXValueGetValue(unsafeDowncast(value, to: AXValue.self), .cfRange, &range) else { return nil }
+        return NSRange(location: range.location, length: range.length)
     }
 
     /// Chromium may expose only the application until an assistive client
@@ -81,9 +93,15 @@ private enum DictationFocus {
 
 @MainActor
 final class DictationPaste {
+    enum Progress {
+        case ready       // Буфер можно освободить.
+        case unchanged   // Редактор по-прежнему показывает исходное выделение.
+        case unknown     // Редактор не сообщает положение курсора.
+    }
+
     enum Attempt {
         case waitingForFocus
-        case posted(restore: () -> Void)
+        case posted(restore: () -> Void, progress: () -> Progress = { .ready })
         case failed
     }
 
@@ -175,23 +193,38 @@ final class DictationPaste {
                 self?.focusRetry = nil
                 self?.next()
             }
-        case .posted(let restore):
-            // Keep only one paste in flight. Otherwise a fast next phrase
-            // could change the pasteboard before the app reads this one.
-            let posted = takeQueue()
-            let cancel = schedule(.milliseconds(500)) { [weak self] in
-                guard let self else { return }
-                self.pasteInFlight = nil
-                restore()
-                self.complete(posted, inserted: true)
-                self.next()
-            }
-            pasteInFlight = { cancel(); restore() }
+        case .posted(let restore, let progress):
+            // ⌘V уже отправлена. Повторное нажатие продублировало бы фразу.
+            // До восстановления буфера следующая вставка остаётся в очереди.
+            waitForPaste(takeQueue(), after: .milliseconds(500), until: now().advanced(by: .seconds(2)),
+                         progress: progress, restore: restore)
         case .failed:
             // Posting can fail before any event was sent. Keep the text for
             // the next recognized fragment and make a final attempt at end.
             if focusDeadline != nil { complete(takeQueue(), inserted: false) }
         }
+    }
+
+    private func waitForPaste(_ posted: [Request], after delay: Duration, until deadline: ContinuousClock.Instant,
+                              progress: @escaping () -> Progress, restore: @escaping () -> Void) {
+        let cancel = schedule(delay) { [weak self] in
+            guard let self else { return }
+            let state = progress()
+            let remaining = self.now().duration(to: deadline)
+            if state != .ready, remaining > .zero {
+                self.waitForPaste(posted, after: min(.milliseconds(150), remaining), until: deadline,
+                                  progress: progress, restore: restore)
+                return
+            }
+            self.pasteInFlight = nil
+            restore()
+            // Неизменившееся выделение после ожидания оставляет фразу доступной
+            // по кнопке «Скопировать». Отсутствие данных AX само по себе
+            // не означает, что вставка сорвалась.
+            self.complete(posted, inserted: state != .unchanged)
+            self.next()
+        }
+        pasteInFlight = { cancel(); restore() }
     }
 
     private func takeQueue() -> [Request] {
@@ -217,7 +250,7 @@ final class DictationPaste {
 
     private static func post(_ text: String) -> Attempt {
         guard AXIsProcessTrusted(), CGPreflightPostEventAccess() else { return .failed }
-        guard DictationFocus.editableProcess() != nil else { return .waitingForFocus }
+        guard DictationFocus.activeEditor() != nil else { return .waitingForFocus }
         guard let down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
               let up = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false) else {
             return .failed
@@ -244,14 +277,34 @@ final class DictationPaste {
         }
         // The field and even the app can change while a clipboard provider
         // supplies its snapshot. Use whichever editor is active now.
-        guard let pid = DictationFocus.editableProcess() else {
+        guard let editor = DictationFocus.activeEditor() else {
+            restore()
+            return .waitingForFocus
+        }
+        let chromium = NSRunningApplication(processIdentifier: editor.pid)?.bundleURL
+            .map(DictationFocus.usesChromium) ?? false
+        // Занятое окно не должно задерживать главный поток дольше интервала
+        // опроса. Тайм-аут действует только на этот объект доступности.
+        if chromium { AXUIElementSetMessagingTimeout(editor.field, 0.1) }
+        let before = chromium ? DictationFocus.selection(in: editor.field) : nil
+        // Пока редактор отвечал, пользователь мог скопировать что-то ещё
+        // или переключиться на другое окно. Не вставляем чужие данные.
+        guard board.changeCount == appliedCount else { return .failed }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == editor.pid else {
             restore()
             return .waitingForFocus
         }
         for event in [down, up] {
             event.flags = .maskCommand
-            event.postToPid(pid)
+            event.postToPid(editor.pid)
         }
-        return .posted(restore: restore)
+        return .posted(restore: restore, progress: {
+            // Chromium может отбросить уже прочитанную фразу, если к моменту
+            // её применения изменилась версия буфера. Для обычных редакторов
+            // сохраняем прежнюю задержку. Чужое копирование не отменяем.
+            guard chromium, board.changeCount == appliedCount else { return .ready }
+            guard let before, let current = DictationFocus.selection(in: editor.field) else { return .unknown }
+            return before == current ? .unchanged : .ready
+        })
     }
 }

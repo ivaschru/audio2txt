@@ -68,7 +68,7 @@ struct UpdateWindowState: Equatable {
 }
 
 enum UpdateSources {
-    static let primary = "https://github.com/ivaschru/audio2txt/releases/download/macos-updates"
+    static let primary = "https://github.com/ravelin-ai/audio2txt/releases/download/macos-updates"
     static let mirror = "https://audio2txt.ru/audio/assets/macos"
 
     static func feed(mirrored: Bool) -> String {

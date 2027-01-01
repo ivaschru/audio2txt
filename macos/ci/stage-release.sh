@@ -16,7 +16,7 @@ build=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' Resources/Info.plist)
 if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ! "$build" =~ ^[1-9][0-9]*$ ]]; then
     printf 'Set a release version and a positive integer build in Info.plist.\n' >&2; exit 1
 fi
-github=https://github.com/ivaschru/audio2txt/releases/download
+github=https://github.com/ravelin-ai/audio2txt/releases/download
 mirror=https://audio2txt.ru/audio/assets/macos
 for channel in github mirror; do
     origin="$mirror"; if [[ "$channel" == github ]]; then origin="$github/macos-updates"; fi
