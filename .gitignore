@@ -5,3 +5,7 @@ dist/
 *.dmg
 *.xcuserstate
 __pycache__/
+
+AGENTS.md
+AGENTS.override.md
+CLAUDE.md
